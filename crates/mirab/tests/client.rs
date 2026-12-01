@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use mirab::{ControlErrorCode, Error, Event, Mirab, PROTOCOL};
+use mirab::{ControlErrorCode, Error, Event, Mirab, PROTOCOL, TaskEndReason, TaskSpec};
 use tokio::time::timeout;
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -175,4 +175,59 @@ async fn the_real_control_server_shakes_hands_and_answers_errors() {
 fn every_error_code_has_a_wire_name() {
     let code: ControlErrorCode = serde_json::from_str("\"hash_mismatch\"").unwrap();
     assert_eq!(code, ControlErrorCode::HashMismatch);
+}
+
+#[tokio::test]
+async fn a_task_s_events_end_with_its_exit_and_a_late_stop_is_not_an_error() {
+    // Answers `task`, says what the task did, then refuses the stop that
+    // comes after it ended, as mirab does.
+    let script = format!(
+        r#"{HELLO}
+read -r line
+printf '{{"id":2,"ok":true,"result":{{"session":"t_1","pid":77}}}}\n'
+printf '{{"event":"task_request","session":"t_1","request":{{"at":"now","kind":"connect","target":"example.com","allowed":false,"result":"not on the whitelist"}}}}\n'
+printf '{{"event":"task_output","session":"t_1","line":"hi"}}\n'
+printf '{{"event":"task_exited","session":"t_1","reason":"exited","code":0}}\n'
+read -r line
+printf '{{"id":3,"ok":false,"error":{{"code":"no_session","message":"no task t_1"}}}}\n'
+read -r line"#
+    );
+    let client = timeout(LIMIT, Mirab::at(stand_in("task", &script)).connect())
+        .await
+        .unwrap()
+        .unwrap();
+    let task = client
+        .task(TaskSpec {
+            program: "claude".into(),
+            args: vec!["-p".into(), "hi".into()],
+            workspace: "/w".into(),
+            domains: vec![],
+            route: None,
+            env: Default::default(),
+            timeout: Duration::from_secs(60),
+            max_output_bytes: 4096,
+            max_sync_bytes: 4096,
+        })
+        .await
+        .unwrap();
+    assert_eq!((task.id(), task.pid()), ("t_1", Some(77)));
+    let mut events = task.events().unwrap();
+    let mut seen = Vec::new();
+    while let Some(event) = timeout(LIMIT, events.next()).await.unwrap() {
+        seen.push(event.unwrap());
+    }
+    assert!(
+        matches!(&seen[0], Event::TaskRequest { request, .. } if !request.allowed && request.target == "example.com")
+    );
+    assert!(matches!(&seen[1], Event::TaskOutput { line, .. } if line == "hi"));
+    assert!(matches!(
+        &seen[2],
+        Event::TaskExited {
+            reason: TaskEndReason::Exited,
+            code: Some(0),
+            ..
+        }
+    ));
+    assert_eq!(seen.len(), 3, "the stream ends with the task");
+    task.stop().await.unwrap();
 }

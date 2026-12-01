@@ -17,6 +17,7 @@ import { pendingReach } from '../agent/approved'
 import type { Message } from '../channel/local'
 import { agentManifest, startDev, type Dev } from '../dev'
 import { loadHostConfig, vmAvailable, vmBackend } from '../isolation'
+import type { Isolation } from '../isolation/session'
 import type { SyncResult } from '../isolation/sync'
 import { stopSession } from '../spawn-attach'
 import {
@@ -27,6 +28,7 @@ import {
 } from '../spawn-sessions'
 import { loadStationConfig } from '../station/config'
 import { randomBytes } from 'node:crypto'
+import { startTask, taskProblem, type Task, type TaskSpec } from '../task'
 import {
   CONTROL_PROTOCOL,
   ControlError,
@@ -50,6 +52,8 @@ export interface ControlOptions {
   /** Tests point the model route and opened hosts at stand-ins. */
   upstream?: string
   opened?: (host: string) => Promise<Upstream>
+  /** Tests: the VM a task runs in. */
+  boot?: (workspace: string, vmDir: string) => Promise<Isolation>
 }
 
 interface Running {
@@ -98,6 +102,7 @@ export const syncSummary = (r: SyncResult) => ({
 export async function serveControl(o: ControlOptions): Promise<void> {
   const running = new Map<string, Running>()
   const spawned = new Map<string, Socket>()
+  const tasks = new Map<string, Task>()
   let ready = false
 
   const send = (frame: unknown) => o.write(JSON.stringify(frame) + '\n')
@@ -358,6 +363,63 @@ export async function serveControl(o: ControlOptions): Promise<void> {
       })
       return {}
     },
+    task: async (p) => {
+      const spec: TaskSpec = {
+        program: p.program,
+        args: p.args,
+        workspace: absolute(p.workspace, 'workspace'),
+        domains: p.domains,
+        route: p.route,
+        env: p.env,
+        timeoutMs: p.timeout_ms,
+        maxOutputBytes: p.max_output_bytes,
+        maxSyncBytes: p.max_sync_bytes,
+      }
+      const problem = taskProblem(spec)
+      if (problem) throw new ControlError('bad_request', `task: ${problem}`)
+      // Nothing is said about a task before its `task` request is answered:
+      // what happens while it starts waits, in order, until then.
+      let release: string | undefined
+      const waiting: ((session: string) => ControlEvent)[] = []
+      const say = (e: (session: string) => ControlEvent) =>
+        release ? emit(e(release)) : void waiting.push(e)
+      const task = await startTask({
+        configDir: o.configDir,
+        spec,
+        station: await loadStationConfig(o.configDir, { optional: true }),
+        onOutput: (line) =>
+          say((session) => ({ event: 'task_output', session, line })),
+        onRequest: (request) =>
+          say((session) => ({ event: 'task_request', session, request })),
+        log: o.log,
+        upstream: o.upstream,
+        opened: o.opened,
+        boot: o.boot,
+      })
+      tasks.set(task.id, task)
+      void task.done.then((end) => {
+        tasks.delete(task.id)
+        say((session) => ({
+          event: 'task_exited',
+          session,
+          reason: end.reason,
+          ...(end.code !== undefined ? { code: end.code } : {}),
+          ...(end.sync ? { sync: syncSummary(end.sync) } : {}),
+          ...(end.note ? { note: end.note } : {}),
+        }))
+      })
+      setImmediate(() => {
+        release = task.id
+        for (const e of waiting.splice(0)) emit(e(task.id))
+      })
+      return { session: task.id, ...(task.pid ? { pid: task.pid } : {}) }
+    },
+    task_stop: async ({ session: id }) => {
+      const task = tasks.get(id)
+      if (!task) throw new ControlError('no_session', `no task ${id}`)
+      await task.stop()
+      return {}
+    },
     spawn_stop: async ({ session: id, grace_ms }) => {
       mine(id)
       let line: string
@@ -439,6 +501,7 @@ export async function serveControl(o: ControlOptions): Promise<void> {
   await Promise.allSettled([
     ...[...running.values()].map((r) => finish(r)),
     ...[...spawned.keys()].map((id) => stopSession(id, 2_000)),
+    ...[...tasks.values()].map((t) => t.stop()),
   ])
   for (const socket of spawned.values()) socket.destroy()
 }

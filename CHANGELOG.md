@@ -23,6 +23,27 @@ version; CI checks it (`scripts/changelog.ts check`), and the `no-changelog`
 label skips the check for CI-only or docs-only changes. The version bump PR
 opens the next section.
 
+## 0.2.3
+
+### Added
+
+- **`mirab control`: `task` and `task_stop`**, a contained task: one command
+  run to its end in a VM of its own, for a program that hands work to a
+  terminal agent (`docs/control.md`, `src/task.ts`). The VM has a copy of one
+  folder (`workspace`) and no other file of the host's, no network device,
+  and the station as its only way out, which lets it reach the hosts the task
+  names (`domains`, no wildcards) and one model route (`route`: `claude`,
+  the token from harar, never in the VM). It ends by itself, by `task_stop`,
+  or at its time or output limit; ended from outside, the VM is killed and
+  nothing comes back. Ending by itself, what it changed comes back to
+  `workspace`, up to `max_sync_bytes`. New events: `task_output` (each line
+  it printed), `task_request` (each request the station passed on or refused,
+  from the station's audit lines, outside the VM) and `task_exited`. The
+  protocol number stays 1: nothing an existing client reads has changed. A
+  mirab older than 0.2.3 answers `task` with `bad_request`.
+- **The `mirab` crate: `Client::task`, `TaskSpec`, `Task`, `TaskStopper`**,
+  and the `TaskRequest`, `TaskEndReason` and `TaskParamsRoute` types.
+
 ## 0.2.2
 
 ### Added

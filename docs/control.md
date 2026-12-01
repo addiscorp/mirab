@@ -34,6 +34,39 @@ order. A frame with `event` is something mirab says unprompted.
 | `requests`, `decide` | What the gateway holds, and a person's answer |
 | `file_put`, `file_get`, `file_list` | Files in a session's guest |
 | `spawn`, `spawned`, `spawn_send`, `spawn_stop` | Terminal agents as sub-agents, always in a VM |
+| `task`, `task_stop` | One command, run to its end in a VM of its own (below) |
+
+## A contained task
+
+`task` runs one command to its end in a new VM and destroys the VM after,
+for a program that hands a job to a terminal agent and wants it contained:
+
+```json
+{"id":3,"op":"task","params":{"program":"claude","args":["-p","Summarise notes.md"],
+ "workspace":"/path/to/a/staging/folder","domains":[],"route":"claude",
+ "timeout_ms":300000,"max_output_bytes":4194304,"max_sync_bytes":8388608}}
+{"id":3,"ok":true,"result":{"session":"t_ab12cd34ef56","pid":4242}}
+{"event":"task_request","session":"t_…","request":{"at":"…","kind":"route","target":"claude/v1/messages","allowed":true,"result":"200"}}
+{"event":"task_request","session":"t_…","request":{"at":"…","kind":"connect","target":"example.com","allowed":false,"result":"not on the whitelist; …"}}
+{"event":"task_output","session":"t_…","line":"…"}
+{"event":"task_exited","session":"t_…","reason":"exited","code":0,"sync":{"written":["notes.md"],…}}
+```
+
+- **Files.** The VM gets a copy of `workspace` at `/workspace` and nothing
+  else of the host's. The folder is not written while the task runs. When the
+  task ends by itself, what it changed comes back to that folder (the same
+  three-way sync as `mirab spawn --vm`), unless it is more than
+  `max_sync_bytes`. The caller decides what to do with it from there.
+- **Network.** No network device. The station lets the VM reach `domains`
+  (exact hosts, TLS on 443) and the one `route`, whose credential it adds
+  from harar on the way out. Everything else is refused, and each decision is
+  a `task_request` event, read from the station's own audit lines.
+  `allowed` is true only for a result this version knows as passed on.
+- **Ending.** `task_stop`, the time limit and the output limit all end the VM
+  from the host (the helper process is killed, so everything in the guest
+  goes with it), and then nothing comes back. `reason` says which.
+- **The program** is a name on the guest image's PATH, never a host path.
+  The published image has `claude`.
 
 ## What it keeps
 

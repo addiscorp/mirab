@@ -126,6 +126,24 @@ const Spawned = z
 
 const Empty = z.object({})
 
+const TaskRequest = z
+  .object({
+    at: z.string(),
+    /** `connect` (a tunnel to a host), `route` (the model route), or what else it was. */
+    kind: z.string(),
+    /** The host, or the route and path. */
+    target: z.string(),
+    /** The station passed it on. Anything else was refused. */
+    allowed: z.boolean(),
+    /** The station's own word for what happened. */
+    result: z.string(),
+  })
+  .meta({ id: 'TaskRequest' })
+
+const TaskEndReason = z
+  .enum(['exited', 'stopped', 'timeout', 'output_limit', 'failed'])
+  .meta({ id: 'TaskEndReason' })
+
 const GuestEntry = z
   .object({
     /** Path relative to the root, `/`-separated. */
@@ -232,6 +250,43 @@ export const operations = {
     params: z.object({ session: z.string(), text: z.string() }),
     result: Empty,
   },
+  task: {
+    params: z.object({
+      /** The program, by name on the guest image's PATH (`claude`). */
+      program: z.string(),
+      args: z.array(z.string()),
+      /** A folder on the host, copied into the VM at /workspace: the only
+       *  files the VM has. What the task changed comes back to it when the
+       *  task ends by itself. */
+      workspace: z.string(),
+      /** Hosts the VM may reach through the station; everything else is refused. */
+      domains: z.array(z.string()),
+      /** The model route whose credential the station adds on the way out. */
+      route: z.enum(['claude']).optional(),
+      /** Extra environment for the program. Never a secret. */
+      env: z.record(z.string(), z.string()).optional(),
+      timeout_ms: z.number().int().min(1000).max(3_600_000),
+      max_output_bytes: z
+        .number()
+        .int()
+        .min(1024)
+        .max(64 * 1024 * 1024),
+      max_sync_bytes: z
+        .number()
+        .int()
+        .min(0)
+        .max(2 * 1024 * 1024 * 1024),
+    }),
+    result: z.object({
+      session: z.string(),
+      /** The VM helper's process id on the host. */
+      pid: z.number().int().optional(),
+    }),
+  },
+  task_stop: {
+    params: z.object({ session: z.string() }),
+    result: Empty,
+  },
   spawn_stop: {
     params: z.object({
       session: z.string(),
@@ -300,6 +355,19 @@ export const eventSchema = z
       tool: z.string().optional(),
       text: z.string().optional(),
       ts: z.string(),
+    }),
+    /** A line a task's program printed. */
+    event('task_output', { session: z.string(), line: z.string() }),
+    /** A request the station decided for a task's VM, from its audit log. */
+    event('task_request', { session: z.string(), request: TaskRequest }),
+    /** A task ended, and its VM is gone. */
+    event('task_exited', {
+      session: z.string(),
+      reason: TaskEndReason,
+      code: z.number().int().optional(),
+      /** What it changed, now in its workspace folder (only for `exited`). */
+      sync: Sync.optional(),
+      note: z.string().optional(),
     }),
     event('spawn_exited', {
       session: z.string(),

@@ -52,7 +52,7 @@ mod events;
 #[rustfmt::skip]
 pub mod protocol;
 
-pub use client::{Client, Session, SpawnedAgent};
+pub use client::{Client, Session, SpawnedAgent, Task, TaskSpec, TaskStopper};
 pub use discover::Mirab;
 pub use error::Error;
 pub use events::EventStream;
@@ -60,4 +60,5 @@ pub use protocol::{
     AvailabilityResult, AvailabilityResultReason, ChannelMessage, ControlErrorCode, Decision,
     Event, GuestEntry, HeldRequest, HeldRequestEntry, HeldStatus, Manifest, ManifestResult,
     PROTOCOL, PendingReach, SessionInfo, SpawnStopResult, SpawnedSession, StopResult, SyncSummary,
+    TaskEndReason, TaskParamsRoute, TaskRequest,
 };

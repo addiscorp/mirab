@@ -1,6 +1,6 @@
 {
   "name": "mirab",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "type": "module",
   "scripts": {
     "dev": "bun run src/mirab.ts",
