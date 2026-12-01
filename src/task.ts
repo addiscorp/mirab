@@ -18,7 +18,7 @@
 import { createReadStream, watch, type FSWatcher } from 'node:fs'
 import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import {
   claudeRoute,
@@ -39,6 +39,10 @@ import { guestGitEnvironment } from './spawn-vm'
 export const TASK_ROUTES = ['claude'] as const
 export type TaskRoute = (typeof TASK_ROUTES)[number]
 
+/** How long after a task's time limit the host ends its VM, whatever the
+ *  guest says. */
+export const HOST_GRACE_MS = 5_000
+
 export const TASK_LIMITS = {
   /** A task ends by itself, or is ended, within this. */
   maxTimeoutMs: 60 * 60_000,
@@ -55,6 +59,17 @@ export const TASK_LIMITS = {
 /** The guest path a secret file may be written to: absolute, plain, and
  *  never inside the workspace (which comes back to the host). */
 const SECRET_PATH = /^\/(?!workspace(\/|$))[A-Za-z0-9._\-/]{1,255}$/
+
+/** A secret file's path, if it is one: plain and already normalised
+ *  (`//workspace/x` and `/./workspace/x` resolve into the workspace, so a
+ *  path that normalises to something else is refused, not rewritten). */
+function secretPathOk(path: string): boolean {
+  return (
+    SECRET_PATH.test(path) &&
+    posix.normalize(path) === path &&
+    !path.endsWith('/')
+  )
+}
 
 /** Every secret value a task holds, for scrubbing what it prints. Short
  *  values are left alone: scrubbing them would mangle ordinary output. */
@@ -175,7 +190,7 @@ export function taskProblem(spec: TaskSpec): string | undefined {
   if (files.length + secretEnv.length > TASK_LIMITS.maxSecrets)
     return `at most ${TASK_LIMITS.maxSecrets} secrets`
   for (const f of files) {
-    if (!SECRET_PATH.test(f.path) || f.path.split('/').includes('..'))
+    if (!secretPathOk(f.path))
       return 'a secret file is an absolute guest path outside /workspace'
     if (Buffer.byteLength(f.content) > TASK_LIMITS.maxSecretBytes)
       return 'a secret file is at most 64 KiB'
@@ -307,6 +322,8 @@ export interface TaskOptions {
   opened?: (host: string) => Promise<Upstream>
   /** Tests: where VM state goes instead of mirab's private sessions folder. */
   stateDir?: string
+  /** Tests: how long after the time limit the host ends the VM itself. */
+  hostGraceMs?: number
 }
 
 /** Start a task. Rejects (and leaves nothing running) when the spec is bad
@@ -429,6 +446,7 @@ export async function startTask(o: TaskOptions): Promise<Task> {
 
   const abort = new AbortController()
   let ended: TaskEndReason | undefined
+  let hostTimer: ReturnType<typeof setTimeout> | undefined
   let printed = 0
   const end = (reason: TaskEndReason) => {
     if (ended) return
@@ -448,6 +466,17 @@ export async function startTask(o: TaskOptions): Promise<Task> {
       o.onOutput(scrub(line, secrets))
     },
   })
+  // The time limit, held on the host as well: the guest's own limit can be
+  // escaped from inside (a process that leaves its group, or stops the guest
+  // agent), and a VM that outlives its limit still holds the task's secrets.
+  // A little after the guest's limit, the VM itself goes.
+  hostTimer = setTimeout(
+    () => {
+      end('timeout')
+      void close()
+    },
+    spec.timeoutMs + (o.hostGraceMs ?? HOST_GRACE_MS),
+  )
   const done = (async (): Promise<TaskEnd> => {
     let code: number | undefined
     let failure: string | undefined
@@ -456,6 +485,7 @@ export async function startTask(o: TaskOptions): Promise<Task> {
     } catch (e) {
       failure = (e as Error).message
     }
+    clearTimeout(hostTimer)
     if (!ended && code === 124) ended = 'timeout'
     if (ended) {
       // Ended from outside: the VM goes at once, and nothing comes back.

@@ -153,6 +153,11 @@ describe("a task's sign-in", () => {
     expect(taskProblem(file('/workspace'))).toContain('/workspace')
     expect(taskProblem(file('relative/auth.json'))).toContain('absolute')
     expect(taskProblem(file('/root/../workspace/x'))).toContain('/workspace')
+    // Paths the guest resolves into the workspace, which comes back to the host.
+    expect(taskProblem(file('//workspace/x'))).toContain('/workspace')
+    expect(taskProblem(file('/./workspace/x'))).toContain('/workspace')
+    expect(taskProblem(file('/root//.codex/auth.json'))).toContain('/workspace')
+    expect(taskProblem(file('/root/.codex/'))).toContain('/workspace')
     expect(taskProblem(file('/root/.x', 0o644))).toContain('owner')
     expect(
       taskProblem({
@@ -208,6 +213,37 @@ describe("a task's sign-in", () => {
     )
     await task.done
     expect(fake.ran[0]!.options.env.HTTPS_PROXY).toBe(GUEST_PROXY)
+  })
+
+  test('the host ends the VM at the time limit even when the guest never says it ended', async () => {
+    const { base, workspace } = await folder()
+    const fake = fakeVm(base, async ({ options }) => {
+      // A guest that ignores its own limit and the abort: it ends only when
+      // its VM is killed from the host.
+      await new Promise<void>((done) => {
+        const wait = setInterval(() => {
+          if (fake.closed()) {
+            clearInterval(wait)
+            done()
+          }
+        }, 5)
+      })
+      void options
+      throw new Error('the VM went away')
+    })
+    const started = Date.now()
+    const { task } = await run(
+      fake,
+      base,
+      spec(workspace, { timeoutMs: 1000 }),
+      {
+        hostGraceMs: 200,
+      },
+    )
+    const end = await task.done
+    expect(end.reason).toBe('timeout')
+    expect(fake.closed()).toBe(true)
+    expect(Date.now() - started).toBeLessThan(5000)
   })
 
   test('scrubbing takes the longest secret first and leaves short values alone', () => {
