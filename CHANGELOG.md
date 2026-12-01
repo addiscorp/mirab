@@ -23,6 +23,28 @@ version; CI checks it (`scripts/changelog.ts check`), and the `no-changelog`
 label skips the check for CI-only or docs-only changes. The version bump PR
 opens the next section.
 
+## 0.2.3
+
+### Added
+
+- **`mirab control`: `task` and `task_stop`**, a contained task: one command
+  run to its end in a VM of its own, for a program that hands work to a
+  terminal agent (`docs/control.md`, `src/task.ts`). The VM has a copy of one
+  folder (`workspace`) and no other file of the host's, no network device,
+  and the station as its only way out, which lets it reach the hosts the task
+  names (`domains`, no wildcards) and one model route (`route`: `claude`,
+  the token from harar, never in the VM). It ends by itself, by `task_stop`,
+  or at its time or output limit; ended from outside, the VM is killed and
+  nothing comes back. Ending by itself, what it changed comes back to
+  `workspace`, up to `max_sync_bytes`. New events: `task_output` (each line
+  it printed), `task_request` (each request the station passed on or refused,
+  from the station's audit lines, outside the VM) and `task_exited`. The
+  protocol number stays 1: nothing an existing client reads has changed. A
+  mirab older than 0.2.3 answers `task` with `bad_request`.
+- **`task`: `secret_files` and `secret_env`**, for a program that must hold its own sign-in (a subscription CLI signed in as the person who runs it). The files are written into the VM at launch (absolute guest paths outside `/workspace`, so they never sync back; mode 0600 or less; at most 8 secrets of 64 KiB each), and the variables are given to the program. Both go with the VM. Neither appears in any event, log or audit line, and their bytes are replaced with `[secret]` in every line the program prints and in a failure's note. The station's proxy variables are still set last, so a secret can't move the program off the station.
+- **`task`'s time limit is held on the host too:** 5 s after `timeout_ms` the host ends the VM itself, whatever the guest says (a process that leaves its group, or a stopped guest agent, can't keep a VM alive past its limit). A secret file's path must already be normalised (`//workspace/x`, `/./workspace/x` and a trailing `/` are refused).
+- **The `mirab` crate: `Client::task`, `TaskSpec`, `Task`, `TaskStopper`**, `SecretFile` and `SecretValue` (whose `Debug` never shows the value), and the `TaskRequest`, `TaskEndReason` and `TaskParamsRoute` types.
+
 ## 0.2.2
 
 ### Added

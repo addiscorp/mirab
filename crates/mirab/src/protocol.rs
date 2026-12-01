@@ -162,6 +162,27 @@ pub enum Event {
         text: Option<String>,
         ts: String,
     },
+    #[serde(rename = "task_output")]
+    TaskOutput {
+        session: String,
+        line: String,
+    },
+    #[serde(rename = "task_request")]
+    TaskRequest {
+        session: String,
+        request: TaskRequest,
+    },
+    #[serde(rename = "task_exited")]
+    TaskExited {
+        session: String,
+        reason: TaskEndReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync: Option<SyncSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     #[serde(rename = "spawn_exited")]
     SpawnExited {
         session: String,
@@ -596,6 +617,79 @@ pub struct SyncSummary {
     pub recovery: Option<Recovery>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TaskEndReason {
+    #[serde(rename = "exited")]
+    Exited,
+    #[serde(rename = "stopped")]
+    Stopped,
+    #[serde(rename = "timeout")]
+    Timeout,
+    #[serde(rename = "output_limit")]
+    OutputLimit,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskParams {
+    pub program: String,
+    pub args: Vec<String>,
+    pub workspace: String,
+    pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<TaskParamsRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_files: Option<Vec<TaskParamsSecretFilesItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<std::collections::BTreeMap<String, String>>,
+    pub timeout_ms: i64,
+    pub max_output_bytes: i64,
+    pub max_sync_bytes: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TaskParamsRoute {
+    #[serde(rename = "claude")]
+    Claude,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskParamsSecretFilesItem {
+    pub path: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskRequest {
+    pub at: String,
+    pub kind: String,
+    pub target: String,
+    pub allowed: bool,
+    pub result: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskResult {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskStopParams {
+    pub session: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskStopResult {
+
+}
+
 impl Operation for HelloParams {
     const OP: &'static str = "hello";
     type Result = HelloResult;
@@ -669,6 +763,16 @@ impl Operation for SpawnedParams {
 impl Operation for SpawnSendParams {
     const OP: &'static str = "spawn_send";
     type Result = SpawnSendResult;
+}
+
+impl Operation for TaskParams {
+    const OP: &'static str = "task";
+    type Result = TaskResult;
+}
+
+impl Operation for TaskStopParams {
+    const OP: &'static str = "task_stop";
+    type Result = TaskStopResult;
 }
 
 impl Operation for SpawnStopParams {

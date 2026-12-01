@@ -122,6 +122,84 @@ describe('mirab control', () => {
     }
   })
 
+  test('a task is answered first, then its output, its requests and its end; a bad spec starts nothing', async () => {
+    await mkdir(resolve('.tmp'), { recursive: true })
+    const base = await mkdtemp(join(resolve('.tmp'), 'ct-'))
+    const workspace = join(base, 'w')
+    await mkdir(workspace)
+    const input = new PassThrough()
+    const out: Record<string, any>[] = []
+    let ended: () => void
+    const exited = new Promise<void>((r) => (ended = r))
+    let booted = 0
+    const iso = {
+      level: 'vm',
+      backend: 'fake',
+      label: 'fake',
+      guestPath: (p: string) => p,
+      put: async () => {},
+      exec: async (_argv: string[], options: any) => {
+        await options.onLine('hello from the guest')
+        return 0
+      },
+      files: { list: async () => [], read: async () => Buffer.alloc(0) },
+      onGuestConnect: async () => {},
+      close: async () => {},
+    }
+    const done = serveControl({
+      input,
+      write: (line) => {
+        const frame = JSON.parse(line)
+        out.push(frame)
+        if (frame.event === 'task_exited') ended()
+      },
+      configDir: join(base, 'cfg'),
+      version: '1.2.3',
+      self: ['false'],
+      boot: async () => {
+        booted++
+        return iso as any
+      },
+    })
+    const task = {
+      program: 'claude',
+      args: ['-p', 'hi'],
+      workspace,
+      domains: [],
+      timeout_ms: 60_000,
+      max_output_bytes: 4096,
+      max_sync_bytes: 4096,
+    }
+    try {
+      for (const line of [
+        hello,
+        { id: 2, op: 'task', params: { ...task, program: '/bin/sh' } },
+        { id: 3, op: 'task', params: { ...task, domains: ['*.example.com'] } },
+        { id: 4, op: 'task', params: { ...task, workspace: 'relative' } },
+        { id: 5, op: 'task_stop', params: { session: 't_none' } },
+        { id: 6, op: 'task', params: task },
+      ])
+        input.write(JSON.stringify(line) + '\n')
+      await exited
+      for (const id of [2, 3, 4]) expect(errorOf(out, id)).toBe('bad_request')
+      expect(errorOf(out, 5)).toBe('no_session')
+      expect(booted).toBe(1)
+      const answer = out.findIndex((f) => f.id === 6)
+      const session = out[answer]!.result.session
+      const events = out.filter((f) => f.session === session)
+      expect(events.map((e) => e.event)).toEqual(['task_output', 'task_exited'])
+      expect(out.findIndex((f) => f.event === 'task_output')).toBeGreaterThan(
+        answer,
+      )
+      expect(events[0]!.line).toBe('hello from the guest')
+      expect(events[1]).toMatchObject({ reason: 'exited', code: 0 })
+    } finally {
+      input.end()
+      await done
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+
   test('the sync summary carries everything the protocol names', () => {
     const summary = syncSummary({
       written: ['a'],

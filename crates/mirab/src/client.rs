@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -132,13 +132,16 @@ fn session_of(event: &Event) -> &str {
         | Event::Log { session, .. }
         | Event::Exited { session, .. }
         | Event::SpawnState { session, .. }
+        | Event::TaskOutput { session, .. }
+        | Event::TaskRequest { session, .. }
+        | Event::TaskExited { session, .. }
         | Event::SpawnExited { session, .. } => session,
     }
 }
 
 /// Whether this event is the last its session will send.
 fn ends(event: &Event) -> bool {
-    matches!(event, Event::SpawnExited { .. })
+    matches!(event, Event::SpawnExited { .. } | Event::TaskExited { .. })
 }
 
 fn route(shared: &Shared, line: &str) -> Result<(), Error> {
@@ -351,6 +354,47 @@ impl Client {
         })
     }
 
+    /// Runs one command to its end in a VM of its own: a contained task.
+    ///
+    /// The VM has only the files in `spec.workspace` (a copy), no network but
+    /// the station, and reaches only `spec.domains` and `spec.route`. Its
+    /// events are every line it printed ([`Event::TaskOutput`]), every request
+    /// the station let through or refused ([`Event::TaskRequest`]), and its
+    /// end ([`Event::TaskExited`]), after which the VM is gone.
+    pub async fn task(&self, spec: TaskSpec) -> Result<Task, Error> {
+        let result = self
+            .shared
+            .call(&TaskParams {
+                program: spec.program,
+                args: spec.args,
+                workspace: absolute(&spec.workspace)?,
+                domains: spec.domains,
+                route: spec.route,
+                env: (!spec.env.is_empty()).then_some(spec.env),
+                secret_files: (!spec.secret_files.is_empty()).then(|| {
+                    spec.secret_files
+                        .into_iter()
+                        .map(|f| TaskParamsSecretFilesItem {
+                            path: f.path,
+                            content: f.content.0,
+                            mode: f.mode.map(i64::from),
+                        })
+                        .collect()
+                }),
+                secret_env: (!spec.secret_env.is_empty())
+                    .then(|| spec.secret_env.into_iter().map(|(k, v)| (k, v.0)).collect()),
+                timeout_ms: spec.timeout.as_millis().min(i64::MAX as u128) as i64,
+                max_output_bytes: spec.max_output_bytes.min(i64::MAX as u64) as i64,
+                max_sync_bytes: spec.max_sync_bytes.min(i64::MAX as u64) as i64,
+            })
+            .await?;
+        Ok(Task {
+            id: result.session,
+            pid: result.pid.and_then(|p| u32::try_from(p).ok()),
+            shared: self.shared.clone(),
+        })
+    }
+
     /// The sub-agents this client spawned that are still running.
     pub async fn spawned(&self) -> Result<Vec<SpawnedSession>, Error> {
         Ok(self.shared.call(&SpawnedParams {}).await?.sessions)
@@ -502,6 +546,130 @@ fn take_events(shared: &Shared, session: &str) -> Result<EventStream, Error> {
         return Err(Error::EventsTaken);
     }
     Ok(EventStream::new(routes.queue(session)))
+}
+
+/// What a contained task runs, and what it may reach ([`Client::task`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskSpec {
+    /// The program, by name on the guest image's PATH (`claude`).
+    pub program: String,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// A folder on this machine, copied into the VM at `/workspace`: the only
+    /// files the VM has. What the task changed comes back to it when the task
+    /// ends by itself.
+    pub workspace: PathBuf,
+    /// Hosts the VM may reach through the station. Everything else is refused.
+    pub domains: Vec<String>,
+    /// The model route whose credential the station adds on the way out.
+    pub route: Option<TaskParamsRoute>,
+    /// Extra environment for the program. Never a secret: use `secret_env`.
+    pub env: BTreeMap<String, String>,
+    /// The program's own sign-in, written into this VM at launch and gone
+    /// with it (absolute guest paths outside `/workspace`). Never in an event
+    /// or log, and scrubbed from what the program prints.
+    pub secret_files: Vec<SecretFile>,
+    /// Like `secret_files`, as environment variables for the program.
+    pub secret_env: BTreeMap<String, SecretValue>,
+    /// The task is ended, with its VM, when it has run this long.
+    pub timeout: Duration,
+    /// The task is ended when it has printed more than this.
+    pub max_output_bytes: u64,
+    /// Changes larger than this in all don't come back.
+    pub max_sync_bytes: u64,
+}
+
+/// A file written into a task's VM at launch (see [`TaskSpec::secret_files`]).
+#[derive(Clone, PartialEq)]
+pub struct SecretFile {
+    /// Absolute guest path, outside `/workspace`.
+    pub path: String,
+    /// What the file holds.
+    pub content: SecretValue,
+    /// Defaults to 0600.
+    pub mode: Option<u32>,
+}
+
+impl std::fmt::Debug for SecretFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretFile")
+            .field("path", &self.path)
+            .field("content", &self.content)
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+/// A secret value: its `Debug` never shows it.
+#[derive(Clone, PartialEq)]
+pub struct SecretValue(pub String);
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[secret]")
+    }
+}
+
+/// A contained task started with [`Client::task`].
+pub struct Task {
+    id: String,
+    pid: Option<u32>,
+    shared: Arc<Shared>,
+}
+
+impl Task {
+    /// Its session id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The process on this machine that is its VM.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Its events, ending with [`Event::TaskExited`]. Can be taken once.
+    pub fn events(&self) -> Result<EventStream, Error> {
+        take_events(&self.shared, &self.id)
+    }
+
+    /// A handle that can stop the task from elsewhere.
+    pub fn stopper(&self) -> TaskStopper {
+        TaskStopper {
+            id: self.id.clone(),
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// Ends the VM now, from the host: everything running in it goes with
+    /// it, and nothing it changed comes back.
+    pub async fn stop(&self) -> Result<(), Error> {
+        self.stopper().stop().await
+    }
+}
+
+/// Stops one task ([`Task::stopper`]).
+#[derive(Clone)]
+pub struct TaskStopper {
+    id: String,
+    shared: Arc<Shared>,
+}
+
+impl TaskStopper {
+    /// Ends the task's VM now. A task that already ended is not an error.
+    pub async fn stop(&self) -> Result<(), Error> {
+        let params = TaskStopParams {
+            session: self.id.clone(),
+        };
+        match self.shared.call(&params).await {
+            Ok(_) => Ok(()),
+            Err(Error::Control {
+                code: ControlErrorCode::NoSession,
+                ..
+            }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// A sub-agent started with [`Client::spawn`].

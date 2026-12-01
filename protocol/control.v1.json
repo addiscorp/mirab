@@ -555,6 +555,157 @@
           ],
           "additionalProperties": false
         },
+        "task": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "properties": {
+                "program": {
+                  "type": "string"
+                },
+                "args": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "workspace": {
+                  "type": "string"
+                },
+                "domains": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "route": {
+                  "type": "string",
+                  "enum": [
+                    "claude"
+                  ]
+                },
+                "env": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "secret_files": {
+                  "maxItems": 8,
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "content": {
+                        "type": "string"
+                      },
+                      "mode": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": [
+                      "path",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "secret_env": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "timeout_ms": {
+                  "type": "integer",
+                  "minimum": 1000,
+                  "maximum": 3600000
+                },
+                "max_output_bytes": {
+                  "type": "integer",
+                  "minimum": 1024,
+                  "maximum": 67108864
+                },
+                "max_sync_bytes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2147483648
+                }
+              },
+              "required": [
+                "program",
+                "args",
+                "workspace",
+                "domains",
+                "timeout_ms",
+                "max_output_bytes",
+                "max_sync_bytes"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "session": {
+                  "type": "string"
+                },
+                "pid": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": [
+                "session"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "params",
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        "task_stop": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "properties": {
+                "session": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "session"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "params",
+            "result"
+          ],
+          "additionalProperties": false
+        },
         "spawn_stop": {
           "type": "object",
           "properties": {
@@ -613,6 +764,8 @@
         "spawn",
         "spawned",
         "spawn_send",
+        "task",
+        "task_stop",
         "spawn_stop"
       ],
       "additionalProperties": false
@@ -1439,6 +1592,80 @@
           "properties": {
             "event": {
               "type": "string",
+              "const": "task_output"
+            },
+            "session": {
+              "type": "string"
+            },
+            "line": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "session",
+            "line"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "task_request"
+            },
+            "session": {
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/TaskRequest"
+            }
+          },
+          "required": [
+            "event",
+            "session",
+            "request"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "task_exited"
+            },
+            "session": {
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/TaskEndReason"
+            },
+            "code": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            "sync": {
+              "$ref": "#/$defs/SyncSummary"
+            },
+            "note": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "session",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
               "const": "spawn_exited"
             },
             "session": {
@@ -1550,6 +1777,44 @@
         "hash"
       ],
       "additionalProperties": false
+    },
+    "TaskRequest": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "allowed": {
+          "type": "boolean"
+        },
+        "result": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "kind",
+        "target",
+        "allowed",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "TaskEndReason": {
+      "type": "string",
+      "enum": [
+        "exited",
+        "stopped",
+        "timeout",
+        "output_limit",
+        "failed"
+      ]
     },
     "ControlError": {
       "type": "object",
