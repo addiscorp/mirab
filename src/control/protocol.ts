@@ -263,8 +263,23 @@ export const operations = {
       domains: z.array(z.string()),
       /** The model route whose credential the station adds on the way out. */
       route: z.enum(['claude']).optional(),
-      /** Extra environment for the program. Never a secret. */
+      /** Extra environment for the program. Never a secret: see secret_env. */
       env: z.record(z.string(), z.string()).optional(),
+      /** The program's own sign-in, written into this VM at launch and gone
+       *  with it: absolute guest paths outside /workspace. Never in an event
+       *  or log; scrubbed from the program's output. */
+      secret_files: z
+        .array(
+          z.object({
+            path: z.string(),
+            content: z.string(),
+            mode: z.number().int().optional(),
+          }),
+        )
+        .max(8)
+        .optional(),
+      /** Like secret_files, as environment variables for the program. */
+      secret_env: z.record(z.string(), z.string()).optional(),
       timeout_ms: z.number().int().min(1000).max(3_600_000),
       max_output_bytes: z
         .number()

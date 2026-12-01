@@ -52,7 +52,9 @@ mod events;
 #[rustfmt::skip]
 pub mod protocol;
 
-pub use client::{Client, Session, SpawnedAgent, Task, TaskSpec, TaskStopper};
+pub use client::{
+    Client, SecretFile, SecretValue, Session, SpawnedAgent, Task, TaskSpec, TaskStopper,
+};
 pub use discover::Mirab;
 pub use error::Error;
 pub use events::EventStream;

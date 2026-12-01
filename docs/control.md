@@ -65,12 +65,27 @@ for a program that hands a job to a terminal agent and wants it contained:
 - **Ending.** `task_stop`, the time limit and the output limit all end the VM
   from the host (the helper process is killed, so everything in the guest
   goes with it), and then nothing comes back. `reason` says which.
+- **The program's own sign-in** (`secret_files`, `secret_env`), for a
+  subscription CLI that must hold the person's credential. Files are written
+  into this VM at launch, at absolute guest paths outside `/workspace` (so
+  they never sync back), mode 0600 or less. Variables go to the program's
+  environment, under the station's proxy variables, which are set last. Both
+  are gone with the VM. They never appear in an event, a log or an audit line,
+  and their bytes are replaced with `[secret]` in every `task_output` line and
+  in a failure's `note`. Prefer `route` when the station can add the
+  credential instead: then the VM never holds it.
+
+  ```json
+  "secret_files":[{"path":"/root/.codex/auth.json","content":"{…}"}],
+  "secret_env":{"CLAUDE_CODE_OAUTH_TOKEN":"…"}
+  ```
 - **The program** is a name on the guest image's PATH, never a host path.
   The published image has `claude`.
 
 ## What it keeps
 
-- **No secret passes through.** The station gets keys from harar. A held
+- **No secret passes through,** except a task's own sign-in, which goes only
+  into that task's VM (above). The station gets keys from harar. A held
   request names them by placeholder and secret name.
 - **Approvals stay where they were.** A first `start` records the project's
   reach, as a first `mirab dev` does. Widening it is `mirab manifest approve`,

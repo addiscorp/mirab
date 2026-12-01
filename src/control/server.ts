@@ -371,6 +371,8 @@ export async function serveControl(o: ControlOptions): Promise<void> {
         domains: p.domains,
         route: p.route,
         env: p.env,
+        secretFiles: p.secret_files,
+        secretEnv: p.secret_env,
         timeoutMs: p.timeout_ms,
         maxOutputBytes: p.max_output_bytes,
         maxSyncBytes: p.max_sync_bytes,

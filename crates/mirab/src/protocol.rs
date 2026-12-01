@@ -641,6 +641,10 @@ pub struct TaskParams {
     pub route: Option<TaskParamsRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_files: Option<Vec<TaskParamsSecretFilesItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<std::collections::BTreeMap<String, String>>,
     pub timeout_ms: i64,
     pub max_output_bytes: i64,
     pub max_sync_bytes: i64,
@@ -650,6 +654,14 @@ pub struct TaskParams {
 pub enum TaskParamsRoute {
     #[serde(rename = "claude")]
     Claude,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskParamsSecretFilesItem {
+    pub path: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

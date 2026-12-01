@@ -204,6 +204,8 @@ read -r line"#
             domains: vec![],
             route: None,
             env: Default::default(),
+            secret_files: vec![],
+            secret_env: Default::default(),
             timeout: Duration::from_secs(60),
             max_output_bytes: 4096,
             max_sync_bytes: 4096,
@@ -230,4 +232,36 @@ read -r line"#
     ));
     assert_eq!(seen.len(), 3, "the stream ends with the task");
     task.stop().await.unwrap();
+}
+
+/// A secret in a task spec never shows in its Debug output.
+#[test]
+fn a_task_specs_secrets_never_show_in_debug() {
+    let spec = TaskSpec {
+        program: "codex".into(),
+        args: vec![],
+        workspace: "/w".into(),
+        domains: vec![],
+        route: None,
+        env: Default::default(),
+        secret_files: vec![mirab::SecretFile {
+            path: "/root/.codex/auth.json".into(),
+            content: mirab::SecretValue("tok-abcdef0123456789".into()),
+            mode: None,
+        }],
+        secret_env: [(
+            "TOKEN".to_string(),
+            mirab::SecretValue("env-abcdef0123456789".into()),
+        )]
+        .into(),
+        timeout: Duration::from_secs(60),
+        max_output_bytes: 4096,
+        max_sync_bytes: 4096,
+    };
+    let shown = format!("{spec:?}");
+    assert!(
+        !shown.contains("tok-abcdef") && !shown.contains("env-abcdef"),
+        "{shown}"
+    );
+    assert!(shown.contains("/root/.codex/auth.json"));
 }

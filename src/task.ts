@@ -48,7 +48,38 @@ export const TASK_LIMITS = {
   maxWorkspaceBytes: 2 * 1024 * 1024 * 1024,
   maxDomains: 32,
   maxArgs: 256,
+  maxSecrets: 8,
+  maxSecretBytes: 64 * 1024,
 } as const
+
+/** The guest path a secret file may be written to: absolute, plain, and
+ *  never inside the workspace (which comes back to the host). */
+const SECRET_PATH = /^\/(?!workspace(\/|$))[A-Za-z0-9._\-/]{1,255}$/
+
+/** Every secret value a task holds, for scrubbing what it prints. Short
+ *  values are left alone: scrubbing them would mangle ordinary output. */
+export function secretValues(spec: TaskSpec): string[] {
+  const values = [
+    ...(spec.secretFiles ?? []).map((f) => f.content),
+    ...Object.values(spec.secretEnv ?? {}),
+  ]
+  // Also each line of a file, so a JSON file's token printed alone is caught.
+  const pieces = values.flatMap((v) => [
+    v,
+    ...v.split(/["\s,:{}]+/).filter((p) => p.length >= 16),
+  ])
+  return [...new Set(pieces.filter((v) => v.length >= 8))].sort(
+    (a, b) => b.length - a.length,
+  )
+}
+
+/** `line` with every secret value replaced. */
+export function scrub(line: string, secrets: string[]): string {
+  let out = line
+  for (const s of secrets)
+    if (out.includes(s)) out = out.split(s).join('[secret]')
+  return out
+}
 
 export interface TaskSpec {
   /** The program, by name: it must be on the guest image's PATH. */
@@ -60,12 +91,28 @@ export interface TaskSpec {
   domains: string[]
   /** The model route whose credential the station adds on the way out. */
   route?: TaskRoute
-  /** Extra environment for the program. Never a secret: the VM can read it. */
+  /** Extra environment for the program. Never a secret: use `secretEnv`. */
   env?: Record<string, string>
+  /** A sign-in the program needs, written into the guest at launch and gone
+   *  with the VM: for a program that must hold its own credential (a
+   *  subscription CLI signed in as the person). Never under /workspace, so
+   *  never synced back; never in an event, a log or the audit; and its bytes
+   *  are scrubbed from every line the program prints. */
+  secretFiles?: SecretFile[]
+  /** Like `secretFiles`, as environment variables for the program. */
+  secretEnv?: Record<string, string>
   timeoutMs: number
   maxOutputBytes: number
   /** The most (in bytes) the task's changes may come to and still come back. */
   maxSyncBytes: number
+}
+
+export interface SecretFile {
+  /** Absolute guest path, outside /workspace. */
+  path: string
+  content: string
+  /** Defaults to 0600. */
+  mode?: number
 }
 
 /** One request the station decided, from its audit log. Never a key. */
@@ -123,6 +170,23 @@ export function taskProblem(spec: TaskSpec): string | undefined {
     return `route is one of ${TASK_ROUTES.join(', ')}`
   for (const k of Object.keys(spec.env ?? {}))
     if (!ENV_NAME.test(k)) return `env ${k} isn't a variable name`
+  const files = spec.secretFiles ?? []
+  const secretEnv = Object.entries(spec.secretEnv ?? {})
+  if (files.length + secretEnv.length > TASK_LIMITS.maxSecrets)
+    return `at most ${TASK_LIMITS.maxSecrets} secrets`
+  for (const f of files) {
+    if (!SECRET_PATH.test(f.path) || f.path.split('/').includes('..'))
+      return 'a secret file is an absolute guest path outside /workspace'
+    if (Buffer.byteLength(f.content) > TASK_LIMITS.maxSecretBytes)
+      return 'a secret file is at most 64 KiB'
+    if (f.mode !== undefined && (f.mode & ~0o600) !== 0)
+      return 'a secret file is readable by its owner only (mode 0600 or less)'
+  }
+  for (const [k, v] of secretEnv) {
+    if (!ENV_NAME.test(k)) return `secret env ${k} isn't a variable name`
+    if (Buffer.byteLength(v) > TASK_LIMITS.maxSecretBytes)
+      return 'a secret value is at most 64 KiB'
+  }
   if (!(spec.timeoutMs >= 1000 && spec.timeoutMs <= TASK_LIMITS.maxTimeoutMs))
     return 'timeoutMs is between a second and an hour'
   if (!(
@@ -342,6 +406,7 @@ export async function startTask(o: TaskOptions): Promise<Task> {
       LANG: 'C.UTF-8',
       ...guestGitEnvironment(),
       ...spec.env,
+      ...spec.secretEnv,
       // The proxy last: a task can't point its program around the station.
       HTTPS_PROXY: GUEST_PROXY,
       HTTP_PROXY: GUEST_PROXY,
@@ -352,10 +417,15 @@ export async function startTask(o: TaskOptions): Promise<Task> {
       ...station.env,
     }
     if (spec.route === 'claude') env = withClaudeRoute(env, GUEST_PROXY)
+    // The sign-in, written into this VM only. It goes with the VM.
+    for (const f of spec.secretFiles ?? [])
+      await iso.put(f.path, f.content, f.mode ?? 0o600)
   } catch (e) {
     await close()
-    throw e
+    // Never pass on a message that might quote what was being written.
+    throw new Error(scrub((e as Error).message, secretValues(spec)))
   }
+  const secrets = secretValues(spec)
 
   const abort = new AbortController()
   let ended: TaskEndReason | undefined
@@ -375,7 +445,7 @@ export async function startTask(o: TaskOptions): Promise<Task> {
       if (ended) return
       printed += Buffer.byteLength(line) + 1
       if (printed > spec.maxOutputBytes) return end('output_limit')
-      o.onOutput(line)
+      o.onOutput(scrub(line, secrets))
     },
   })
   const done = (async (): Promise<TaskEnd> => {
@@ -394,7 +464,7 @@ export async function startTask(o: TaskOptions): Promise<Task> {
     }
     if (failure !== undefined) {
       await close()
-      return { reason: 'failed', note: failure }
+      return { reason: 'failed', note: scrub(failure, secrets) }
     }
     let sync: SyncResult | undefined
     let note: string | undefined

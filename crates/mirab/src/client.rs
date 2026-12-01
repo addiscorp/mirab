@@ -371,6 +371,18 @@ impl Client {
                 domains: spec.domains,
                 route: spec.route,
                 env: (!spec.env.is_empty()).then_some(spec.env),
+                secret_files: (!spec.secret_files.is_empty()).then(|| {
+                    spec.secret_files
+                        .into_iter()
+                        .map(|f| TaskParamsSecretFilesItem {
+                            path: f.path,
+                            content: f.content.0,
+                            mode: f.mode.map(i64::from),
+                        })
+                        .collect()
+                }),
+                secret_env: (!spec.secret_env.is_empty())
+                    .then(|| spec.secret_env.into_iter().map(|(k, v)| (k, v.0)).collect()),
                 timeout_ms: spec.timeout.as_millis().min(i64::MAX as u128) as i64,
                 max_output_bytes: spec.max_output_bytes.min(i64::MAX as u64) as i64,
                 max_sync_bytes: spec.max_sync_bytes.min(i64::MAX as u64) as i64,
@@ -551,14 +563,51 @@ pub struct TaskSpec {
     pub domains: Vec<String>,
     /// The model route whose credential the station adds on the way out.
     pub route: Option<TaskParamsRoute>,
-    /// Extra environment for the program. Never a secret: the VM can read it.
+    /// Extra environment for the program. Never a secret: use `secret_env`.
     pub env: BTreeMap<String, String>,
+    /// The program's own sign-in, written into this VM at launch and gone
+    /// with it (absolute guest paths outside `/workspace`). Never in an event
+    /// or log, and scrubbed from what the program prints.
+    pub secret_files: Vec<SecretFile>,
+    /// Like `secret_files`, as environment variables for the program.
+    pub secret_env: BTreeMap<String, SecretValue>,
     /// The task is ended, with its VM, when it has run this long.
     pub timeout: Duration,
     /// The task is ended when it has printed more than this.
     pub max_output_bytes: u64,
     /// Changes larger than this in all don't come back.
     pub max_sync_bytes: u64,
+}
+
+/// A file written into a task's VM at launch (see [`TaskSpec::secret_files`]).
+#[derive(Clone, PartialEq)]
+pub struct SecretFile {
+    /// Absolute guest path, outside `/workspace`.
+    pub path: String,
+    /// What the file holds.
+    pub content: SecretValue,
+    /// Defaults to 0600.
+    pub mode: Option<u32>,
+}
+
+impl std::fmt::Debug for SecretFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretFile")
+            .field("path", &self.path)
+            .field("content", &self.content)
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+/// A secret value: its `Debug` never shows it.
+#[derive(Clone, PartialEq)]
+pub struct SecretValue(pub String);
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[secret]")
+    }
 }
 
 /// A contained task started with [`Client::task`].

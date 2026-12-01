@@ -17,6 +17,8 @@ import type { Entry, ExecOptions, Isolation } from './isolation/session'
 import { GUEST_PROXY } from './station/gateway'
 import {
   requestFromAudit,
+  scrub,
+  secretValues,
   startTask,
   taskProblem,
   type TaskRequest,
@@ -133,6 +135,89 @@ async function run(
   })
   return { task, output, requests }
 }
+
+describe("a task's sign-in", () => {
+  const TOKEN = 'sk-ant-oat01-' + 'Q'.repeat(40)
+  const FILE = JSON.stringify({
+    tokens: { access_token: 'acc-' + 'Z'.repeat(32) },
+  })
+
+  test('a secret file goes only outside /workspace, small and owner-only', () => {
+    const ok = spec('/w')
+    const file = (path: string, mode?: number) => ({
+      ...ok,
+      secretFiles: [{ path, content: 'x', mode }],
+    })
+    expect(taskProblem(file('/root/.codex/auth.json'))).toBeUndefined()
+    expect(taskProblem(file('/workspace/auth.json'))).toContain('/workspace')
+    expect(taskProblem(file('/workspace'))).toContain('/workspace')
+    expect(taskProblem(file('relative/auth.json'))).toContain('absolute')
+    expect(taskProblem(file('/root/../workspace/x'))).toContain('/workspace')
+    expect(taskProblem(file('/root/.x', 0o644))).toContain('owner')
+    expect(
+      taskProblem({
+        ...ok,
+        secretFiles: [{ path: '/root/x', content: 'a'.repeat(65 * 1024) }],
+      }),
+    ).toContain('64 KiB')
+    expect(taskProblem({ ...ok, secretEnv: { 'A B': 'x' } })).toContain(
+      'secret env',
+    )
+  })
+
+  test('the sign-in is written into the VM at launch, the program gets it, and what it prints never shows it', async () => {
+    const { base, workspace } = await folder()
+    const put: { path: string; content: string; mode?: number }[] = []
+    const fake = fakeVm(base, async ({ options }) => {
+      // The program prints its own token, and a line quoting the file's.
+      await options.onLine(`token=${options.env.CLAUDE_CODE_OAUTH_TOKEN}`)
+      await options.onLine(`access_token: acc-${'Z'.repeat(32)}`)
+      await options.onLine('done')
+      return 0
+    })
+    fake.iso.put = async (path, content, mode) => {
+      put.push({ path, content: String(content), mode })
+    }
+    const { task, output } = await run(
+      fake,
+      base,
+      spec(workspace, {
+        secretFiles: [{ path: '/root/.codex/auth.json', content: FILE }],
+        secretEnv: { CLAUDE_CODE_OAUTH_TOKEN: TOKEN },
+      }),
+    )
+    const end = await task.done
+    expect(end.reason).toBe('exited')
+    expect(put).toEqual([
+      { path: '/root/.codex/auth.json', content: FILE, mode: 0o600 },
+    ])
+    expect(fake.ran[0]!.options.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(TOKEN)
+    expect(output).toEqual(['token=[secret]', 'access_token: [secret]', 'done'])
+    const everything = JSON.stringify({ output, end })
+    expect(everything).not.toContain(TOKEN)
+    expect(everything).not.toContain('Z'.repeat(32))
+  })
+
+  test("a secret can't be moved off the station's proxy by its name", async () => {
+    const { base, workspace } = await folder()
+    const fake = fakeVm(base, async () => 0)
+    const { task } = await run(
+      fake,
+      base,
+      spec(workspace, { secretEnv: { HTTPS_PROXY: 'http://elsewhere:1' } }),
+    )
+    await task.done
+    expect(fake.ran[0]!.options.env.HTTPS_PROXY).toBe(GUEST_PROXY)
+  })
+
+  test('scrubbing takes the longest secret first and leaves short values alone', () => {
+    const secrets = secretValues(
+      spec('/w', { secretEnv: { A: 'abcdefgh-long-token', B: 'abc' } }),
+    )
+    expect(secrets).toEqual(['abcdefgh-long-token'])
+    expect(scrub('x abcdefgh-long-token abc', secrets)).toBe('x [secret] abc')
+  })
+})
 
 describe('a contained task', () => {
   test('a spec is checked before any VM starts', () => {
