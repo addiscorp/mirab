@@ -3,7 +3,14 @@
 // how it ends. The VM itself is covered by task.e2e.test.ts.
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { connect, createServer, type Server } from 'node:net'
 import { join, resolve } from 'node:path'
 import type { Entry, ExecOptions, Isolation } from './isolation/session'
@@ -336,6 +343,8 @@ describe('a contained task', () => {
       'one\ntwo\n',
     )
     expect(fake.ran[0]!.argv).toEqual(['claude', '-p', 'hello'])
+    // Nothing of the task is left in mirab's state folder.
+    expect((await readdir(base)).filter((n) => n.startsWith('t_'))).toEqual([])
     expect(fake.ran[0]!.options.cwd).toBe('/workspace')
   })
 

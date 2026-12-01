@@ -16,7 +16,7 @@
 //   every process in the guest goes with it. A time limit and an output limit
 //   do the same.
 import { createReadStream, watch, type FSWatcher } from 'node:fs'
-import { mkdir, mkdtemp, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
@@ -277,7 +277,12 @@ export async function startTask(o: TaskOptions): Promise<Task> {
         dir,
         o.log,
       ))
-  const iso = await boot(spec.workspace, vmDir)
+  const iso = await boot(spec.workspace, vmDir).catch(async (e) => {
+    // No VM: nothing of the task stays.
+    await rm(auditDir, { recursive: true, force: true })
+    await rm(vmDir, { recursive: true, force: true })
+    throw e
+  })
   const audit = follow(auditLog, (line) => {
     const request = requestFromAudit(line)
     if (request) o.onRequest(request)
@@ -289,6 +294,9 @@ export async function startTask(o: TaskOptions): Promise<Task> {
       await iso.close().catch((e) => o.log?.(`closing the VM: ${e.message}`))
       await audit.drain()
       audit.close()
+      // Every line has been passed on: the task leaves nothing behind.
+      await rm(auditDir, { recursive: true, force: true })
+      await rm(vmDir, { recursive: true, force: true })
     })())
   let station: Awaited<ReturnType<typeof vmStation>> | undefined
   let env: Record<string, string>
