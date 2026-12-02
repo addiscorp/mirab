@@ -132,10 +132,13 @@ describe.skipIf(!configDir)('a contained task in a VM, live', () => {
     }
   }, 180_000)
 
-  test('the agent CLIs in the image are the versions guest-agent/components.json pins, and Codex has its code-mode host', async () => {
+  test('the agent CLIs in the image work as installed: their pinned versions, their own install checks, and Codex starts its code-mode host', async () => {
+    // guest-agent/tools-check.sh, the same check build-vm-guest.sh runs on the
+    // image, here inside a task VM with no network.
     const inv = loadGuestComponents()
     const codex = getComponent(inv, 'codex').version
     const claude = getComponent(inv, 'claude').version
+    const check = await readFile(resolve('guest-agent/tools-check.sh'), 'utf8')
     await mkdir(resolve('.tmp'), { recursive: true })
     const base = await mkdtemp(join(resolve('.tmp'), 'task-vm-'))
     const workspace = join(base, 'w')
@@ -146,17 +149,10 @@ describe.skipIf(!configDir)('a contained task in a VM, live', () => {
         configDir: configDir!,
         spec: {
           program: 'sh',
-          args: [
-            '-c',
-            // Codex runs every tool call through codex-code-mode-host, which
-            // it looks for next to itself; it takes no --version, so --help.
-            'echo "codex=$(codex --version 2>&1)"; echo "claude=$(claude --version 2>&1)"; ' +
-              'host="$(dirname "$(command -v codex)")/codex-code-mode-host"; ' +
-              'echo "host=$host"; test -x "$host" && echo "host-help=$("$host" --help 2>&1 | head -n 1)"',
-          ],
+          args: ['-c', check, 'tools-check', codex, claude],
           workspace,
           domains: [],
-          timeoutMs: 120_000,
+          timeoutMs: 180_000,
           maxOutputBytes: 1024 * 1024,
           maxSyncBytes: 0,
         },
@@ -165,17 +161,22 @@ describe.skipIf(!configDir)('a contained task in a VM, live', () => {
       })
       const end = await task.done
       const said = output.join('\n')
-      expect(end.reason).toBe('exited')
+      expect(end).toMatchObject({ reason: 'exited', code: 0 })
       expect(said).toContain(`codex=codex-cli ${codex}`)
-      expect(said).toContain('host=/usr/local/bin/codex-code-mode-host')
-      expect(said).toContain('host-help=Usage: codex-code-mode-host')
+      expect(said).toContain(`claude=${claude} (Claude Code)`)
+      expect(said).toContain('claude-doctor=ok /opt/tools/claude/')
+      // The host Codex itself started, from its own npm platform package.
       expect(said).toMatch(
-        new RegExp(`claude=${claude.replaceAll('.', '\\.')} \\(Claude Code\\)`),
+        /codex-code-mode-host=\/opt\/tools\/codex\/node_modules\/@openai\/codex-linux-(x64|arm64)\/vendor\/[^/]+\/bin\/codex-code-mode-host/,
       )
+      expect(said).toContain(
+        'codex-code-mode-host-help=Usage: codex-code-mode-host',
+      )
+      expect(said).toContain('tools-check: ok')
     } finally {
       await rm(base, { recursive: true, force: true })
     }
-  }, 180_000)
+  }, 240_000)
 
   test('claude -p as a task: the station adds the token, the command it ran is in its output, and what it tried beyond the route is refused', async () => {
     await mkdir(resolve('.tmp'), { recursive: true })

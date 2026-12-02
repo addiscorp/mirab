@@ -1,7 +1,9 @@
 # Hourly guest component update check (APS 29 §4 & §6): bun, claude, codex,
 # agy and kimi. Detect-and-propose only: read job fetches upstreams with no
 # write token; write job opens or updates at most one PR on
-# guest-agent/components.json + CHANGELOG.md and never merges or publishes.
+# guest-agent/components.json + CHANGELOG.md (and, for an agent CLI, its
+# guest-agent/tools/<id>/package.json + bun.lock, regenerated with the pinned
+# Bun) and never merges or publishes.
 name: Check guest updates (hourly)
 
 on:

@@ -2,7 +2,8 @@
 # in guest-agent/components.json (hourly ones included) at 09:00 UTC (02:00 MST).
 # Detect-and-propose only: read job fetches upstreams with no write token; write
 # job opens or updates at most one PR on guest-agent/components.json + CHANGELOG.md
-# and never merges or publishes.
+# (and, for an agent CLI, its guest-agent/tools/<id>/package.json + bun.lock,
+# regenerated with the pinned Bun) and never merges or publishes.
 name: Check guest updates (daily)
 
 on:

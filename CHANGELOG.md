@@ -58,9 +58,48 @@ opens the next section.
   - Claude Code 2.1.310 → 2.1.331 (its `stable` release manifest).
 
   Codex 0.173.0 and the Ubuntu base digest are unchanged.
+- **Guest image: Claude Code and Codex install with their makers' own npm
+  packages, pinned by lockfile** (`guest-agent/tools/<name>/`, aps#29,
+  avacanada/ava#128). The image copied single binaries out of release
+  archives, each pinned by a sha256 of ours; that missed Codex's
+  `codex-code-mode-host`. Now each tool is a package directory
+  (`package.json` with the exact version, `bun.lock` with every package it
+  pulls in, per platform, by the registry's sha512), installed by
+  `bun install --frozen-lockfile` into `/opt/tools/<name>`, with
+  `/usr/local/bin/claude` and `/usr/local/bin/codex` linking to the
+  packages' own bins. No install script runs. Same versions (Claude Code
+  2.1.331, Codex 0.173.0); the image is about 45 MB larger (Codex's package
+  also carries `rg`, `bwrap` and its voice host).
+- **`guest-agent/components.json` and a release's `<version>/components.json`:
+  the `claude` and `codex` entries** have no `sha256` map any more. Instead:
+  `upstream` is `{ "type": "npm", "package": …, "distTag"?: "stable" }`, and
+  `install` is `{ "manager": "bun", "dir", "prefix", "bin",
+  "trustedDependencies": [], "packages": [{ "name", "package", "version",
+  "integrity", "os"?, "cpu"?, "libc"?, "hasInstallScript"? }] }`, the tool's
+  own package first. Readers of the inventory (the /inside page) read
+  versions and integrity from there.
+- **`scripts/check-updates.ts`: a Claude Code or Codex update** is the new
+  version from the registry (`@anthropic-ai/claude-code`'s `stable` dist-tag,
+  `@openai/codex`'s `latest`). The PR bumps the tool's `package.json`,
+  regenerates its `bun.lock` with `bun install --lockfile-only` (the pinned
+  Bun, against the registry) and lists the new lockfile's packages in the
+  inventory, in one commit. The per-asset digest checks for these tools
+  (Claude Code's release manifest, Codex's GitHub assets) are gone; both stay
+  in the hourly lane.
 
 ### Added
 
+- **A release's `<version>/components.json` lists every Ubuntu package in the
+  guest image, with its version** (`ubuntu.installed.x64` and `.arm64`:
+  `[{ "package", "version" }]`, from `dpkg-query` at image build;
+  `bun scripts/guest-components.ts --publish`).
+- **`guest-agent/tools-check.sh`: the agent CLIs are checked as installed,
+  offline**, in every rootfs build (`scripts/build-vm-guest.sh`) and inside a
+  task VM (vm-linux CI): each CLI's version, `claude doctor`, and Codex
+  starting its code-mode host (found by Codex itself) which answers `--help`.
+- **`.github/workflows/tools-live.yml`**: one real task through each CLI in
+  a task VM, signed in with a test account (`src/tools.live.test.ts`);
+  manual for now, nightly once its secrets exist.
 - **The release archive pins the VM manifest** (`mirab-<platform>.tar.gz`,
   `lib/release.json` `vm_manifest`; `src/isolation/image.ts`
   `VM_MANIFEST_PINS`). A packaged mirab refuses a
@@ -127,13 +166,9 @@ opens the next section.
   tool call through a second program, `codex-code-mode-host`, which the image
   didn't have: every tool failed ("failed to spawn code-mode host
   /usr/local/bin/codex-code-mode-host: host executable was not found") and
-  the task changed nothing. The image now has it at
-  `/usr/local/bin/codex-code-mode-host` (mode 755), from the same
-  `rust-v0.173.0` release. It is two more assets of the `codex` entry (one
-  version, digests `code-mode-host-x64` and `code-mode-host-arm64`), so a
-  Codex update moves both or neither; `scripts/guest-components.ts` refuses
-  an entry whose digests and upstream assets differ. The compressed image
-  grows by about 25 MB.
+  the task changed nothing. Codex now comes from its own npm package (see
+  Changed), whose platform package carries the host next to `codex`, where
+  Codex looks for it. Every image build checks that Codex starts it.
 - **A host a `task` was refused is no longer an escalation** (`mirab
   control`'s `task`). The station refused it, as it should, and also recorded
   an ask for a person under `<config dir>/asks/`: it showed in `mirab

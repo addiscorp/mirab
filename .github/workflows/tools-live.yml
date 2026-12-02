@@ -1,0 +1,77 @@
+# Each agent CLI in the guest image does one real task (src/tools.live.test.ts):
+# signed in with a test account, in a task VM built from this checkout, it runs
+# a shell command through its own tool machinery and reports the output. The
+# offline checks (guest-agent/tools-check.sh, in every image build and the
+# vm-linux job) can't show that a signed-in CLI works; this does.
+#
+# Needs the test account's credentials as repository secrets:
+#   MIRAB_TOOLS_TEST_CLAUDE_TOKEN  Claude Code OAuth token (the station adds it;
+#                                  it never enters the VM)
+#   MIRAB_TOOLS_TEST_CODEX_AUTH    Codex auth.json for a ChatGPT sign-in
+#                                  (written into that one task VM, gone with it)
+name: Agent CLIs, live
+
+on:
+  workflow_dispatch: {}
+  # Nightly once the test-account secrets exist (Sami).
+  # schedule:
+  #   - cron: '0 8 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tools-live
+  cancel-in-progress: false
+
+jobs:
+  live:
+    # Like ci.yml's vm-linux: KVM for Firecracker (host-kvm when host runners
+    # are on; mirab is public, so GitHub-hosted otherwise).
+    runs-on: ${{ vars.HOST_RUNNERS == 'true' && 'host-kvm' || 'ubuntu-24.04' }}
+    timeout-minutes: 75
+    steps:
+      - name: The test account's credentials are set
+        env:
+          CLAUDE_TOKEN: ${{ secrets.MIRAB_TOOLS_TEST_CLAUDE_TOKEN }}
+          CODEX_AUTH: ${{ secrets.MIRAB_TOOLS_TEST_CODEX_AUTH }}
+        run: |
+          if [ -z "$CLAUDE_TOKEN" ] || [ -z "$CODEX_AUTH" ]; then
+            echo "::error::Needs Sami: test-account credentials as secrets MIRAB_TOOLS_TEST_CLAUDE_TOKEN and MIRAB_TOOLS_TEST_CODEX_AUTH on addiscorp/mirab"
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: KVM for the runner's user
+        if: runner.environment == 'github-hosted'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -w /dev/kvm
+      - name: Firecracker, pinned (scripts/firecracker.json)
+        run: |
+          set -euo pipefail
+          field() { bun -e "console.log((await Bun.file('scripts/firecracker.json').json())$1)"; }
+          version=$(field .version)
+          curl -fsSL -o "$RUNNER_TEMP/fc.tgz" "$(field .tarball)"
+          echo "$(field .sha256)  $RUNNER_TEMP/fc.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/fc.tgz" -C "$RUNNER_TEMP" "release-v$version-x86_64/firecracker-v$version-x86_64"
+          mkdir -p "$RUNNER_TEMP/bin"
+          mv "$RUNNER_TEMP/release-v$version-x86_64/firecracker-v$version-x86_64" "$RUNNER_TEMP/bin/firecracker"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      # Builds the rootfs and runs guest-agent/tools-check.sh on it first.
+      - name: The guest, from this checkout
+        run: bun run vm:image --config-dir "$RUNNER_TEMP/mirab"
+      - name: One real task per CLI
+        env:
+          TEST_VM_CONFIG_DIR: ${{ runner.temp }}/mirab
+          MIRAB_TOOLS_TEST_CLAUDE_TOKEN: ${{ secrets.MIRAB_TOOLS_TEST_CLAUDE_TOKEN }}
+          MIRAB_TOOLS_TEST_CODEX_AUTH: ${{ secrets.MIRAB_TOOLS_TEST_CODEX_AUTH }}
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp
+          export TMPDIR="$PWD/.tmp"
+          bun test src/tools.live.test.ts --timeout 300000

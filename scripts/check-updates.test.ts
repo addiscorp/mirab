@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -15,6 +16,7 @@ import {
   applyUpdates,
   BLOCKED_COMMENT_MARKER,
   buildSafeSavedCache,
+  bunRelock,
   checkUpdates,
   combinePendingAndNewUpdates,
   compareVersions,
@@ -32,6 +34,7 @@ import {
   parseReleaseVersion,
   parseSha256Sums,
   parseUpdatesFromPrBody,
+  relockTools,
   syncUpdatePr,
   updateChangelog,
   USER_AGENT,
@@ -39,10 +42,9 @@ import {
   type HttpCache,
 } from './check-updates'
 import {
-  dockerBuildArgs,
+  checkConsistency,
   getComponent,
   loadGuestComponents,
-  type GuestComponents,
 } from './guest-components'
 
 const ROOT = join(import.meta.dir, '..')
@@ -75,7 +77,7 @@ let mode:
   | 'upstream-error'
   | 'digest-mismatch'
   | 'prerelease-and-bad-tags'
-  | 'claude-manifest-503'
+  | 'claude-tarball-503'
   | 'timeout-claude' = 'up-to-date'
 let requests: RecordedRequest[] = []
 
@@ -85,6 +87,7 @@ const BUN_DX64_BYTES = 'fake-bun-1.5.0-darwin-x64'
 const BUN_DARM64_BYTES = 'fake-bun-1.5.0-darwin-arm64'
 const CLAUDE_X64_BYTES = 'fake-claude-2.1.331-x64'
 const CLAUDE_ARM64_BYTES = 'fake-claude-2.1.331-arm64'
+const CLAUDE_TARBALL_BYTES = 'fake-claude-code-2.1.331-tgz'
 const NPM_TARBALL_BYTES = 'fake-codex-0.42.0-tgz'
 const PYPI_SDIST_BYTES = 'fake-kimi-0.9.1-tar-gz'
 
@@ -273,10 +276,10 @@ function makeInventory(
         repositoryUrl: null,
         lane: 'hourly',
         upstream: {
-          type: 'claude-manifest',
-          baseUrl: `${url}/claude`,
-          channel: 'stable',
-          platforms: { x64: 'linux-x64', arm64: 'linux-arm64' },
+          type: 'npm',
+          package: '@anthropic-ai/claude-code',
+          distTag: 'stable',
+          registryUrl: `${url}/npm`,
         },
       },
       {
@@ -410,50 +413,34 @@ beforeAll(() => {
       if (u.pathname === '/dl/bun-darwin-aarch64.zip')
         return new Response(BUN_DARM64_BYTES)
 
-      // Claude manifest (stable channel)
-      if (u.pathname === '/claude/stable') {
+      // npm (@anthropic-ai/claude-code), followed by its stable dist-tag
+      if (u.pathname === '/npm/%40anthropic-ai%2Fclaude-code/stable') {
         if (mode === 'timeout-claude') {
           await new Promise((r) => setTimeout(r, 400))
-          return new Response('2.1.331')
+          return json({ version: '2.1.331' })
         }
         if (mode === 'prerelease-and-bad-tags') {
-          return new Response('2.2.0-beta.1\n', {
-            headers: { etag: '"claude-beta"' },
-          })
+          return json({ version: '2.2.0-beta.1' }, '"claude-beta"')
         }
-        const etag =
-          mode === 'up-to-date' ? '"claude-2.1.310"' : '"claude-2.1.331"'
-        if (req.headers.get('if-none-match') === etag) {
-          return new Response(null, { status: 304 })
-        }
-        return new Response(mode === 'up-to-date' ? '2.1.310\n' : '2.1.331\n', {
-          headers: { etag },
-        })
-      }
-      if (u.pathname === '/claude/2.1.331/manifest.json') {
-        if (mode === 'claude-manifest-503') {
-          return new Response('temporary outage', { status: 503 })
-        }
-        return json({
-          version: '2.1.331',
-          platforms: {
-            'linux-x64': {
-              binary: 'claude',
-              checksum:
-                mode === 'no-digest-fallback' ? undefined : CLAUDE_X64_SHA,
-            },
-            'linux-arm64': {
-              binary: 'claude',
-              checksum:
-                mode === 'no-digest-fallback' ? undefined : CLAUDE_ARM64_SHA,
+        const ver = mode === 'up-to-date' ? '2.1.310' : '2.1.331'
+        return json(
+          {
+            version: ver,
+            dist: {
+              tarball: `${baseUrl}/dl/claude-code-${ver}.tgz`,
+              integrity: `sha512-${sha512Base64(CLAUDE_TARBALL_BYTES)}`,
+              shasum: sha1Hex(CLAUDE_TARBALL_BYTES),
             },
           },
-        })
+          `"claude-${ver}"`,
+        )
       }
-      if (u.pathname === '/claude/2.1.331/linux-x64/claude')
-        return new Response(CLAUDE_X64_BYTES)
-      if (u.pathname === '/claude/2.1.331/linux-arm64/claude')
-        return new Response(CLAUDE_ARM64_BYTES)
+      if (u.pathname === '/dl/claude-code-2.1.331.tgz') {
+        if (mode === 'claude-tarball-503') {
+          return new Response('temporary outage', { status: 503 })
+        }
+        return new Response(CLAUDE_TARBALL_BYTES)
+      }
 
       // npm (@openai/codex)
       if (u.pathname === '/npm/%40openai%2Fcodex/latest') {
@@ -669,9 +656,17 @@ describe('checkUpdates', () => {
     expect(USER_AGENT).toBe('mirab-updater (+https://mirab.addis.gg/inside)')
     expect(requests.every((r) => r.userAgent === USER_AGENT)).toBe(true)
 
-    // Claude uses stable channel, not latest.
-    expect(requests.some((r) => r.path === '/claude/stable')).toBe(true)
-    expect(requests.some((r) => r.path === '/claude/latest')).toBe(false)
+    // Claude follows its stable dist-tag, not latest.
+    expect(
+      requests.some(
+        (r) => r.path === '/npm/%40anthropic-ai%2Fclaude-code/stable',
+      ),
+    ).toBe(true)
+    expect(
+      requests.some(
+        (r) => r.path === '/npm/%40anthropic-ai%2Fclaude-code/latest',
+      ),
+    ).toBe(false)
 
     // Authorization sent ONLY to api.github.com.
     expect(
@@ -705,8 +700,8 @@ describe('checkUpdates', () => {
   })
 
   test('does not lose updates when a downstream fetch fails (ETag not stored on failure)', async () => {
-    // Run 1: /claude/stable returns 200 with ETag "claude-2.1.331", but manifest.json returns 503.
-    mode = 'claude-manifest-503'
+    // Run 1: the stable dist-tag returns 200 with ETag "claude-2.1.331", but the tarball returns 503.
+    mode = 'claude-tarball-503'
     requests = []
     const inv = makeInventory(baseUrl)
     const run1 = await checkUpdates({
@@ -716,7 +711,7 @@ describe('checkUpdates', () => {
     })
     expect(run1.errors.map((e) => e.id)).toEqual(['claude'])
     // The failed component's ETag MUST NOT be stored in cache OR pendingCache!
-    const claudeUrl = `${baseUrl}/claude/stable`
+    const claudeUrl = `${baseUrl}/npm/%40anthropic-ai%2Fclaude-code/stable`
     expect(run1.cache[claudeUrl]).toBeUndefined()
     expect(run1.pendingCache[claudeUrl]).toBeUndefined()
 
@@ -1365,7 +1360,7 @@ process.exit(1)
     try {
       process.env.PATH = `${binDir}:${origPath}`
       const invPath = join(work, 'guest-agent/components.json')
-      const claudeUrl = `${baseUrl}/claude/stable`
+      const claudeUrl = `${baseUrl}/npm/%40anthropic-ai%2Fclaude-code/stable`
       const nodeUrl = `${baseUrl}/node/index.json`
 
       const claudeUpdate = {
@@ -1827,7 +1822,7 @@ process.exit(1)
     try {
       process.env.PATH = `${binDir}:${origPath}`
       const invPath = join(work, 'guest-agent/components.json')
-      const claudeUrl = `${baseUrl}/claude/stable`
+      const claudeUrl = `${baseUrl}/npm/%40anthropic-ai%2Fclaude-code/stable`
 
       // 1. Daily opens PR #100 carrying claude 2.1.331.
       const daily1 = syncUpdatePr(work, invPath, {
@@ -2767,10 +2762,10 @@ describe('check-updates CLI error exit, step summary, and cache safety', () => {
       const inv = makeInventory(baseUrl)
       inv.components = inv.components.filter((c) => c.id === 'claude')
       inv.components[0]!.upstream = {
-        type: 'claude-manifest',
-        baseUrl: `${baseUrl}/does-not-exist`,
-        channel: 'stable',
-        platforms: { x64: 'linux-x64', arm64: 'linux-arm64' },
+        type: 'npm',
+        package: '@anthropic-ai/claude-code',
+        distTag: 'stable',
+        registryUrl: `${baseUrl}/does-not-exist`,
       }
       writeFileSync(invPath, JSON.stringify(inv, null, 2))
 
@@ -2823,7 +2818,9 @@ describe('check-updates CLI error exit, step summary, and cache safety', () => {
       expect(res.status).toBe(0)
       expect(existsSync(cachePath)).toBe(true)
       const saved = JSON.parse(readFileSync(cachePath, 'utf8')) as HttpCache
-      expect(saved[`${baseUrl}/claude/stable`]?.etag).toBe('"claude-2.1.310"')
+      expect(
+        saved[`${baseUrl}/npm/%40anthropic-ai%2Fclaude-code/stable`]?.etag,
+      ).toBe('"claude-2.1.310"')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -2864,96 +2861,305 @@ describe('parseSha256Sums', () => {
   })
 })
 
-describe('codex and codex-code-mode-host move together', () => {
-  // Codex runs every tool call through codex-code-mode-host (same release).
-  // Both are assets of the one codex entry, so a bump updates both or neither.
+describe('agent CLIs update by version and a regenerated lockfile', () => {
+  // Codex and Claude Code install from guest-agent/tools/<id>/bun.lock. An
+  // update is a version; the write phase bumps package.json and has Bun
+  // regenerate the lockfile against the registry, here a stand-in one.
   const NEXT = '0.174.0'
-  const digest = (n: number) => n.toString(16).padStart(64, '0')
-  const ASSETS: Record<string, string> = {
-    'codex-x86_64-unknown-linux-musl.tar.gz': digest(1),
-    'codex-aarch64-unknown-linux-musl.tar.gz': digest(2),
-    'codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz': digest(3),
-    'codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz': digest(4),
-  }
-  function codexOnly(): GuestComponents {
-    const inv = loadGuestComponents()
-    return { schemaVersion: 1, components: [getComponent(inv, 'codex')] }
-  }
-  function releaseFetch(names: string[]): typeof fetch {
-    return (async (input: RequestInfo | URL) => {
-      const url = typeof input === 'string' ? input : input.toString()
-      if (url !== 'https://api.github.com/repos/openai/codex/releases/latest') {
-        return new Response('unexpected', { status: 404 })
-      }
-      return new Response(
-        JSON.stringify({
-          tag_name: `rust-v${NEXT}`,
-          assets: names.map((name) => ({
-            name,
-            browser_download_url: `https://example.invalid/${name}`,
-            digest: `sha256:${ASSETS[name]}`,
-          })),
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      )
-    }) as typeof fetch
-  }
+  const PLATFORMS = ['linux-x64', 'linux-arm64'] as const
+  let registry: ReturnType<typeof Bun.spawn<{ stdout: 'pipe' }>>
+  let registryUrl = ''
+  const integrity = new Map<string, string>()
+  let work = ''
 
-  test('a Codex release bumps codex and the host in one update, and the result builds', async () => {
-    const inventory = codexOnly()
-    const summary = await checkUpdates({
-      lane: 'hourly',
-      inventory,
-      fetchImpl: releaseFetch(Object.keys(ASSETS)),
-    })
-    expect(summary.errors).toEqual([])
-    expect(summary.updates).toHaveLength(1)
-    const [u] = summary.updates
-    expect(u!.id).toBe('codex')
-    expect(u!.toVersion).toBe(NEXT)
-    expect(u!.sha256).toEqual({
-      x64: digest(1),
-      arm64: digest(2),
-      'code-mode-host-x64': digest(3),
-      'code-mode-host-arm64': digest(4),
-    })
-
-    // The applied inventory loads (digests match assets) and gives the
-    // Dockerfile the new host digests under the new version.
-    const next = applyUpdates(inventory, summary.updates)
+  beforeAll(async () => {
     mkdirSync(tmpRoot, { recursive: true })
-    const dir = mkdtempSync(join(tmpRoot, 'codex-host-bump-'))
-    try {
-      const path = join(dir, 'components.json')
-      writeFileSync(path, JSON.stringify(next, null, 2))
-      const loaded = loadGuestComponents(path)
-      const full = loadGuestComponents()
-      full.components = full.components.map((c) =>
-        c.id === 'codex' ? getComponent(loaded, 'codex') : c,
+    work = mkdtempSync(join(tmpRoot, 'tool-registry-'))
+    // Real tarballs, so Bun gets what a registry serves.
+    for (const v of [NEXT, ...PLATFORMS.map((p) => `${NEXT}-${p}`)]) {
+      const pkg = join(work, v, 'package')
+      mkdirSync(pkg, { recursive: true })
+      writeFileSync(
+        join(pkg, 'package.json'),
+        JSON.stringify({ name: '@openai/codex', version: v }),
       )
-      const args = dockerBuildArgs(full)
-      expect(args.CODEX_VERSION).toBe(NEXT)
-      expect(args.CODEX_CODE_MODE_HOST_SHA256_X64).toBe(digest(3))
-      expect(args.CODEX_CODE_MODE_HOST_SHA256_ARM64).toBe(digest(4))
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
+      const tgz = join(work, `${v}.tgz`)
+      const r = spawnSync('tar', ['-czf', tgz, '-C', join(work, v), 'package'])
+      if (r.status !== 0) throw new Error('tar failed')
+      const bytes = new Uint8Array(readFileSync(tgz))
+      integrity.set(
+        v,
+        `sha512-${new Bun.CryptoHasher('sha512').update(bytes).digest('base64')}`,
+      )
     }
+    // Its own process: syncUpdatePr runs Bun synchronously, so a server on
+    // this test's event loop could never answer it.
+    const versions: Record<string, unknown> = {
+      [NEXT]: {
+        name: '@openai/codex',
+        version: NEXT,
+        bin: { codex: 'bin/codex.js' },
+        optionalDependencies: Object.fromEntries(
+          PLATFORMS.map((p) => [
+            `@openai/codex-${p}`,
+            `npm:@openai/codex@${NEXT}-${p}`,
+          ]),
+        ),
+      },
+    }
+    for (const p of PLATFORMS) {
+      const [os, cpu] = p.split('-')
+      versions[`${NEXT}-${p}`] = {
+        name: '@openai/codex',
+        version: `${NEXT}-${p}`,
+        os: [os],
+        cpu: [cpu],
+      }
+    }
+    writeFileSync(
+      join(work, 'registry.ts'),
+      `const versions = ${JSON.stringify(versions)}
+const integrity = ${JSON.stringify(Object.fromEntries(integrity))}
+const dir = ${JSON.stringify(work)}
+const server = Bun.serve({
+  port: 0,
+  hostname: '127.0.0.1',
+  fetch(req) {
+    const path = decodeURIComponent(new URL(req.url).pathname)
+    const base = 'http://127.0.0.1:' + server.port
+    if (path === '/@openai/codex') {
+      for (const [v, m] of Object.entries(versions)) {
+        m.dist = { tarball: base + '/tgz/' + v + '.tgz', integrity: integrity[v] }
+      }
+      return Response.json({ name: '@openai/codex', 'dist-tags': { latest: '${NEXT}' }, versions })
+    }
+    const m = /^\\/tgz\\/(.+)\\.tgz$/.exec(path)
+    if (m && integrity[m[1]]) return new Response(Bun.file(dir + '/' + m[1] + '.tgz'))
+    return new Response('not found', { status: 404 })
+  },
+})
+console.log(server.port)
+`,
+    )
+    registry = Bun.spawn(['bun', join(work, 'registry.ts')], {
+      stdout: 'pipe',
+    })
+    const reader = registry.stdout.getReader()
+    let port = ''
+    while (!port.includes('\n')) {
+      const { value, done } = await reader.read()
+      if (done) throw new Error('stand-in registry did not start')
+      port += new TextDecoder().decode(value)
+    }
+    registryUrl = `http://127.0.0.1:${port.trim()}`
+  })
+  afterAll(() => {
+    registry.kill()
+    rmSync(work, { recursive: true, force: true })
   })
 
-  test('a Codex release without the host assets bumps neither', async () => {
+  /** Bun relocking against the stand-in registry, with its own cache. */
+  const relock = (dir: string) => {
+    const env = { ...process.env }
+    process.env.BUN_CONFIG_REGISTRY = registryUrl
+    process.env.BUN_INSTALL_CACHE_DIR = join(work, 'cache')
+    try {
+      bunRelock(dir)
+    } finally {
+      process.env = env
+    }
+  }
+
+  /** A checkout's worth of what checkConsistency reads. */
+  function guestTree(dir: string) {
+    mkdirSync(join(dir, 'guest-agent'), { recursive: true })
+    for (const f of ['components.json', 'Cargo.toml', 'rootfs.Dockerfile']) {
+      cpSync(join(ROOT, 'guest-agent', f), join(dir, 'guest-agent', f))
+    }
+    cpSync(join(ROOT, 'guest-agent/tools'), join(dir, 'guest-agent/tools'), {
+      recursive: true,
+      filter: (src) => !src.includes('node_modules'),
+    })
+  }
+
+  test('the check proposes the version from the registry (stable dist-tag for Claude Code), with no digests of its own', async () => {
+    const inv = loadGuestComponents()
+    const seen: string[] = []
     const summary = await checkUpdates({
       lane: 'hourly',
-      inventory: codexOnly(),
-      fetchImpl: releaseFetch([
-        'codex-x86_64-unknown-linux-musl.tar.gz',
-        'codex-aarch64-unknown-linux-musl.tar.gz',
-        'codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz',
-      ]),
+      inventory: {
+        schemaVersion: 1,
+        components: [getComponent(inv, 'claude'), getComponent(inv, 'codex')],
+      },
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString()
+        seen.push(url)
+        const version = url.endsWith('/%40openai%2Fcodex/latest')
+          ? NEXT
+          : url.endsWith('/%40anthropic-ai%2Fclaude-code/stable')
+            ? '2.1.340'
+            : null
+        if (!version) return new Response('unexpected', { status: 404 })
+        return Response.json({ version })
+      }) as typeof fetch,
     })
-    expect(summary.updates).toEqual([])
-    expect(summary.errors.map((e) => e.id)).toEqual(['codex'])
-    expect(summary.errors[0]!.reason).toContain(
-      'missing asset codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz',
+    expect(summary.errors).toEqual([])
+    expect(seen.sort()).toEqual([
+      'https://registry.npmjs.org/%40anthropic-ai%2Fclaude-code/stable',
+      'https://registry.npmjs.org/%40openai%2Fcodex/latest',
+    ])
+    expect(summary.updates).toEqual([
+      {
+        id: 'claude',
+        name: 'Claude Code',
+        fromVersion: '2.1.331',
+        toVersion: '2.1.340',
+        digestSource: 'lockfile',
+        digestNotes: [],
+      },
+      {
+        id: 'codex',
+        name: 'Codex',
+        fromVersion: '0.173.0',
+        toVersion: NEXT,
+        digestSource: 'lockfile',
+        digestNotes: [],
+      },
+    ])
+    expect(formatPrBody('hourly', summary.updates, [])).toContain(
+      'registry integrity, regenerated bun.lock',
     )
+  })
+
+  test('syncUpdatePr bumps package.json, has Bun regenerate bun.lock, lists its packages, and opens one PR that passes --check', () => {
+    const dir = mkdtempSync(join(tmpRoot, 'tool-sync-'))
+    const origPath = process.env.PATH ?? ''
+    try {
+      const git = (args: string[], cwd: string) => {
+        const r = spawnSync('git', args, { cwd, encoding: 'utf8' })
+        if (r.status !== 0) {
+          throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`)
+        }
+        return r.stdout.trim()
+      }
+      const origin = join(dir, 'origin.git')
+      const repo = join(dir, 'work')
+      git(['init', '--bare', '-b', 'main', origin], dir)
+      git(['clone', origin, repo], dir)
+      git(['config', 'user.name', DEFAULT_UPDATER_BOT_LOGIN], repo)
+      git(['config', 'user.email', 'bot@users.noreply.github.com'], repo)
+      guestTree(repo)
+      writeFileSync(
+        join(repo, 'package.json'),
+        JSON.stringify({ name: 'mirab', version: '0.2.3' }) + '\n',
+      )
+      writeFileSync(
+        join(repo, 'CHANGELOG.md'),
+        '# Changelog\n\n## 0.2.3\n\n### Added\n\n- Initial.\n',
+      )
+      git(['add', '.'], repo)
+      git(['commit', '-m', 'initial'], repo)
+      git(['push', '-u', 'origin', 'main'], repo)
+
+      // gh: no open or closed PRs; `pr create` records its arguments.
+      const bin = join(dir, 'bin')
+      mkdirSync(bin)
+      const ghLog = join(dir, 'gh.log')
+      writeFileSync(
+        join(bin, 'gh'),
+        `#!/bin/sh\necho "$*" >> ${JSON.stringify(ghLog)}\ncase "$1 $2" in\n  "pr list") echo '[]' ;;\n  "pr create") echo https://github.com/addiscorp/mirab/pull/200 ;;\n  *) exit 1 ;;\nesac\n`,
+      )
+      chmodSync(join(bin, 'gh'), 0o755)
+      process.env.PATH = `${bin}:${origPath}`
+
+      const summary: CheckSummary = {
+        lane: 'hourly',
+        checked: ['codex'],
+        upToDate: [],
+        skippedLocal: [],
+        updates: [
+          {
+            id: 'codex',
+            name: 'Codex',
+            fromVersion: '0.173.0',
+            toVersion: NEXT,
+            digestSource: 'lockfile',
+            digestNotes: [],
+          },
+        ],
+        errors: [],
+        cache: {},
+        pendingCache: {},
+      }
+      const res = syncUpdatePr(
+        repo,
+        join(repo, 'guest-agent/components.json'),
+        summary,
+        { relock },
+      )
+      expect(res.action).toBe('created')
+
+      // One commit on the lane branch: inventory, changelog, the tool's two files.
+      const changed = git(
+        ['diff', '--name-only', 'origin/main', 'HEAD'],
+        repo,
+      ).split('\n')
+      expect(changed.sort()).toEqual([
+        'CHANGELOG.md',
+        'guest-agent/components.json',
+        'guest-agent/tools/codex/bun.lock',
+        'guest-agent/tools/codex/package.json',
+      ])
+      const pkg = JSON.parse(
+        readFileSync(
+          join(repo, 'guest-agent/tools/codex/package.json'),
+          'utf8',
+        ),
+      )
+      expect(pkg.dependencies).toEqual({ '@openai/codex': NEXT })
+      const inv = loadGuestComponents(join(repo, 'guest-agent/components.json'))
+      const codex = getComponent(inv, 'codex')
+      expect(codex.version).toBe(NEXT)
+      // Every package Bun locked, with the registry's integrity.
+      expect(
+        codex.install!.packages.map((p) => [p.name, p.version, p.integrity]),
+      ).toEqual([
+        ['@openai/codex', NEXT, integrity.get(NEXT)],
+        ...[...PLATFORMS]
+          .sort()
+          .map((p) => [
+            `@openai/codex-${p}`,
+            `${NEXT}-${p}`,
+            integrity.get(`${NEXT}-${p}`),
+          ]),
+      ])
+      // The branch is a tree the inventory check accepts as is.
+      expect(() => checkConsistency(repo)).not.toThrow()
+      expect(readFileSync(ghLog, 'utf8')).toContain(
+        'registry integrity, regenerated bun.lock',
+      )
+    } finally {
+      process.env.PATH = origPath
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 60_000)
+
+  test('relockTools leaves tools whose version did not move alone', () => {
+    const inv = loadGuestComponents()
+    let calls = 0
+    const out = relockTools(
+      ROOT,
+      inv,
+      inv,
+      () => {
+        throw new Error('read nothing')
+      },
+      () => {
+        calls++
+      },
+    )
+    expect(calls).toBe(0)
+    expect(out.files).toEqual([])
+    expect(out.inventory).toEqual(inv)
   })
 })

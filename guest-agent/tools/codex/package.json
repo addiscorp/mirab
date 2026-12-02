@@ -1,0 +1,8 @@
+{
+  "name": "mirab-guest-tool-codex",
+  "private": true,
+  "description": "Codex in the mirab guest image: OpenAI's npm package, installed at image build from bun.lock (guest-agent/rootfs.Dockerfile).",
+  "dependencies": {
+    "@openai/codex": "0.173.0"
+  }
+}

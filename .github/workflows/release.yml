@@ -8,7 +8,8 @@
 #                                       lib/release.json pins vm/manifest.json's sha256,
 #                                       and the macOS ones carry libexec/mirab-vz
 #   <version>/release.json              version, commit, channel, sha256 per platform
-#   <version>/components.json           guest component inventory (guest-agent/components.json, immutable)
+#   <version>/components.json           guest component inventory (guest-agent/components.json plus each
+#                                       image's Ubuntu packages, ubuntu.installed; immutable)
 #   <version>/vm/manifest.json          the guest images (src/isolation/image.ts)
 #   <version>/vm/<platform>/<file>.gz   kernel, rootfs, vz helper (+ macOS guest agent on darwin-arm64) per VM platform
 #   canary.json                         the newest canary's release.json
@@ -146,6 +147,14 @@ jobs:
           fi
       - name: Build
         run: bun scripts/vm-release.ts build ${{ matrix.arch }} out
+      # The image's Ubuntu packages and versions (build-vm-guest.sh wrote
+      # them), for the release's components.json.
+      - name: Installed packages
+        run: |
+          set -euo pipefail
+          mkdir -p dpkg
+          cp out/.guest/dpkg.tsv "dpkg/dpkg-${{ matrix.arch }}.tsv"
+          wc -l "dpkg/dpkg-${{ matrix.arch }}.tsv"
       - name: Compress
         run: |
           set -euo pipefail
@@ -157,7 +166,10 @@ jobs:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
           STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
-        run: bun scripts/r2.ts stage out "${STAGING}/vm-${{ matrix.arch }}/"
+        run: |
+          set -euo pipefail
+          bun scripts/r2.ts stage out "${STAGING}/vm-${{ matrix.arch }}/"
+          bun scripts/r2.ts stage dpkg "${STAGING}/dpkg-${{ matrix.arch }}/"
       - name: Stop Colima
         if: always() && steps.colima.outputs.started == 'true'
         run: colima stop
@@ -364,7 +376,7 @@ jobs:
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          for part in mirab-linux-x64 mirab-darwin-x64 mirab-darwin-arm64 vm-x64 vm-arm64 vz-darwin-x64 vz-darwin-arm64 vm-manifest; do
+          for part in mirab-linux-x64 mirab-darwin-x64 mirab-darwin-arm64 vm-x64 vm-arm64 dpkg-x64 dpkg-arm64 vz-darwin-x64 vz-darwin-arm64 vm-manifest; do
             bun scripts/r2.ts fetch "${STAGING}/${part}/" "artifacts/${part}"
           done
       - name: Lay out the release and its manifests
@@ -382,8 +394,11 @@ jobs:
           for a in artifacts/vm-x64 artifacts/vm-arm64 artifacts/vz-darwin-x64 artifacts/vz-darwin-arm64; do
             cp -R "$a"/. "$out/vm/"
           done
-          bun scripts/guest-components.ts --check
-          cp guest-agent/components.json "$out/components.json"
+          # The inventory (checked against the Dockerfile and each tool's
+          # lockfile), plus every Ubuntu package each image has installed.
+          bun scripts/guest-components.ts --publish "$out/components.json" \
+            --dpkg x64=artifacts/dpkg-x64/dpkg-x64.tsv \
+            --dpkg arm64=artifacts/dpkg-arm64/dpkg-arm64.tsv
           bun scripts/vm-release.ts manifest "$out/vm" "$VERSION" > /dev/null
           # The bytes the archives were packaged with and pin, or nothing is published.
           cmp "$out/vm/manifest.json" artifacts/vm-manifest/manifest.json \

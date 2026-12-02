@@ -7,7 +7,8 @@
 # Firecracker alike.
 # scripts/build-vm-guest.sh turns it into an ext4 image without root on the host.
 # Every pinned version, package list and sha256 comes from
-# guest-agent/components.json via scripts/guest-components.ts (APS 29).
+# guest-agent/components.json via scripts/guest-components.ts (APS 29); the
+# agent CLIs come from their lockfiles in guest-agent/tools/<name>/.
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 ARG BASE_PACKAGES
@@ -40,47 +41,32 @@ RUN : "${NODE_VERSION:?NODE_VERSION build arg required}" \
  && echo "$sum  /tmp/node.tar.xz" | sha256sum -c - \
  && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --exclude='*/CHANGELOG.md' --exclude='*/README.md' --exclude='*/LICENSE' \
  && rm /tmp/node.tar.xz
-# Claude Code, pinned like Bun: agents run it on the person's own subscription,
-# its token added by the station on the way out (never in the VM). Digests from
-# the release's manifest.json.
-ARG CLAUDE_CODE_VERSION
-ARG CLAUDE_SHA256_X64
-ARG CLAUDE_SHA256_ARM64
-RUN : "${CLAUDE_CODE_VERSION:?CLAUDE_CODE_VERSION build arg required}" \
- && arch=$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/') \
- && case "$arch" in x64) sum=$CLAUDE_SHA256_X64 ;; arm64) sum=$CLAUDE_SHA256_ARM64 ;; *) echo "no pinned claude for $arch" >&2; exit 1 ;; esac \
- && : "${sum:?CLAUDE_SHA256 build arg required for $arch}" \
- && curl -fsSL -o /usr/local/bin/claude "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/linux-${arch}/claude" \
- && echo "$sum  /usr/local/bin/claude" | sha256sum -c - \
- && chmod 755 /usr/local/bin/claude
-# Codex, pinned the same way (#107): Ava's subscription tasks run it on the
-# person's own ChatGPT sign-in, which arrives with the task (secret_files) and
-# goes with the VM. The static musl build; digests are GitHub's per-asset ones.
-ARG CODEX_VERSION
-ARG CODEX_SHA256_X64
-ARG CODEX_SHA256_ARM64
-RUN : "${CODEX_VERSION:?CODEX_VERSION build arg required}" \
- && triple=$(uname -m)-unknown-linux-musl \
- && case "$triple" in x86_64-*) sum=$CODEX_SHA256_X64 ;; aarch64-*) sum=$CODEX_SHA256_ARM64 ;; *) echo "no pinned codex for $triple" >&2; exit 1 ;; esac \
- && : "${sum:?CODEX_SHA256 build arg required for $triple}" \
- && curl -fsSL -o /tmp/codex.tar.gz "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-${triple}.tar.gz" \
- && echo "$sum  /tmp/codex.tar.gz" | sha256sum -c - \
- && tar -xzf /tmp/codex.tar.gz -C /tmp "codex-${triple}" \
- && install -m 755 "/tmp/codex-${triple}" /usr/local/bin/codex \
- && rm -f /tmp/codex.tar.gz "/tmp/codex-${triple}"
-# Codex runs every tool call through codex-code-mode-host, a second program
-# from the same release; without it every tool fails ("host executable was not
-# found"). Same version as codex (one inventory entry), its own digests.
-ARG CODEX_CODE_MODE_HOST_SHA256_X64
-ARG CODEX_CODE_MODE_HOST_SHA256_ARM64
-RUN triple=$(uname -m)-unknown-linux-musl \
- && case "$triple" in x86_64-*) sum=$CODEX_CODE_MODE_HOST_SHA256_X64 ;; aarch64-*) sum=$CODEX_CODE_MODE_HOST_SHA256_ARM64 ;; *) echo "no pinned codex-code-mode-host for $triple" >&2; exit 1 ;; esac \
- && : "${sum:?CODEX_CODE_MODE_HOST_SHA256 build arg required for $triple}" \
- && curl -fsSL -o /tmp/codex-code-mode-host.tar.gz "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-code-mode-host-${triple}.tar.gz" \
- && echo "$sum  /tmp/codex-code-mode-host.tar.gz" | sha256sum -c - \
- && tar -xzf /tmp/codex-code-mode-host.tar.gz -C /tmp "codex-code-mode-host-${triple}" \
- && install -m 755 "/tmp/codex-code-mode-host-${triple}" /usr/local/bin/codex-code-mode-host \
- && rm -f /tmp/codex-code-mode-host.tar.gz "/tmp/codex-code-mode-host-${triple}"
+# The agent CLIs, each installed the way its makers ship it: their own npm
+# package, with its launcher, its per-platform package (optionalDependencies:
+# only this machine's os/cpu is installed) and nothing copied out by hand.
+# Bun installs guest-agent/tools/<name>/ into /opt/tools/<name> from its
+# bun.lock (--frozen-lockfile: every package at the locked version and sha512
+# integrity, or the build stops), one layer per tool (APS 29), and links the
+# tool's own bin onto PATH. Lifecycle scripts run only for the packages a
+# tool's package.json names in trustedDependencies (components.json lists them).
+#
+# Codex (#107): Ava's subscription tasks run it on the person's own ChatGPT
+# sign-in, which arrives with the task (secret_files) and goes with the VM. Its
+# platform package carries codex, codex-code-mode-host (every tool call runs
+# through it), rg and bwrap side by side. No install scripts.
+COPY tools/codex/package.json tools/codex/bun.lock /opt/tools/codex/
+RUN cd /opt/tools/codex \
+ && BUN_INSTALL_CACHE_DIR=/tmp/bun-cache bun install --frozen-lockfile --production --no-progress \
+ && rm -rf /tmp/bun-cache \
+ && ln -s /opt/tools/codex/node_modules/.bin/codex /usr/local/bin/codex
+# Claude Code: agents run it on the person's own subscription, its token added
+# by the station on the way out (never in the VM). Its postinstall (trusted)
+# puts the platform package's native binary in place of bin/claude.exe.
+COPY tools/claude/package.json tools/claude/bun.lock /opt/tools/claude/
+RUN cd /opt/tools/claude \
+ && BUN_INSTALL_CACHE_DIR=/tmp/bun-cache bun install --frozen-lockfile --production --no-progress \
+ && rm -rf /tmp/bun-cache \
+ && ln -s /opt/tools/claude/node_modules/.bin/claude /usr/local/bin/claude
 # _apt is apt's own user: downloads run as it, not root.
 RUN printf 'root:x:0:0:root:/root:/bin/sh\nruntime:x:1000:1000:mirab runtime:/workspace:/bin/sh\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n' > /etc/passwd \
  && printf 'root:x:0:\nruntime:x:1000:\nnogroup:x:65534:\n' > /etc/group \
