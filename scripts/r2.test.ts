@@ -11,11 +11,20 @@ import {
   test,
 } from 'bun:test'
 import { S3Client } from 'bun'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
 import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs'
+import { join, relative } from 'node:path'
+import {
+  ATTEMPT,
   MANIFEST,
+  RETRY_DELAYS_MS,
   clean,
+  explain,
   fetchStaged,
   sha256,
   stage,
@@ -24,6 +33,11 @@ import {
 
 const BUCKET = 'mirab-staging'
 const objects = new Map<string, Uint8Array>()
+/** Requests for a key still to fail. GET: 'cut' serves half the bytes,
+ *  'error' a 500, 'stall' never answers, 'swap' the right length of wrong
+ *  bytes. PUT: 'error' a 500. */
+type How = 'cut' | 'error' | 'stall' | 'swap'
+const failing = new Map<string, { times: number; how: How; on?: 'PUT' }>()
 let server: ReturnType<typeof Bun.serve>
 let s3: S3Client
 let env: Record<string, string>
@@ -66,6 +80,14 @@ beforeAll(() => {
         )
       }
       if (req.method === 'PUT') {
+        const failPut = failing.get(key)
+        if (failPut?.on === 'PUT' && failPut.times > 0) {
+          failPut.times--
+          await req.arrayBuffer()
+          return new Response('<Error><Code>InternalError</Code></Error>', {
+            status: 500,
+          })
+        }
         objects.set(key, new Uint8Array(await req.arrayBuffer()))
         return new Response(null, { status: 200, headers: { etag: '"0"' } })
       }
@@ -80,6 +102,21 @@ beforeAll(() => {
         })
       const headers = { 'content-length': String(body.length), etag: '"0"' }
       if (req.method === 'HEAD') return new Response(null, { headers })
+      const fail = failing.get(key)
+      if (fail && fail.on !== 'PUT' && fail.times > 0) {
+        fail.times--
+        if (fail.how === 'error')
+          return new Response('<Error><Code>InternalError</Code></Error>', {
+            status: 500,
+          })
+        if (fail.how === 'stall') return await new Promise<Response>(() => {})
+        if (fail.how === 'swap')
+          return new Response(new Uint8Array(body.length).fill(7), { headers })
+        const half = body.slice(0, Math.floor(body.length / 2))
+        return new Response(half, {
+          headers: { 'content-length': String(half.length), etag: '"0"' },
+        })
+      }
       return new Response(body, { headers })
     },
   })
@@ -102,7 +139,151 @@ beforeAll(() => {
 })
 
 afterAll(() => server.stop(true))
-beforeEach(() => objects.clear())
+beforeEach(() => {
+  objects.clear()
+  failing.clear()
+  // No waiting between retries in tests, and a short limit per attempt.
+  RETRY_DELAYS_MS.splice(0, RETRY_DELAYS_MS.length, 0, 0, 0)
+  ATTEMPT.minMs = 1_000
+})
+
+/** Every file under `dir`, relative. */
+function filesIn(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((f) => f.isFile())
+    .map((f) => relative(dir, join(f.parentPath, f.name)))
+    .sort()
+}
+
+describe('stalls, wrong bytes, uploads and the manifest', () => {
+  test('a download that stalls is given up after its limit and retried', async () => {
+    const src = buildOutput()
+    await stage(s3, src, 'staging/u/vm-x64/')
+    failing.set('staging/u/vm-x64/linux-x64/vmlinux.gz', {
+      times: 1,
+      how: 'stall',
+    })
+    const dest = mkdtempSync(join(tmpRoot, 'r2-fetch-'))
+    const started = Date.now()
+    await fetchStaged(s3, 'staging/u/vm-x64/', dest)
+    expect(Date.now() - started).toBeLessThan(10_000)
+    expect(await sha256(join(dest, 'linux-x64', 'vmlinux.gz'))).toBe(
+      await sha256(join(src, 'linux-x64', 'vmlinux.gz')),
+    )
+  })
+
+  test('the right length of wrong bytes fails at once, with nothing left behind', async () => {
+    const src = buildOutput()
+    await stage(s3, src, 'staging/v/vm-x64/')
+    failing.set('staging/v/vm-x64/linux-x64/vmlinux.gz', {
+      times: 99,
+      how: 'swap',
+    })
+    const dest = mkdtempSync(join(tmpRoot, 'r2-fetch-'))
+    const err = await fetchStaged(s3, 'staging/v/vm-x64/', dest).catch(
+      (e: Error) => e,
+    )
+    expect((err as Error).message).toContain("doesn't match what was staged")
+    expect((err as Error).message).not.toContain('attempts')
+    expect(failing.get('staging/v/vm-x64/linux-x64/vmlinux.gz')!.times).toBe(98)
+    expect(filesIn(dest).filter((f) => f.includes('vmlinux'))).toEqual([])
+  })
+
+  test('a cut download leaves no .part file, and the real file only once it matches', async () => {
+    const src = buildOutput()
+    await stage(s3, src, 'staging/w/vm-x64/')
+    failing.set('staging/w/vm-x64/linux-x64/vmlinux.gz', {
+      times: 99,
+      how: 'cut',
+    })
+    const dest = mkdtempSync(join(tmpRoot, 'r2-fetch-'))
+    await fetchStaged(s3, 'staging/w/vm-x64/', dest).catch(() => {})
+    expect(filesIn(dest).filter((f) => f.includes('vmlinux'))).toEqual([])
+  })
+
+  test('a failed upload is retried', async () => {
+    const src = buildOutput()
+    failing.set('staging/x/vm-x64/linux-x64/rootfs.ext4.gz', {
+      times: 2,
+      how: 'error',
+      on: 'PUT',
+    })
+    await stage(s3, src, 'staging/x/vm-x64/')
+    expect(objects.has('staging/x/vm-x64/linux-x64/rootfs.ext4.gz')).toBe(true)
+  })
+
+  test('reading files.json is retried', async () => {
+    const src = buildOutput()
+    await stage(s3, src, 'staging/y/vm-x64/')
+    failing.set(`staging/y/vm-x64/${MANIFEST}`, { times: 2, how: 'error' })
+    const dest = mkdtempSync(join(tmpRoot, 'r2-fetch-'))
+    await fetchStaged(s3, 'staging/y/vm-x64/', dest)
+    expect(filesIn(dest)).toHaveLength(3)
+  })
+})
+
+describe('a staged file that fails to come down at first', () => {
+  test('a cut-short download is retried, and only matching bytes are kept', async () => {
+    const src = buildOutput()
+    await stage(s3, src, 'staging/r/vm-x64/')
+    failing.set('staging/r/vm-x64/linux-x64/vmlinux.gz', {
+      times: 2,
+      how: 'cut',
+    })
+    const dest = mkdtempSync(join(tmpRoot, 'r2-fetch-'))
+    await fetchStaged(s3, 'staging/r/vm-x64/', dest)
+    expect(readFileSync(join(dest, 'linux-x64', 'vmlinux.gz'))).toEqual(
+      readFileSync(join(src, 'linux-x64', 'vmlinux.gz')),
+    )
+    expect(failing.get('staging/r/vm-x64/linux-x64/vmlinux.gz')!.times).toBe(0)
+  })
+
+  test('a server error is retried too', async () => {
+    const src = buildOutput()
+    await stage(s3, src, 'staging/s/vm-x64/')
+    failing.set('staging/s/vm-x64/linux-x64/rootfs.ext4.gz', {
+      times: 3,
+      how: 'error',
+    })
+    const dest = mkdtempSync(join(tmpRoot, 'r2-fetch-'))
+    await fetchStaged(s3, 'staging/s/vm-x64/', dest)
+    expect(await sha256(join(dest, 'linux-x64', 'rootfs.ext4.gz'))).toBe(
+      await sha256(join(src, 'linux-x64', 'rootfs.ext4.gz')),
+    )
+  })
+
+  test('one that never comes down whole fails after every attempt, saying which file and why', async () => {
+    const src = buildOutput()
+    await stage(s3, src, 'staging/t/vm-x64/')
+    failing.set('staging/t/vm-x64/linux-x64/vmlinux.gz', {
+      times: 99,
+      how: 'cut',
+    })
+    const dest = mkdtempSync(join(tmpRoot, 'r2-fetch-'))
+    const err = await fetchStaged(s3, 'staging/t/vm-x64/', dest).catch(
+      (e: Error) => e,
+    )
+    expect(err).toBeInstanceOf(Error)
+    expect((err as Error).message).toContain(
+      'fetching staging/t/vm-x64/linux-x64/vmlinux.gz',
+    )
+    expect((err as Error).message).toContain("doesn't match what was staged")
+    expect((err as Error).message).toContain(
+      `after ${RETRY_DELAYS_MS.length + 1} attempts`,
+    )
+  })
+
+  test('an error is explained in full, not just its message', () => {
+    const e = Object.assign(new Error('an unexpected error has occurred'), {
+      code: 'ERR_S3_UNKNOWN',
+      status: 500,
+      cause: new Error('socket hang up'),
+    })
+    expect(explain(e)).toBe(
+      'Error: an unexpected error has occurred; code=ERR_S3_UNKNOWN; status=500; cause: Error: socket hang up',
+    )
+  })
+})
 
 /** A build job's out/ folder: nested files, one of them binary. */
 function buildOutput(): string {
