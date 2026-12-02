@@ -68,6 +68,19 @@ RUN : "${CODEX_VERSION:?CODEX_VERSION build arg required}" \
  && tar -xzf /tmp/codex.tar.gz -C /tmp "codex-${triple}" \
  && install -m 755 "/tmp/codex-${triple}" /usr/local/bin/codex \
  && rm -f /tmp/codex.tar.gz "/tmp/codex-${triple}"
+# Codex runs every tool call through codex-code-mode-host, a second program
+# from the same release; without it every tool fails ("host executable was not
+# found"). Same version as codex (one inventory entry), its own digests.
+ARG CODEX_CODE_MODE_HOST_SHA256_X64
+ARG CODEX_CODE_MODE_HOST_SHA256_ARM64
+RUN triple=$(uname -m)-unknown-linux-musl \
+ && case "$triple" in x86_64-*) sum=$CODEX_CODE_MODE_HOST_SHA256_X64 ;; aarch64-*) sum=$CODEX_CODE_MODE_HOST_SHA256_ARM64 ;; *) echo "no pinned codex-code-mode-host for $triple" >&2; exit 1 ;; esac \
+ && : "${sum:?CODEX_CODE_MODE_HOST_SHA256 build arg required for $triple}" \
+ && curl -fsSL -o /tmp/codex-code-mode-host.tar.gz "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-code-mode-host-${triple}.tar.gz" \
+ && echo "$sum  /tmp/codex-code-mode-host.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/codex-code-mode-host.tar.gz -C /tmp "codex-code-mode-host-${triple}" \
+ && install -m 755 "/tmp/codex-code-mode-host-${triple}" /usr/local/bin/codex-code-mode-host \
+ && rm -f /tmp/codex-code-mode-host.tar.gz "/tmp/codex-code-mode-host-${triple}"
 # _apt is apt's own user: downloads run as it, not root.
 RUN printf 'root:x:0:0:root:/root:/bin/sh\nruntime:x:1000:1000:mirab runtime:/workspace:/bin/sh\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n' > /etc/passwd \
  && printf 'root:x:0:\nruntime:x:1000:\nnogroup:x:65534:\n' > /etc/group \

@@ -411,7 +411,14 @@ export async function startTask(o: TaskOptions): Promise<Task> {
       // A folder with no .env: a task gets no keys but its route's.
       project: auditDir,
       station: config,
-      configDir: o.configDir,
+      // The station's escalation state (asks, a person's grants) is this
+      // task's own, and goes with it: a refused host is a refusal, told to
+      // the caller (onRequest) and kept in egress.log, never an ask waiting
+      // in `mirab escalations`. No person watches a task, its agent name is
+      // new each time so a grant could never apply, and the caller owns the
+      // allow-list (`domains`). With no .env and no rules the gateway keeps
+      // nothing else here (no keys, no certificate authority, no inbox).
+      configDir: auditDir,
       zone: `task-${id}`,
       auditLog,
       routes: route ? { [spec.route!]: route } : {},

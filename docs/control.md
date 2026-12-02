@@ -131,6 +131,9 @@ for a program that hands a job to a terminal agent and wants it contained:
   from harar on the way out. Everything else is refused, and each decision is
   a `task_request` event, read from the station's own audit lines.
   `allowed` is true only for a result this version knows as passed on.
+  A refusal is only that: no person watches a task, so it is not an ask in
+  `mirab escalations` (unlike `mirab spawn --vm` and `mirab dev`). To let a
+  task reach a host, the caller lists it in `domains`.
 - **Ending.** `task_stop`, the time limit and the output limit all end the VM
   from the host (the helper process is killed, so everything in the guest
   goes with it), and then nothing comes back. `reason` says which.

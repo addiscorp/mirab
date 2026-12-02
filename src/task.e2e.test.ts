@@ -132,7 +132,7 @@ describe.skipIf(!configDir)('a contained task in a VM, live', () => {
     }
   }, 180_000)
 
-  test('the agent CLIs in the image are the versions guest-agent/components.json pins', async () => {
+  test('the agent CLIs in the image are the versions guest-agent/components.json pins, and Codex has its code-mode host', async () => {
     const inv = loadGuestComponents()
     const codex = getComponent(inv, 'codex').version
     const claude = getComponent(inv, 'claude').version
@@ -148,7 +148,11 @@ describe.skipIf(!configDir)('a contained task in a VM, live', () => {
           program: 'sh',
           args: [
             '-c',
-            'echo "codex=$(codex --version 2>&1)"; echo "claude=$(claude --version 2>&1)"',
+            // Codex runs every tool call through codex-code-mode-host, which
+            // it looks for next to itself; it takes no --version, so --help.
+            'echo "codex=$(codex --version 2>&1)"; echo "claude=$(claude --version 2>&1)"; ' +
+              'host="$(dirname "$(command -v codex)")/codex-code-mode-host"; ' +
+              'echo "host=$host"; test -x "$host" && echo "host-help=$("$host" --help 2>&1 | head -n 1)"',
           ],
           workspace,
           domains: [],
@@ -163,6 +167,8 @@ describe.skipIf(!configDir)('a contained task in a VM, live', () => {
       const said = output.join('\n')
       expect(end.reason).toBe('exited')
       expect(said).toContain(`codex=codex-cli ${codex}`)
+      expect(said).toContain('host=/usr/local/bin/codex-code-mode-host')
+      expect(said).toContain('host-help=Usage: codex-code-mode-host')
       expect(said).toMatch(
         new RegExp(`claude=${claude.replaceAll('.', '\\.')} \\(Claude Code\\)`),
       )

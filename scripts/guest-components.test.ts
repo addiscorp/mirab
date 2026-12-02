@@ -57,6 +57,14 @@ describe('guest-agent/components.json inventory', () => {
     expect(args.CODEX_SHA256_ARM64).toBe(codex.sha256!.arm64!)
     expect(args.CODEX_SHA256_X64).toMatch(HEX64)
     expect(args.CODEX_SHA256_ARM64).toMatch(HEX64)
+    expect(args.CODEX_CODE_MODE_HOST_SHA256_X64).toBe(
+      codex.sha256!['code-mode-host-x64']!,
+    )
+    expect(args.CODEX_CODE_MODE_HOST_SHA256_ARM64).toBe(
+      codex.sha256!['code-mode-host-arm64']!,
+    )
+    expect(args.CODEX_CODE_MODE_HOST_SHA256_X64).toMatch(HEX64)
+    expect(args.CODEX_CODE_MODE_HOST_SHA256_ARM64).toMatch(HEX64)
     expect(codex.lane).toBe('hourly')
     expect(codex.upstream).toMatchObject({
       type: 'github-release',
@@ -65,6 +73,10 @@ describe('guest-agent/components.json inventory', () => {
       assets: {
         x64: 'codex-x86_64-unknown-linux-musl.tar.gz',
         arm64: 'codex-aarch64-unknown-linux-musl.tar.gz',
+        'code-mode-host-x64':
+          'codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz',
+        'code-mode-host-arm64':
+          'codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz',
       },
     })
 
@@ -132,6 +144,77 @@ describe('guest-agent/components.json inventory', () => {
         /missing component 'codex'/,
       )
       expect(() => checkConsistency(dir)).toThrow(/missing component 'codex'/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('the image carries codex-code-mode-host with Codex: without its digests or its Dockerfile step the build is refused', () => {
+    // Codex 0.173 runs every tool call through codex-code-mode-host; the
+    // Dockerfile installs it from codex's version and its own two digests.
+    const dockerfile = readFileSync(
+      join(ROOT, 'guest-agent/rootfs.Dockerfile'),
+      'utf8',
+    )
+    for (const arg of [
+      'CODEX_CODE_MODE_HOST_SHA256_X64',
+      'CODEX_CODE_MODE_HOST_SHA256_ARM64',
+    ]) {
+      expect(dockerfile).toMatch(new RegExp(`^ARG ${arg}$`, 'm'))
+    }
+    expect(dockerfile).toContain(
+      'install -m 755 "/tmp/codex-code-mode-host-${triple}" /usr/local/bin/codex-code-mode-host',
+    )
+    expect(dockerfile).toContain(
+      'rust-v${CODEX_VERSION}/codex-code-mode-host-${triple}.tar.gz',
+    )
+
+    const inv = loadGuestComponents()
+    // Drop the host's digests: the build args can't be made.
+    const noDigest = structuredClone(inv)
+    const c1 = getComponent(noDigest, 'codex')
+    delete c1.sha256!['code-mode-host-x64']
+    expect(() => dockerBuildArgs(noDigest)).toThrow(
+      /codex' is missing sha256\.code-mode-host-x64/,
+    )
+
+    // Drop the host from the inventory entirely (asset and digest): loading
+    // still works, the build args do not.
+    mkdirSync(tmpRoot, { recursive: true })
+    const dir = mkdtempSync(join(tmpRoot, 'inv-no-host-'))
+    try {
+      mkdirSync(join(dir, 'guest-agent'), { recursive: true })
+      for (const f of ['Cargo.toml', 'rootfs.Dockerfile']) {
+        cpSync(join(ROOT, 'guest-agent', f), join(dir, 'guest-agent', f))
+      }
+      const without = structuredClone(inv)
+      const c2 = getComponent(without, 'codex')
+      for (const k of ['code-mode-host-x64', 'code-mode-host-arm64']) {
+        delete c2.sha256![k]
+        if (c2.upstream.type === 'github-release') delete c2.upstream.assets[k]
+      }
+      writeFileSync(
+        join(dir, 'guest-agent/components.json'),
+        JSON.stringify(without, null, 2),
+      )
+      expect(() => checkConsistency(dir)).toThrow(
+        /missing sha256\.code-mode-host-x64/,
+      )
+
+      // A digest without its asset (or the reverse) is refused at load: the
+      // updater writes one digest per asset, so they can't diverge.
+      const halfway = structuredClone(inv)
+      const c3 = getComponent(halfway, 'codex')
+      if (c3.upstream.type === 'github-release') {
+        delete c3.upstream.assets['code-mode-host-arm64']
+      }
+      writeFileSync(
+        join(dir, 'guest-agent/components.json'),
+        JSON.stringify(halfway, null, 2),
+      )
+      expect(() =>
+        loadGuestComponents(join(dir, 'guest-agent/components.json')),
+      ).toThrow(/codex has sha256 keys .* but upstream assets .*must match/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

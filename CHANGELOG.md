@@ -122,6 +122,29 @@ opens the next section.
 
 ### Fixed
 
+- **Codex can use its tools in a `task`** (`guest-agent/rootfs.Dockerfile`,
+  `guest-agent/components.json`, avacanada/ava#128). Codex 0.173.0 runs every
+  tool call through a second program, `codex-code-mode-host`, which the image
+  didn't have: every tool failed ("failed to spawn code-mode host
+  /usr/local/bin/codex-code-mode-host: host executable was not found") and
+  the task changed nothing. The image now has it at
+  `/usr/local/bin/codex-code-mode-host` (mode 755), from the same
+  `rust-v0.173.0` release. It is two more assets of the `codex` entry (one
+  version, digests `code-mode-host-x64` and `code-mode-host-arm64`), so a
+  Codex update moves both or neither; `scripts/guest-components.ts` refuses
+  an entry whose digests and upstream assets differ. The compressed image
+  grows by about 25 MB.
+- **A host a `task` was refused is no longer an escalation** (`mirab
+  control`'s `task`). The station refused it, as it should, and also recorded
+  an ask for a person under `<config dir>/asks/`: it showed in `mirab
+  escalations`, under an agent name (`task:<id>`) no grant could ever reach,
+  and stayed after the task. Codex asks for `ab.chatgpt.com` in every task,
+  so each one left one. A task's escalation state is now its own and goes
+  with it: the refusal is still a `task_request` event (`allowed: false`)
+  and a line in the station's audit, and nothing waits for a person. The
+  caller owns the allow-list (`domains`). `mirab spawn --vm` and `mirab dev`
+  are unchanged: their refusals are still asks a person answers.
+
 - **An unreadable `<config dir>/vm/image.json` no longer counts as a
   hand-built image.** A record cut short or emptied (a power cut or a kill
   during an install) made `availability` say `available: true` with half an
