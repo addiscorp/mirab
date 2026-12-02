@@ -32,6 +32,7 @@ describe('guest-agent/components.json inventory', () => {
     const bun = getComponent(inv, 'bun')
     const node = getComponent(inv, 'node')
     const claude = getComponent(inv, 'claude')
+    const codex = getComponent(inv, 'codex')
 
     expect(args.BASE_IMAGE).toMatch(/^ubuntu:24\.04@sha256:[0-9a-f]{64}$/)
     expect(args.BASE_IMAGE).toBe(
@@ -50,6 +51,22 @@ describe('guest-agent/components.json inventory', () => {
     if (claude.upstream.type === 'claude-manifest') {
       expect(claude.upstream.channel).toBe('stable')
     }
+    expect(args.CODEX_VERSION).toBe(codex.version)
+    expect(args.CODEX_VERSION).toMatch(PLAIN_SEMVER_RE)
+    expect(args.CODEX_SHA256_X64).toBe(codex.sha256!.x64!)
+    expect(args.CODEX_SHA256_ARM64).toBe(codex.sha256!.arm64!)
+    expect(args.CODEX_SHA256_X64).toMatch(HEX64)
+    expect(args.CODEX_SHA256_ARM64).toMatch(HEX64)
+    expect(codex.lane).toBe('hourly')
+    expect(codex.upstream).toMatchObject({
+      type: 'github-release',
+      repo: 'openai/codex',
+      tagPrefix: 'rust-v',
+      assets: {
+        x64: 'codex-x86_64-unknown-linux-musl.tar.gz',
+        arm64: 'codex-aarch64-unknown-linux-musl.tar.gz',
+      },
+    })
 
     const kernel = kernelSpec(inv)
     expect(kernel.version).toMatch(PLAIN_SEMVER_RE)
@@ -79,6 +96,45 @@ describe('guest-agent/components.json inventory', () => {
     )
     expect(guestSh).not.toContain('eval "$(bun')
     expect(guestSh).toContain('guest-components.ts" --shell')
+  })
+
+  test('the image carries Codex: without its entry or its Dockerfile step the build is refused', () => {
+    // The Dockerfile installs codex from the three args, and only from them.
+    const dockerfile = readFileSync(
+      join(ROOT, 'guest-agent/rootfs.Dockerfile'),
+      'utf8',
+    )
+    for (const arg of [
+      'CODEX_VERSION',
+      'CODEX_SHA256_X64',
+      'CODEX_SHA256_ARM64',
+    ]) {
+      expect(dockerfile).toMatch(new RegExp(`^ARG ${arg}$`, 'm'))
+    }
+    expect(dockerfile).toContain('/usr/local/bin/codex')
+    expect(dockerfile).toContain('rust-v${CODEX_VERSION}')
+
+    mkdirSync(tmpRoot, { recursive: true })
+    const dir = mkdtempSync(join(tmpRoot, 'inv-no-codex-'))
+    try {
+      mkdirSync(join(dir, 'guest-agent'), { recursive: true })
+      for (const f of ['Cargo.toml', 'rootfs.Dockerfile']) {
+        cpSync(join(ROOT, 'guest-agent', f), join(dir, 'guest-agent', f))
+      }
+      const inv = loadGuestComponents()
+      const without = structuredClone(inv)
+      without.components = without.components.filter((c) => c.id !== 'codex')
+      writeFileSync(
+        join(dir, 'guest-agent/components.json'),
+        JSON.stringify(without, null, 2),
+      )
+      expect(() => dockerBuildArgs(without)).toThrow(
+        /missing component 'codex'/,
+      )
+      expect(() => checkConsistency(dir)).toThrow(/missing component 'codex'/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test('passes when a component version is bumped in components.json', () => {
