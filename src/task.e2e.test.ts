@@ -6,6 +6,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { join, resolve } from 'node:path'
+import { getComponent, loadGuestComponents } from '../scripts/guest-components'
 import { startTask, type TaskRequest } from './task'
 
 const configDir = process.env.TEST_VM_CONFIG_DIR
@@ -130,6 +131,46 @@ describe.skipIf(!configDir)('a contained task in a VM, live', () => {
       await rm(base, { recursive: true, force: true })
     }
   }, 180_000)
+
+  test('the agent CLIs in the image are the versions guest-agent/components.json pins', async () => {
+    const inv = loadGuestComponents()
+    const codex = getComponent(inv, 'codex').version
+    const claude = getComponent(inv, 'claude').version
+    await mkdir(resolve('.tmp'), { recursive: true })
+    const base = await mkdtemp(join(resolve('.tmp'), 'task-vm-'))
+    const workspace = join(base, 'w')
+    await mkdir(workspace)
+    const output: string[] = []
+    try {
+      const task = await startTask({
+        configDir: configDir!,
+        spec: {
+          program: 'sh',
+          args: [
+            '-c',
+            'echo "codex=$(codex --version 2>&1)"; echo "claude=$(claude --version 2>&1)"',
+          ],
+          workspace,
+          domains: [],
+          timeoutMs: 120_000,
+          maxOutputBytes: 1024 * 1024,
+          maxSyncBytes: 0,
+        },
+        onOutput: (l) => output.push(l),
+        onRequest: () => {},
+      })
+      const end = await task.done
+      const said = output.join('\n')
+      expect(end.reason).toBe('exited')
+      expect(said).toContain(`codex=codex-cli ${codex}`)
+      expect(said).toMatch(
+        new RegExp(`claude=${claude.replaceAll('.', '\\.')} \\(Claude Code\\)`),
+      )
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  }, 180_000)
+
   test('claude -p as a task: the station adds the token, the command it ran is in its output, and what it tried beyond the route is refused', async () => {
     await mkdir(resolve('.tmp'), { recursive: true })
     const base = await mkdtemp(join(resolve('.tmp'), 'task-vm-'))

@@ -45,6 +45,12 @@ opens the next section.
 - **`task`'s time limit is held on the host too:** 5 s after `timeout_ms` the host ends the VM itself, whatever the guest says (a process that leaves its group, or a stopped guest agent, can't keep a VM alive past its limit). A secret file's path must already be normalised (`//workspace/x`, `/./workspace/x` and a trailing `/` are refused).
 - **The `mirab` crate: `Client::task`, `TaskSpec`, `Task`, `TaskStopper`**, `SecretFile` and `SecretValue` (whose `Debug` never shows the value), and the `TaskRequest`, `TaskEndReason` and `TaskParamsRoute` types.
 - **Guest image component inventory and update checker (`guest-agent/components.json`, `scripts/guest-components.ts`, `scripts/check-updates.ts`)**: single machine-readable inventory of the microVM guest image (Ubuntu 24.04 pinned by OCI image digest, Linux kernel, `mirab-guest-agent`, Bun across guest and host packages, Node.js, and Claude Code on its `stable` channel). `guest-agent/rootfs.Dockerfile`, `scripts/build-vm-guest.sh`, `scripts/build-vm-image.ts`, `scripts/package.sh` (replacing `scripts/bun.json`), and the release/promote workflows all read from it; releases publish `<version>/components.json` immutably to `mirab-releases.addis.gg`. Split read/write detect-and-propose workflows (`check-updates-hourly.yml`, `check-updates-daily.yml`) check upstream releases with strict release-version validation, conditional requests, and per-fetch timeouts.
+- **Codex in the guest image** (`guest-agent/rootfs.Dockerfile`, #107): `codex`
+  0.173.0 at `/usr/local/bin/codex` next to Claude Code, for a `task` that
+  runs it on the person's own ChatGPT sign-in (`secret_files`). The static
+  musl build, pinned by version and sha256 in `guest-agent/components.json`
+  (GitHub's per-asset digest) and checked hourly for updates. The compressed
+  image grows by about 120 MB, so a first download is about 400 MB.
 
 ## 0.2.2
 

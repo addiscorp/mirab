@@ -147,7 +147,7 @@ It writes:
 | file | what |
 |---|---|
 | `vm/vmlinux` | mirab's kernel (version and sha256 pinned in `guest-agent/components.json`, built with `guest-agent/kernel-x86_64.config`, Landlock and seccomp filters for sandboxes in the guest): the same compile Intel Macs boot as `bzImage` under vz |
-| `vm/rootfs.ext4` | `guest-agent/rootfs.Dockerfile` (one recipe for every platform): Ubuntu 24.04 (pinned by OCI image digest) with bash, git, curl, python3, ripgrep, Node, Bun and Claude Code (all pinned by sha256 in `guest-agent/components.json`), plus the guest agent compiled from this checkout |
+| `vm/rootfs.ext4` | `guest-agent/rootfs.Dockerfile` (one recipe for every platform): Ubuntu 24.04 (pinned by OCI image digest) with bash, git, curl, python3, ripgrep, Node, Bun, Claude Code and Codex (all pinned by sha256 in `guest-agent/components.json`), plus the guest agent compiled from this checkout |
 | `vm/image.json` | protocol, agent version, commit and sha256 of both files |
 
 and, if `isolation.json` has no `vm` block yet, adds `"vm": {}`. With no

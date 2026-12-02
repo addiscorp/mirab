@@ -233,6 +233,7 @@ export function dockerBuildArgs(
   const bun = getComponent(inventory, 'bun')
   const node = getComponent(inventory, 'node')
   const claude = getComponent(inventory, 'claude')
+  const codex = getComponent(inventory, 'codex')
   return {
     BASE_IMAGE: baseImage,
     BASE_PACKAGES: base.packages.join(' '),
@@ -245,6 +246,9 @@ export function dockerBuildArgs(
     CLAUDE_CODE_VERSION: claude.version,
     CLAUDE_SHA256_X64: requireSha(claude, 'x64'),
     CLAUDE_SHA256_ARM64: requireSha(claude, 'arm64'),
+    CODEX_VERSION: codex.version,
+    CODEX_SHA256_X64: requireSha(codex, 'x64'),
+    CODEX_SHA256_ARM64: requireSha(codex, 'arm64'),
   }
 }
 
