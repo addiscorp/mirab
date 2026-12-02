@@ -219,11 +219,16 @@ opens the next section.
   fetched); `relock` relocks the tools that plan moves with the Bun it pins,
   fetched from GitHub against the pinned sha256 and run only inside a
   container that gets nothing from the runner but the package.json it
-  relocks (`--prepare-locks`, `containerRelock`; one relock per package.json
-  per run); `propose`, holding the App token, runs main's Bun, commits
+  relocks, on a throwaway GitHub-hosted VM, with capped memory and
+  processes, a 5-minute limit, and removal on cancel (`--prepare-locks`,
+  `containerRelock`; one relock per package.json per run); its bun.lock
+  comes out as a tar stream and is taken only as a regular file under 2 MB,
+  never through a link; `propose`, holding the App token, runs main's Bun, commits
   exactly that plan with those lockfiles (`--plan`, `--locks`) or stops, and
-  checks each lockfile is for its package.json and resolves only from the
-  registry (`checkToolLock`, which the inventory check uses too). A blocked
+  checks each lockfile is for its package.json (the tool at exactly the
+  pinned version, one workspace, no overrides, patches or trusted scripts)
+  and resolves only from the registry (`checkToolLock`, which the inventory
+  check uses too; a lockfile that doesn't parse is never quoted). A blocked
   lane exits 0 once its comment is on the PR. The ETag cache is gone with
   the Actions cache: each check is a plain GET per source.
 - **Guest update checker lanes (`scripts/check-updates.ts`, `.github/workflows/check-updates-hourly.yml`, `.github/workflows/check-updates-daily.yml`)**: enforced one owner per component across hourly and daily lanes (any component touched by the other lane's open PR is covered at any version, omitted from saved ETag caches, and serialized via a shared `propose` concurrency group); automatically refreshed behind-`main` lane PRs when `main` changes `CHANGELOG.md` or `guest-agent/components.json` even with no new upstream updates; skipped `propose` when no actionable updates or refreshes are needed; prevented downgrades and equal-version proposals against `main`; suppressed reopening closed-unmerged (rejected) component versions until a newer release ships; reported and skipped broken other-lane branch schemas without halting the active lane; restricted updater commit matching to the configured App bot login (`mirab-updater[bot]` by default, configurable via `updater_bot_login` input / `MIRAB_UPDATER_BOT_LOGIN` var) and posted/updated a single blocked comment on the PR; preserved `CHANGELOG.md`'s trailing newline; fixed `propose` job `if:` conditions with `!cancelled()`; and added strict Zod validation of `proposal-*.json` in `--apply-proposal`.

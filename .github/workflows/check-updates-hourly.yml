@@ -96,8 +96,13 @@ jobs:
     name: Relock hourly guest tools (no token; the plan's Bun in a container)
     needs: [check]
     if: ${{ !cancelled() && (needs.check.result == 'success' || needs.check.result == 'failure') && (needs.check.outputs.has_updates == 'true' || needs.check.outputs.needs_refresh == 'true') }}
-    runs-on: ${{ vars.HOST_RUNNERS == 'true' && 'host-linux-x64' || 'ubuntu-24.04' }}
-    timeout-minutes: 10
+    # Always a GitHub-hosted VM, whatever HOST_RUNNERS says: an unreviewed Bun
+    # runs here in a container on docker's default network, which reaches
+    # what the runner's network reaches. A throwaway VM has nothing to reach,
+    # and anything left behind dies with it (mirab is public; APS 11 as
+    # amended allows hosted runners for it).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
@@ -129,6 +134,9 @@ jobs:
           echo "${PLAN_SHA256}  .cache/plan.json" | sha256sum -c -
       - name: Relock (the plan's Bun runs only in a container)
         run: bun scripts/check-updates.ts --prepare-locks .cache/plan.json --out .cache/locks.json
+      - name: Remove any relock container left behind
+        if: always()
+        run: docker ps -aq --filter label=gg.addis.mirab.relock | xargs -r docker rm -f
       - name: Lockfiles for propose
         id: locks
         run: |

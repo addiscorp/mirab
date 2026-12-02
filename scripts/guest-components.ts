@@ -276,7 +276,13 @@ export function parseBunLock(text: string): {
   trustedDependencies?: string[]
   packages: Record<string, unknown[]>
 } {
-  const parsed = JSON.parse(text.replace(/,(\s*[}\]])/g, '$1'))
+  let parsed
+  try {
+    parsed = JSON.parse(text.replace(/,(\s*[}\]])/g, '$1'))
+  } catch {
+    // Never the parser's message: it quotes the text, which may be anything.
+    throw new Error('not a bun.lock: it does not parse as JSON')
+  }
   if (!parsed || typeof parsed !== 'object' || !parsed.packages) {
     throw new Error('not a bun.lock: no packages')
   }
@@ -510,10 +516,39 @@ export function checkToolLock(
   registries: string[] = NPM_REGISTRIES,
 ) {
   const lock = parseBunLock(lockText)
-  const deps = JSON.stringify(
-    (JSON.parse(packageJson) as { dependencies?: Record<string, string> })
-      .dependencies ?? {},
+  const pinned = (
+    JSON.parse(packageJson) as { dependencies?: Record<string, string> }
+  ).dependencies
+  const deps = JSON.stringify(pinned ?? {})
+  // Nothing in the lockfile but what Bun writes for one plain dependency: no
+  // overrides, patches or catalogs, one workspace, no trusted scripts.
+  const extra = Object.keys(lock).filter(
+    (k) =>
+      ![
+        'lockfileVersion',
+        'configVersion',
+        'workspaces',
+        'packages',
+        'trustedDependencies',
+      ].includes(k),
   )
+  if (extra.length > 0)
+    throw new Error(
+      `${where}/bun.lock has ${extra.join(', ')}; a tool's lockfile holds its workspace and packages only`,
+    )
+  if (JSON.stringify(Object.keys(lock.workspaces ?? {})) !== '[""]')
+    throw new Error(`${where}/bun.lock must have exactly one workspace ("")`)
+  const ws = Object.keys(lock.workspaces['']!).filter(
+    (k) => k !== 'name' && k !== 'dependencies',
+  )
+  if (ws.length > 0)
+    throw new Error(
+      `${where}/bun.lock's workspace has ${ws.join(', ')}; only name and dependencies`,
+    )
+  if ((lock.trustedDependencies ?? []).length > 0)
+    throw new Error(
+      `${where}/bun.lock trusts ${lock.trustedDependencies!.join(', ')}; no package's install scripts may run`,
+    )
   const lockDeps = JSON.stringify(lock.workspaces['']?.dependencies ?? {})
   if (lockDeps !== deps) {
     throw new Error(
@@ -543,6 +578,13 @@ export function checkToolLock(
       )
     }
   }
+  // The tool itself resolves to exactly the version package.json pins.
+  const want = `${pkg}@${pinned?.[pkg] ?? ''}`
+  const top = (lock.packages[pkg] ?? [])[0]
+  if (top !== want)
+    throw new Error(
+      `${where}/bun.lock resolves ${pkg} to ${JSON.stringify(top)}, not ${want}`,
+    )
   checkLockedSet(lockText, pkg, where)
 }
 

@@ -22,7 +22,7 @@
 // (ETag / If-Modified-Since), at most one check request per source per run,
 // identifying itself as `mirab-updater (+https://github.com/addiscorp/mirab)`.
 // Never publishes or merges; at most opens or updates ONE PR per lane.
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   appendFileSync,
@@ -1738,12 +1738,17 @@ export function relockImage(inventory: GuestComponents): string {
 }
 
 /**
- * `docker create` for one relock: `bun install --lockfile-only` in /work,
- * with the Bun copied in at /usr/local/bin/bun. Nothing from the host is
- * mounted (the package.json and the Bun go in, and bun.lock comes out, by
- * `docker cp`), no environment from the runner (docker passes none it isn't
- * given), no capabilities, no privilege gain, the runner's own uid, and the
- * default bridge network: the registry, not the host's own services.
+ * `docker create` for one relock: `bun install --lockfile-only` in /work (the
+ * scratch dir, copied in), with the Bun copied in at /usr/local/bin/bun.
+ * Nothing from the host is mounted (package.json and the Bun go in, and
+ * bun.lock comes out as a tar stream, by `docker cp`), no environment from
+ * the runner (docker passes none it isn't given), no capabilities, no
+ * privilege gain, the runner's own uid, capped memory and processes, and a
+ * label the workflow sweeps by. Its network is docker's default bridge: it
+ * reaches the registry, and also anything else the runner's network does
+ * (the docker host included), which is why the relock job runs only on a
+ * throwaway GitHub-hosted VM. Limiting it to the npm registry alone would
+ * need a proxy or firewall rules; not done.
  */
 export function containerCreateArgs(
   image: string,
@@ -1752,6 +1757,12 @@ export function containerCreateArgs(
 ): string[] {
   return [
     'create',
+    '--label',
+    RELOCK_LABEL,
+    '--memory',
+    '2g',
+    '--pids-limit',
+    '256',
     '--user',
     `${uid}:${gid}`,
     '--cap-drop',
@@ -1823,13 +1834,104 @@ export async function fetchPinnedBunIfNeeded(
   return moved ? fetchPinnedBun(target, into, fetchImpl) : undefined
 }
 
-/** Relock inside a container (containerCreateArgs) with the Bun at `bun`. */
-export function containerRelock(bun: string, image: string): Relock {
-  const docker = (args: string[]) => {
-    const r = spawnSync('docker', args, { encoding: 'utf8' })
-    if (r.status !== 0)
+/** The largest bun.lock taken out of a relock container. */
+export const MAX_RELOCK_LOCK_BYTES = 2 * 1024 * 1024
+
+/** A relock container is killed, and removed, after this long. */
+export const RELOCK_TIMEOUT_MS = 5 * 60_000
+
+/**
+ * The one file `docker cp <id>:<path> -` streams, as a tar archive: the
+ * bytes of a regular file of at most `max` bytes, or a refusal that never
+ * quotes the file. A symlink (which docker cp copies as a link, never
+ * following it), a directory or a device is refused, so nothing on the
+ * runner is ever read through a name the container chose.
+ */
+export function regularFileFromTar(
+  tar: Buffer,
+  max: number,
+  name = 'bun.lock',
+): Buffer {
+  let at = 0
+  while (at + 512 <= tar.length) {
+    const header = tar.subarray(at, at + 512)
+    if (header.every((b) => b === 0)) break
+    const size = parseInt(
+      header
+        .subarray(124, 136)
+        .toString('latin1')
+        .replace(/\0.*$/s, '')
+        .trim() || '0',
+      8,
+    )
+    const type = String.fromCharCode(header[156] || 0x30)
+    const entry = header.subarray(0, 100).toString('utf8').replace(/\0.*$/s, '')
+    const body = at + 512
+    if (type === 'x' || type === 'g' || entry.replace(/^\.\//, '') !== name) {
+      // A PAX header, or another entry (an archiver's metadata): skip it.
+      at = body + Math.ceil(size / 512) * 512
+      continue
+    }
+    if (type !== '0' && type !== '\0')
       throw new UpstreamError(
-        `docker ${args[0]} failed (${r.status ?? r.signal}): ${(r.stderr || r.stdout || '').trim()}`,
+        `the relock container's bun.lock is not a regular file (tar type ${JSON.stringify(type)}); refused`,
+      )
+    if (!Number.isFinite(size) || size > max)
+      throw new UpstreamError(
+        `the relock container's bun.lock is over ${max} bytes; refused`,
+      )
+    if (body + size > tar.length)
+      throw new UpstreamError("the relock container's bun.lock is cut short")
+    return Buffer.from(tar.subarray(body, body + size))
+  }
+  throw new UpstreamError('the relock container left no bun.lock')
+}
+
+/**
+ * Removes container `id` once this process is gone, however it goes: a
+ * detached watcher that waits for this pid to end, then `docker rm -f`s it.
+ * A job that is cancelled or times out sends SIGTERM (or SIGKILL) while this
+ * process may be blocked in a synchronous `docker start`, where no handler
+ * of its own could run; the default SIGTERM ends it at once, and the
+ * watcher removes what it left. After a normal relock the container is
+ * already gone, and the watcher's remove is a no-op.
+ */
+function reapWhenGone(id: string) {
+  spawn(
+    'sh',
+    [
+      '-c',
+      'while kill -0 "$1" 2>/dev/null; do sleep 1; done; docker rm -f "$2" >/dev/null 2>&1',
+      'reaper',
+      String(process.pid),
+      id,
+    ],
+    { detached: true, stdio: 'ignore', env: process.env },
+  ).unref()
+}
+
+/** The label every relock container carries: the workflow's always-run
+ *  sweep removes any by it. */
+export const RELOCK_LABEL = 'gg.addis.mirab.relock'
+
+/** Relock inside a container (containerCreateArgs) with the Bun at `bun`. */
+export function containerRelock(
+  bun: string,
+  image: string,
+  o: { timeoutMs?: number; maxLockBytes?: number } = {},
+): Relock {
+  const timeoutMs = o.timeoutMs ?? RELOCK_TIMEOUT_MS
+  const max = o.maxLockBytes ?? MAX_RELOCK_LOCK_BYTES
+  const docker = (args: string[], more: { timeout?: number } = {}) => {
+    const r = spawnSync('docker', args, {
+      encoding: 'utf8',
+      maxBuffer: 1 << 20,
+      ...more,
+    })
+    // A timeout kills the docker CLI, which may still exit 0: r.error says so.
+    if (r.error || r.status !== 0)
+      throw new UpstreamError(
+        `docker ${args[0]} failed (${r.error ? r.error.message : (r.status ?? r.signal)}): ${(r.stderr || '').trim().slice(0, 2000)}`,
       )
     return r.stdout.trim()
   }
@@ -1841,15 +1943,36 @@ export function containerRelock(bun: string, image: string): Relock {
         process.getgid?.() ?? 0,
       ),
     )
+    reapWhenGone(id)
     try {
       // -a keeps the runner's uid, the one the container runs as; /work
       // doesn't exist yet, so it is created as this copy, owned by that uid.
       docker(['cp', '-a', dir, `${id}:/work`])
       docker(['cp', '-a', bun, `${id}:/usr/local/bin/bun`])
-      docker(['start', '-a', id])
-      docker(['cp', `${id}:/work/bun.lock`, join(dir, 'bun.lock')])
+      // A hard limit: past it the start is killed and the container removed.
+      docker(['start', '-a', id], { timeout: timeoutMs })
+      // Out as a tar stream, never as a file on the runner: a link stays a
+      // link in the archive and is refused, and nothing larger than the cap
+      // is buffered.
+      const out = spawnSync('docker', ['cp', `${id}:/work/bun.lock`, '-'], {
+        maxBuffer: max + 64 * 1024,
+        timeout: 60_000,
+      })
+      if (out.error || out.status !== 0)
+        throw new UpstreamError(
+          out.error && /maxBuffer|ENOBUFS/.test(out.error.message)
+            ? `the relock container's bun.lock is over ${max} bytes; refused`
+            : `docker cp of bun.lock failed (${out.error?.message ?? out.status})`,
+        )
+      writeFileSync(
+        join(dir, 'bun.lock'),
+        regularFileFromTar(out.stdout, max),
+        {
+          flag: 'w',
+        },
+      )
     } finally {
-      spawnSync('docker', ['rm', '-f', id])
+      spawnSync('docker', ['rm', '-f', id], { timeout: 30_000 })
     }
   }
 }
