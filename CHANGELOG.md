@@ -94,6 +94,10 @@ opens the next section.
   image (linux-arm64) boots:** a `task`'s VM start no longer stops at "no VM
   image is published" before seeing it.
 
+### Fixed
+
+- **Guest update checker lanes (`scripts/check-updates.ts`, `.github/workflows/check-updates-hourly.yml`, `.github/workflows/check-updates-daily.yml`)**: enforced one owner per component across hourly and daily lanes (any component touched by the other lane's open PR is covered at any version, omitted from saved ETag caches, and serialized via a shared `propose` concurrency group); automatically refreshed behind-`main` lane PRs when `main` changes `CHANGELOG.md` or `guest-agent/components.json` even with no new upstream updates; skipped `propose` when no actionable updates or refreshes are needed; prevented downgrades and equal-version proposals against `main`; suppressed reopening closed-unmerged (rejected) component versions until a newer release ships; reported and skipped broken other-lane branch schemas without halting the active lane; restricted updater commit matching to the configured App bot login (`mirab-updater[bot]` by default, configurable via `updater_bot_login` input / `MIRAB_UPDATER_BOT_LOGIN` var) and posted/updated a single blocked comment on the PR; preserved `CHANGELOG.md`'s trailing newline; fixed `propose` job `if:` conditions with `!cancelled()`; and added strict Zod validation of `proposal-*.json` in `--apply-proposal`.
+
 ## 0.2.2
 
 ### Added

@@ -4,11 +4,11 @@
 // Read phase (no write token):
 //   bun scripts/check-updates.ts --lane hourly|daily [--inventory <path>]
 //                                [--cache <path>] [--write-proposal <path>]
-//                                [--save-cache-if-noop] [--json]
+//                                [--check-pr-state <path>] [--save-cache-if-noop] [--json]
 //
 // Write phase (propose job, GitHub App token):
 //   bun scripts/check-updates.ts --apply-proposal <path> [--inventory <path>]
-//                                [--cache <path>] [--json]
+//                                [--cache <path>] [--updater-bot <login>] [--json]
 //
 // Combined local mode:
 //   bun scripts/check-updates.ts --lane hourly|daily [--cache <path>] [--write | --open-pr] [--json]
@@ -26,12 +26,15 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { z } from 'zod'
 import {
   DEFAULT_INVENTORY_PATH,
   guestComponentsSchema,
   loadGuestComponents,
   PEP440_FINAL_RE,
   PLAIN_SEMVER_RE,
+  sha256MapSchema,
+  updateLaneSchema,
   type GuestComponent,
   type GuestComponents,
   type UpdateLane,
@@ -40,43 +43,59 @@ import {
 export const USER_AGENT = 'mirab-updater (+https://mirab.addis.gg/inside)'
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000
 
-export interface HttpCacheEntry {
-  etag?: string
-  lastModified?: string
-}
-export type HttpCache = Record<string, HttpCacheEntry>
+export const httpCacheEntrySchema = z.object({
+  etag: z.string().optional(),
+  lastModified: z.string().optional(),
+})
+export type HttpCacheEntry = z.infer<typeof httpCacheEntrySchema>
 
-export interface ComponentUpdate {
-  id: string
-  name: string
-  fromVersion: string
-  toVersion: string
+export const httpCacheSchema = z.record(z.string(), httpCacheEntrySchema)
+export type HttpCache = z.infer<typeof httpCacheSchema>
+
+export const componentUpdateSchema = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+  name: z.string().min(1),
+  fromVersion: z
+    .string()
+    .regex(PEP440_FINAL_RE, 'expected plain release version'),
+  toVersion: z
+    .string()
+    .regex(PEP440_FINAL_RE, 'expected plain release version'),
   /** Optional human-readable labels (used for digest-only updates like base-os). */
-  fromLabel?: string
-  toLabel?: string
-  sha256?: Record<string, string>
-  digestSource: 'upstream' | 'downloaded'
-  digestNotes: string[]
-}
+  fromLabel: z.string().optional(),
+  toLabel: z.string().optional(),
+  sha256: sha256MapSchema.optional(),
+  digestSource: z.enum(['upstream', 'downloaded']),
+  digestNotes: z.array(z.string()),
+  /** Upstream check URL whose conditional-request validator corresponds to this update. */
+  cacheUrl: z.string().url().optional(),
+})
+export type ComponentUpdate = z.infer<typeof componentUpdateSchema>
 
-export interface ComponentError {
-  id: string
-  name: string
-  kind: 'upstream-error' | 'digest-mismatch'
-  reason: string
-}
+export const componentErrorSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  kind: z.enum(['upstream-error', 'digest-mismatch']),
+  reason: z.string().min(1),
+})
+export type ComponentError = z.infer<typeof componentErrorSchema>
 
-export interface CheckSummary {
-  lane: UpdateLane
-  checked: string[]
-  upToDate: string[]
-  skippedLocal: string[]
-  updates: ComponentUpdate[]
-  errors: ComponentError[]
+export const checkSummarySchema = z.object({
+  lane: updateLaneSchema,
+  checked: z.array(z.string()),
+  upToDate: z.array(z.string()),
+  skippedLocal: z.array(z.string()),
+  updates: z.array(componentUpdateSchema),
+  errors: z.array(componentErrorSchema),
   /** Safe validators for unchanged components (already up to date). */
-  cache: HttpCache
+  cache: httpCacheSchema,
   /** Validators for updated components; merged into `cache` only after PR push succeeds. */
-  pendingCache: HttpCache
+  pendingCache: httpCacheSchema,
+})
+export type CheckSummary = z.infer<typeof checkSummarySchema>
+
+export function parseCheckSummary(raw: unknown): CheckSummary {
+  return checkSummarySchema.parse(raw)
 }
 
 export class UpstreamError extends Error {
@@ -1046,7 +1065,11 @@ export async function checkUpdates(
           break
       }
       if (result.update) {
-        updates.push(result.update)
+        updates.push(
+          result.validator
+            ? { ...result.update, cacheUrl: result.validator.url }
+            : result.update,
+        )
         if (result.validator) {
           pendingCache[result.validator.url] = result.validator.entry
         }
@@ -1222,6 +1245,7 @@ export function updateChangelog(
 export function formatStepSummary(
   summary: CheckSummary,
   prResult?: SyncPrResult,
+  prPlan?: PrStatePlan,
 ): string {
   const lines: string[] = [
     `## Guest update check (\`${summary.lane}\` lane)`,
@@ -1251,34 +1275,215 @@ export function formatStepSummary(
       lines.push(`- **${err.id}** (\`${err.kind}\`): ${err.reason}`)
     }
   }
+  if (prPlan && !prResult) {
+    lines.push(
+      '',
+      `- Actionable updates: ${prPlan.hasUpdates ? 'yes' : 'no'}`,
+      `- Refresh needed: ${prPlan.needsRefresh ? 'yes' : 'no'}`,
+    )
+    if (prPlan.skippedDuplicates.length > 0) {
+      lines.push(
+        `- Skipped (already open in other lane): ${prPlan.skippedDuplicates.map((id) => `\`${id}\``).join(', ')}`,
+      )
+    }
+    if (prPlan.skippedRejected.length > 0) {
+      lines.push(
+        `- Skipped (previously closed/rejected): ${prPlan.skippedRejected.map((id) => `\`${id}\``).join(', ')}`,
+      )
+    }
+    if (prPlan.warnings.length > 0) {
+      lines.push('', '### Warnings', '')
+      for (const w of prPlan.warnings) {
+        lines.push(`- ${w}`)
+      }
+    }
+  }
   if (prResult) {
     lines.push(
       '',
       `- Pull request: **${prResult.action}**${prResult.pr ? ` (${prResult.pr})` : ''}`,
     )
+    if (prResult.skippedDuplicates && prResult.skippedDuplicates.length > 0) {
+      lines.push(
+        `- Skipped (already open in other lane): ${prResult.skippedDuplicates.map((id) => `\`${id}\``).join(', ')}`,
+      )
+    }
+    if (prResult.skippedRejected && prResult.skippedRejected.length > 0) {
+      lines.push(
+        `- Skipped (previously closed/rejected): ${prResult.skippedRejected.map((id) => `\`${id}\``).join(', ')}`,
+      )
+    }
+    if (prResult.reason) {
+      lines.push(`- Note: ${prResult.reason}`)
+    }
+    if (prResult.warnings && prResult.warnings.length > 0) {
+      lines.push('', '### Warnings', '')
+      for (const w of prResult.warnings) {
+        lines.push(`- ${w}`)
+      }
+    }
+    if (prResult.nonBotCommits && prResult.nonBotCommits.length > 0) {
+      lines.push('', '### Non-bot commits blocking branch regeneration', '')
+      for (const c of prResult.nonBotCommits) {
+        lines.push(
+          `- \`${c.sha.slice(0, 12)}\` ${c.authorName} <${c.authorEmail}>: ${c.subject}`,
+        )
+      }
+    }
   }
   return lines.join('\n') + '\n'
 }
+
+export const DEFAULT_UPDATER_BOT_LOGIN = 'mirab-updater[bot]'
+export const BLOCKED_COMMENT_MARKER = '<!-- mirab-updater:blocked -->'
+
+const REFRESH_TRIGGER_PATHS = ['CHANGELOG.md', 'guest-agent/components.json']
 
 export interface OpenPrInfo {
   number: number
   title: string
   headRefName: string
   isCrossRepository: boolean
+  state?: string
   body?: string
+}
+
+export interface ClosedPrInfo extends OpenPrInfo {
+  mergedAt?: string | null
+}
+
+export function otherLane(lane: UpdateLane): UpdateLane {
+  return lane === 'hourly' ? 'daily' : 'hourly'
+}
+
+export function isAnyLaneBranch(branch: string): boolean {
+  return (
+    branch.startsWith(laneBranchPrefix('hourly')) ||
+    branch.startsWith(laneBranchPrefix('daily'))
+  )
+}
+
+export function findLanePrs(
+  openPrs: OpenPrInfo[],
+  lane: UpdateLane,
+): OpenPrInfo[] {
+  const prefix = laneBranchPrefix(lane)
+  return openPrs.filter(
+    (pr) =>
+      pr.isCrossRepository === false &&
+      pr.headRefName.startsWith(prefix) &&
+      (pr.state === undefined || pr.state === 'OPEN'),
+  )
 }
 
 export function findLanePr(
   openPrs: OpenPrInfo[],
   lane: UpdateLane,
 ): OpenPrInfo | undefined {
-  const prefix = laneBranchPrefix(lane)
-  return openPrs.find(
-    (pr) => pr.isCrossRepository === false && pr.headRefName.startsWith(prefix),
+  return findLanePrs(openPrs, lane)[0]
+}
+
+export function findClosedUnmergedLanePrs(
+  closedPrs: ClosedPrInfo[],
+): ClosedPrInfo[] {
+  return closedPrs.filter(
+    (pr) =>
+      pr.isCrossRepository === false &&
+      isAnyLaneBranch(pr.headRefName) &&
+      !pr.mergedAt &&
+      (pr.state === undefined || pr.state === 'CLOSED'),
   )
 }
 
-function runCmd(argv: string[], cwd: string): string {
+export interface CommitAuthorInfo {
+  sha: string
+  authorName: string
+  authorEmail: string
+  committerName: string
+  committerEmail: string
+  subject: string
+}
+
+/**
+ * True only for the configured updater GitHub App bot identity (by default
+ * `mirab-updater[bot]`). Any other `[bot]` (e.g. `claude[bot]`,
+ * `github-actions[bot]`, Copilot) is treated as a non-updater commit and
+ * blocks regeneration just like a person.
+ */
+export function isBotIdentity(
+  name: string,
+  email: string,
+  updaterBotLogin: string = DEFAULT_UPDATER_BOT_LOGIN,
+): boolean {
+  const expected = updaterBotLogin.trim()
+  if (!expected) return false
+  const n = name.trim()
+  if (n !== expected) return false
+  const e = email.trim().toLowerCase()
+  const expectedLower = expected.toLowerCase()
+  const suffix = `${expectedLower}@users.noreply.github.com`
+  if (e === suffix) return true
+  if (!e.endsWith(`+${suffix}`)) return false
+  const idPart = e.slice(0, e.length - `+${suffix}`.length)
+  return /^\d+$/.test(idPart)
+}
+
+export function isBotCommit(
+  c: CommitAuthorInfo,
+  updaterBotLogin: string = DEFAULT_UPDATER_BOT_LOGIN,
+): boolean {
+  return (
+    isBotIdentity(c.authorName, c.authorEmail, updaterBotLogin) &&
+    isBotIdentity(c.committerName, c.committerEmail, updaterBotLogin)
+  )
+}
+
+export function parseGitLogCommits(output: string): CommitAuthorInfo[] {
+  if (!output.trim()) return []
+  const commits: CommitAuthorInfo[] = []
+  for (const record of output.split('\x1e')) {
+    const trimmed = record.trim()
+    if (!trimmed) continue
+    const [
+      sha,
+      authorName,
+      authorEmail,
+      committerName,
+      committerEmail,
+      subject,
+    ] = trimmed.split('\x1f')
+    if (!sha) continue
+    commits.push({
+      sha,
+      authorName: authorName ?? '',
+      authorEmail: authorEmail ?? '',
+      committerName: committerName ?? '',
+      committerEmail: committerEmail ?? '',
+      subject: subject ?? '',
+    })
+  }
+  return commits
+}
+
+export function findNonBotCommits(
+  root: string,
+  baseRef: string,
+  headRef: string,
+  updaterBotLogin: string = DEFAULT_UPDATER_BOT_LOGIN,
+): CommitAuthorInfo[] {
+  const out = runCmd(
+    [
+      'git',
+      'log',
+      '--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%s%x1e',
+      `${baseRef}..${headRef}`,
+    ],
+    root,
+  )
+  return parseGitLogCommits(out).filter((c) => !isBotCommit(c, updaterBotLogin))
+}
+
+function runCmdRaw(argv: string[], cwd: string): string {
   const r = spawnSync(argv[0]!, argv.slice(1), {
     cwd,
     encoding: 'utf8',
@@ -1289,10 +1494,69 @@ function runCmd(argv: string[], cwd: string): string {
       `${argv.join(' ')} exited ${r.status ?? r.signal}: ${r.stderr || r.stdout}`,
     )
   }
-  return r.stdout.trim()
+  return r.stdout
 }
 
-function diffComponents(
+function runCmd(argv: string[], cwd: string): string {
+  return runCmdRaw(argv, cwd).trim()
+}
+
+function tryRunCmd(argv: string[], cwd: string): string | null {
+  const r = spawnSync(argv[0]!, argv.slice(1), {
+    cwd,
+    encoding: 'utf8',
+    env: process.env,
+  })
+  return r.status === 0 ? r.stdout.trim() : null
+}
+
+function readInventoryAtRef(root: string, ref: string): GuestComponents {
+  return guestComponentsSchema.parse(
+    JSON.parse(
+      runCmd(['git', 'show', `${ref}:guest-agent/components.json`], root),
+    ),
+  )
+}
+
+function listOpenPrs(root: string): OpenPrInfo[] {
+  return JSON.parse(
+    runCmd(
+      [
+        'gh',
+        'pr',
+        'list',
+        '--state',
+        'open',
+        '--limit',
+        '200',
+        '--json',
+        'number,title,headRefName,isCrossRepository,state,body',
+      ],
+      root,
+    ),
+  ) as OpenPrInfo[]
+}
+
+function listClosedPrs(root: string): ClosedPrInfo[] {
+  return JSON.parse(
+    runCmd(
+      [
+        'gh',
+        'pr',
+        'list',
+        '--state',
+        'closed',
+        '--limit',
+        '100',
+        '--json',
+        'number,title,headRefName,isCrossRepository,state,mergedAt,body',
+      ],
+      root,
+    ),
+  ) as ClosedPrInfo[]
+}
+
+export function diffComponents(
   baseInventory: GuestComponents,
   headInventory: GuestComponents,
 ): ComponentUpdate[] {
@@ -1326,45 +1590,575 @@ function diffComponents(
   return changed
 }
 
-export interface SyncPrResult {
-  action: 'created' | 'updated' | 'noop'
-  branch?: string
-  pr?: string
+/**
+ * Return true if the other lane's open PR touches `update.id` at any version.
+ * One owner per component: the lane holding that component bumps it on its
+ * own next run so two open PRs never race on the same component.
+ */
+export function isUpdateCoveredByPending(
+  update: ComponentUpdate,
+  otherPending: ComponentUpdate[],
+): boolean {
+  return otherPending.some((p) => p.id === update.id)
 }
 
-/** Open or add to the single open update PR for `lane` (never force-pushes). */
+export function filterUpdatesCoveredByOtherLane(
+  updates: ComponentUpdate[],
+  otherLanePending: ComponentUpdate[],
+): { kept: ComponentUpdate[]; skipped: ComponentUpdate[] } {
+  const kept: ComponentUpdate[] = []
+  const skipped: ComponentUpdate[] = []
+  for (const u of updates) {
+    if (isUpdateCoveredByPending(u, otherLanePending)) {
+      skipped.push(u)
+    } else {
+      kept.push(u)
+    }
+  }
+  return { kept, skipped }
+}
+
+export interface RejectedComponentUpdate {
+  id: string
+  toVersion: string
+  toLabel?: string
+  sha256?: Record<string, string>
+}
+
+export function parseUpdatesFromPrBody(
+  body: string | undefined,
+): RejectedComponentUpdate[] {
+  if (!body) return []
+  const rejected: RejectedComponentUpdate[] = []
+  const rowRe =
+    /^\|\s*[^|]*\(`([a-z0-9][a-z0-9-]*)`\)\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|/
+  for (const line of body.split('\n')) {
+    const m = rowRe.exec(line.trim())
+    if (!m) continue
+    const id = m[1]!
+    const toText = m[3]!.trim()
+    if (PEP440_FINAL_RE.test(toText)) {
+      rejected.push({ id, toVersion: toText })
+    } else {
+      const labelMatch = /^(\d+(?:\.\d+)+)\s+\(sha256:([0-9a-f]{12})\)$/i.exec(
+        toText,
+      )
+      if (labelMatch) {
+        rejected.push({
+          id,
+          toVersion: labelMatch[1]!,
+          toLabel: toText,
+        })
+      }
+    }
+  }
+  return rejected
+}
+
+export function isUpdateRejected(
+  update: ComponentUpdate,
+  rejected: RejectedComponentUpdate[],
+): boolean {
+  for (const r of rejected) {
+    if (r.id !== update.id) continue
+    if (update.fromVersion !== update.toVersion) {
+      if (compareVersions(update.toVersion, r.toVersion) <= 0) return true
+    } else {
+      const cmp = compareVersions(update.toVersion, r.toVersion)
+      if (cmp < 0) return true
+      if (cmp === 0) {
+        if (
+          r.sha256 &&
+          update.sha256 &&
+          JSON.stringify(r.sha256) === JSON.stringify(update.sha256)
+        ) {
+          return true
+        }
+        if (r.toLabel && updateToText(update) === r.toLabel) {
+          return true
+        }
+        if (
+          r.sha256?.index &&
+          update.sha256?.index &&
+          r.sha256.index === update.sha256.index
+        ) {
+          return true
+        }
+      }
+    }
+  }
+  return false
+}
+
+export function filterRejectedUpdates(
+  updates: ComponentUpdate[],
+  rejected: RejectedComponentUpdate[],
+): { kept: ComponentUpdate[]; skipped: ComponentUpdate[] } {
+  const kept: ComponentUpdate[] = []
+  const skipped: ComponentUpdate[] = []
+  for (const u of updates) {
+    if (isUpdateRejected(u, rejected)) {
+      skipped.push(u)
+    } else {
+      kept.push(u)
+    }
+  }
+  return { kept, skipped }
+}
+
+/**
+ * Drop any proposed update whose target version is lower than or equal to
+ * current `main` (or, for digest-only updates, whose version disagrees with
+ * `main` or whose sha256 already matches `main`).
+ */
+export function filterUpdatesAgainstMain(
+  mainInventory: GuestComponents,
+  updates: ComponentUpdate[],
+): ComponentUpdate[] {
+  const mainById = new Map(mainInventory.components.map((c) => [c.id, c]))
+  const kept: ComponentUpdate[] = []
+  for (const u of updates) {
+    const mainComp = mainById.get(u.id)
+    if (!mainComp) continue
+    const cmp = compareVersions(mainComp.version, u.toVersion)
+    if (u.fromVersion !== u.toVersion) {
+      if (cmp >= 0) continue
+      kept.push({ ...u, fromVersion: mainComp.version })
+    } else {
+      if (cmp !== 0) continue
+      if (
+        JSON.stringify(mainComp.sha256 ?? null) ===
+        JSON.stringify(u.sha256 ?? null)
+      ) {
+        continue
+      }
+      const mainIndex = mainComp.sha256?.index?.slice(0, 12)
+      kept.push({
+        ...u,
+        fromVersion: mainComp.version,
+        ...(mainIndex && u.sha256?.index
+          ? {
+              fromLabel: `${mainComp.version} (sha256:${mainIndex})`,
+              toLabel: `${u.toVersion} (sha256:${u.sha256.index.slice(0, 12)})`,
+            }
+          : {}),
+      })
+    }
+  }
+  return kept
+}
+
+/**
+ * Combine pending updates already on a lane branch with newly detected updates,
+ * dropping any pending or new update already superseded by (or lower/equal to)
+ * `mainInventory`.
+ */
+export function combinePendingAndNewUpdates(
+  mainInventory: GuestComponents,
+  pendingUpdates: ComponentUpdate[],
+  newUpdates: ComponentUpdate[],
+): ComponentUpdate[] {
+  const byId = new Map<string, ComponentUpdate>()
+
+  for (const p of filterUpdatesAgainstMain(mainInventory, pendingUpdates)) {
+    byId.set(p.id, p)
+  }
+
+  for (const u of filterUpdatesAgainstMain(mainInventory, newUpdates)) {
+    const existing = byId.get(u.id)
+    if (!existing) {
+      byId.set(u.id, u)
+      continue
+    }
+    if (compareVersions(u.toVersion, existing.toVersion) >= 0) {
+      byId.set(u.id, u)
+    }
+  }
+
+  const ordered: ComponentUpdate[] = []
+  for (const c of mainInventory.components) {
+    const u = byId.get(c.id)
+    if (u) ordered.push(u)
+  }
+  return ordered
+}
+
+export function doesBranchNeedRefresh(
+  root: string,
+  mergeBase: string | null,
+  mainSha: string,
+): boolean {
+  if (!mergeBase) return true
+  if (mergeBase === mainSha) return false
+  const changed = runCmd(
+    [
+      'git',
+      'diff',
+      '--name-only',
+      `${mergeBase}..origin/main`,
+      '--',
+      ...REFRESH_TRIGGER_PATHS,
+    ],
+    root,
+  )
+  return changed.length > 0
+}
+
+function collectOtherLanePending(
+  root: string,
+  otherPrs: OpenPrInfo[],
+  mainInventory: GuestComponents,
+  warnings: string[],
+): ComponentUpdate[] {
+  const otherLanePending: ComponentUpdate[] = []
+  for (const pr of otherPrs) {
+    try {
+      runCmd(['git', 'fetch', 'origin', pr.headRefName], root)
+      const ref = `origin/${pr.headRefName}`
+      const otherHeadInv = readInventoryAtRef(root, ref)
+      const otherMergeBase = tryRunCmd(
+        ['git', 'merge-base', 'origin/main', ref],
+        root,
+      )
+      const otherBaseInv = otherMergeBase
+        ? readInventoryAtRef(root, otherMergeBase)
+        : mainInventory
+      otherLanePending.push(...diffComponents(otherBaseInv, otherHeadInv))
+    } catch (err) {
+      warnings.push(
+        `skipped inspecting other-lane PR #${pr.number} (${pr.headRefName}): ${(err as Error).message}`,
+      )
+    }
+  }
+  return otherLanePending
+}
+
+function collectRejectedUpdates(
+  root: string,
+  closedPrs: ClosedPrInfo[],
+  mainInventory: GuestComponents,
+  warnings: string[],
+): RejectedComponentUpdate[] {
+  const rejected: RejectedComponentUpdate[] = []
+  for (const pr of findClosedUnmergedLanePrs(closedPrs)) {
+    let extractedFromGit = false
+    const fetched = tryRunCmd(['git', 'fetch', 'origin', pr.headRefName], root)
+    if (fetched !== null) {
+      try {
+        const ref = `origin/${pr.headRefName}`
+        const headInv = readInventoryAtRef(root, ref)
+        const mergeBase = tryRunCmd(
+          ['git', 'merge-base', 'origin/main', ref],
+          root,
+        )
+        const baseInv = mergeBase
+          ? readInventoryAtRef(root, mergeBase)
+          : mainInventory
+        for (const d of diffComponents(baseInv, headInv)) {
+          rejected.push({
+            id: d.id,
+            toVersion: d.toVersion,
+            ...(d.toLabel ? { toLabel: d.toLabel } : {}),
+            ...(d.sha256 ? { sha256: d.sha256 } : {}),
+          })
+        }
+        extractedFromGit = true
+      } catch (err) {
+        warnings.push(
+          `failed to parse closed lane PR #${pr.number} (${pr.headRefName}); falling back to PR body: ${(err as Error).message}`,
+        )
+      }
+    }
+    if (!extractedFromGit) {
+      rejected.push(...parseUpdatesFromPrBody(pr.body))
+    }
+  }
+  return rejected
+}
+
+export function formatBlockedComment(
+  lane: UpdateLane,
+  branch: string,
+  nonBotCommits: CommitAuthorInfo[],
+  updaterBotLogin: string = DEFAULT_UPDATER_BOT_LOGIN,
+): string {
+  const lines: string[] = [
+    BLOCKED_COMMENT_MARKER,
+    `The \`${lane}\` guest update lane is **blocked** from regenerating \`${branch}\` because it contains ${nonBotCommits.length} commit(s) not authored and committed by \`${updaterBotLogin}\`:`,
+    '',
+  ]
+  for (const c of nonBotCommits) {
+    lines.push(
+      `- \`${c.sha.slice(0, 12)}\` ${c.authorName} <${c.authorEmail}>: ${c.subject}`,
+    )
+  }
+  lines.push(
+    '',
+    'Automated updates for this lane will stay paused until this PR is merged or closed, or the non-updater commits are removed.',
+  )
+  return lines.join('\n') + '\n'
+}
+
+interface IssueComment {
+  id: number
+  body?: string
+}
+
+function upsertBlockedComment(
+  root: string,
+  prNumber: number,
+  body: string,
+  warnings: string[],
+): void {
+  try {
+    const raw = runCmd(
+      [
+        'gh',
+        'api',
+        '--paginate',
+        '--slurp',
+        `repos/{owner}/{repo}/issues/${prNumber}/comments?per_page=100`,
+      ],
+      root,
+    )
+    const parsed = JSON.parse(raw) as IssueComment[] | IssueComment[][]
+    const comments: IssueComment[] = Array.isArray(parsed[0])
+      ? (parsed as IssueComment[][]).flat()
+      : (parsed as IssueComment[])
+    const existing = comments.find((c) =>
+      c.body?.includes(BLOCKED_COMMENT_MARKER),
+    )
+    if (existing) {
+      if (existing.body?.trim() === body.trim()) return
+      runCmd(
+        [
+          'gh',
+          'api',
+          '-X',
+          'PATCH',
+          `repos/{owner}/{repo}/issues/comments/${existing.id}`,
+          '-f',
+          `body=${body}`,
+        ],
+        root,
+      )
+    } else {
+      runCmd(
+        [
+          'gh',
+          'api',
+          '-X',
+          'POST',
+          `repos/{owner}/{repo}/issues/${prNumber}/comments`,
+          '-f',
+          `body=${body}`,
+        ],
+        root,
+      )
+    }
+  } catch (err) {
+    warnings.push(
+      `failed to post/update blocked comment on PR #${prNumber}: ${(err as Error).message}`,
+    )
+  }
+}
+
+export function buildSafeSavedCache(
+  summary: CheckSummary,
+  prResult: SyncPrResult,
+): HttpCache {
+  const skippedIds = new Set(prResult.skippedDuplicates ?? [])
+  if (skippedIds.size === 0) {
+    return { ...summary.cache, ...summary.pendingCache }
+  }
+  const skippedUrls = new Set<string>()
+  let allSkippedHaveUrls = true
+  for (const u of summary.updates) {
+    if (!skippedIds.has(u.id)) continue
+    if (u.cacheUrl) {
+      skippedUrls.add(u.cacheUrl)
+    } else {
+      allSkippedHaveUrls = false
+    }
+  }
+  if (!allSkippedHaveUrls) {
+    return { ...summary.cache }
+  }
+  const merged: HttpCache = { ...summary.cache }
+  for (const [url, entry] of Object.entries(summary.pendingCache)) {
+    if (!skippedUrls.has(url)) {
+      merged[url] = entry
+    }
+  }
+  return merged
+}
+
+export interface PrStatePlan {
+  hasUpdates: boolean
+  needsRefresh: boolean
+  skippedDuplicates: string[]
+  skippedRejected: string[]
+  warnings: string[]
+}
+
+/**
+ * Read-only preflight used by the `check` job to decide whether `propose`
+ * needs to run (either actionable updates remain after cross-lane/rejection/main
+ * checks, or this lane's open PR is behind `main` on CHANGELOG.md or
+ * guest-agent/components.json and needs a refresh).
+ */
+export function evaluatePrState(
+  root: string,
+  summary: CheckSummary,
+): PrStatePlan {
+  const warnings: string[] = []
+  const openPrs = listOpenPrs(root)
+  const existing = findLanePr(openPrs, summary.lane)
+  const otherPrs = findLanePrs(openPrs, otherLane(summary.lane))
+
+  if (summary.updates.length === 0 && !existing) {
+    return {
+      hasUpdates: false,
+      needsRefresh: false,
+      skippedDuplicates: [],
+      skippedRejected: [],
+      warnings,
+    }
+  }
+
+  runCmd(['git', 'fetch', 'origin', 'main'], root)
+  const mainSha = runCmd(['git', 'rev-parse', 'origin/main'], root)
+  const mainInventory = readInventoryAtRef(root, 'origin/main')
+
+  let filteredUpdates: ComponentUpdate[] = []
+  let skippedDuplicates: string[] = []
+  let skippedRejected: string[] = []
+
+  if (summary.updates.length > 0) {
+    const otherLanePending = collectOtherLanePending(
+      root,
+      otherPrs,
+      mainInventory,
+      warnings,
+    )
+    const { kept: notInOtherLane, skipped: dupSkipped } =
+      filterUpdatesCoveredByOtherLane(summary.updates, otherLanePending)
+    skippedDuplicates = dupSkipped.map((u) => u.id)
+
+    const closedPrs = listClosedPrs(root)
+    const rejected = collectRejectedUpdates(
+      root,
+      closedPrs,
+      mainInventory,
+      warnings,
+    )
+    const { kept: notRejected, skipped: rejSkipped } = filterRejectedUpdates(
+      notInOtherLane,
+      rejected,
+    )
+    skippedRejected = rejSkipped.map((u) => u.id)
+
+    filteredUpdates = filterUpdatesAgainstMain(mainInventory, notRejected)
+  }
+
+  let needsRefresh = false
+  let hasUpdates = filteredUpdates.length > 0
+
+  if (existing) {
+    try {
+      runCmd(['git', 'fetch', 'origin', existing.headRefName], root)
+      const branchRef = `origin/${existing.headRefName}`
+      const existingMergeBase = tryRunCmd(
+        ['git', 'merge-base', 'origin/main', branchRef],
+        root,
+      )
+      needsRefresh = doesBranchNeedRefresh(root, existingMergeBase, mainSha)
+
+      if (hasUpdates && !needsRefresh) {
+        const branchHeadInventory = readInventoryAtRef(root, branchRef)
+        const baseInv = existingMergeBase
+          ? readInventoryAtRef(root, existingMergeBase)
+          : mainInventory
+        const pendingUpdates = diffComponents(baseInv, branchHeadInventory)
+        const combined = combinePendingAndNewUpdates(
+          mainInventory,
+          pendingUpdates,
+          filteredUpdates,
+        )
+        const merged = applyUpdates(mainInventory, combined)
+        if (JSON.stringify(merged) === JSON.stringify(branchHeadInventory)) {
+          hasUpdates = false
+        }
+      }
+    } catch (err) {
+      warnings.push(
+        `failed to inspect existing lane PR #${existing.number} (${existing.headRefName}): ${(err as Error).message}`,
+      )
+      needsRefresh = true
+    }
+  }
+
+  return {
+    hasUpdates,
+    needsRefresh,
+    skippedDuplicates,
+    skippedRejected,
+    warnings,
+  }
+}
+
+export interface SyncPrOptions {
+  updaterBotLogin?: string
+}
+
+export interface SyncPrResult {
+  action: 'created' | 'updated' | 'noop' | 'blocked'
+  branch?: string
+  pr?: string
+  skippedDuplicates?: string[]
+  skippedRejected?: string[]
+  warnings?: string[]
+  reason?: string
+  nonBotCommits?: CommitAuthorInfo[]
+}
+
+/**
+ * Open, update, or refresh the single open update PR for `lane`.
+ * - One owner per component: skips any component touched by the other lane's
+ *   open PR at any version so no second PR can appear.
+ * - Suppresses component+version already rejected in a closed-unmerged lane PR
+ *   until a newer version ships.
+ * - Drops any downgrade or equal-version proposal against current `origin/main`.
+ * - Regenerates an existing lane branch from current `origin/main` when new
+ *   updates arrive OR when `main` changed CHANGELOG.md / guest-agent/components.json
+ *   since the merge-base, using `--force-with-lease` ONLY after verifying every
+ *   commit on the lane branch belongs to the configured updater bot. Stops,
+ *   comments once on the PR (updated in place), and reports otherwise.
+ */
 export function syncUpdatePr(
   root: string,
   inventoryPath: string,
   summary: CheckSummary,
+  options?: SyncPrOptions,
 ): SyncPrResult {
-  if (summary.updates.length === 0) return { action: 'noop' }
+  const updaterBotLogin =
+    options?.updaterBotLogin ??
+    process.env.UPDATER_BOT_LOGIN ??
+    DEFAULT_UPDATER_BOT_LOGIN
+  const warnings: string[] = []
 
-  const openPrs = JSON.parse(
-    runCmd(
-      [
-        'gh',
-        'pr',
-        'list',
-        '--state',
-        'open',
-        '--limit',
-        '200',
-        '--json',
-        'number,title,headRefName,isCrossRepository,body',
-      ],
-      root,
-    ),
-  ) as OpenPrInfo[]
+  const openPrs = listOpenPrs(root)
   const existing = findLanePr(openPrs, summary.lane)
+  const otherPrs = findLanePrs(openPrs, otherLane(summary.lane))
+
+  if (summary.updates.length === 0 && !existing) {
+    return { action: 'noop' }
+  }
 
   runCmd(['git', 'fetch', 'origin', 'main'], root)
-  const mainInventory = guestComponentsSchema.parse(
-    JSON.parse(
-      runCmd(['git', 'show', 'origin/main:guest-agent/components.json'], root),
-    ),
-  )
-  const mainChangelog = runCmd(
+  const mainSha = runCmd(['git', 'rev-parse', 'origin/main'], root)
+  const mainInventory = readInventoryAtRef(root, 'origin/main')
+  const mainChangelog = runCmdRaw(
     ['git', 'show', 'origin/main:CHANGELOG.md'],
     root,
   )
@@ -1374,13 +2168,112 @@ export function syncUpdatePr(
     }
   ).version
 
+  let filteredUpdates: ComponentUpdate[] = []
+  let skippedDuplicates: string[] | undefined
+  let skippedRejected: string[] | undefined
+
+  if (summary.updates.length > 0) {
+    const otherLanePending = collectOtherLanePending(
+      root,
+      otherPrs,
+      mainInventory,
+      warnings,
+    )
+    const { kept: notInOtherLane, skipped: dupSkipped } =
+      filterUpdatesCoveredByOtherLane(summary.updates, otherLanePending)
+    if (dupSkipped.length > 0) {
+      skippedDuplicates = dupSkipped.map((u) => u.id)
+    }
+
+    const closedPrs = listClosedPrs(root)
+    const rejected = collectRejectedUpdates(
+      root,
+      closedPrs,
+      mainInventory,
+      warnings,
+    )
+    const { kept: notRejected, skipped: rejSkipped } = filterRejectedUpdates(
+      notInOtherLane,
+      rejected,
+    )
+    if (rejSkipped.length > 0) {
+      skippedRejected = rejSkipped.map((u) => u.id)
+    }
+
+    filteredUpdates = filterUpdatesAgainstMain(mainInventory, notRejected)
+  }
+
+  const extraFields = () => ({
+    ...(skippedDuplicates ? { skippedDuplicates } : {}),
+    ...(skippedRejected ? { skippedRejected } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
+  })
+
+  if (!existing && filteredUpdates.length === 0) {
+    return {
+      action: 'noop',
+      ...extraFields(),
+    }
+  }
+
   let branch: string
+  let oldBranchSha: string | undefined
+  let branchHeadInventory: GuestComponents | undefined
+  let existingMergeBase: string | null = null
+  let branchNeedsRefresh = false
+  let pendingUpdates: ComponentUpdate[] = []
+
   if (existing) {
     branch = existing.headRefName
     runCmd(['git', 'fetch', 'origin', branch], root)
-    runCmd(['git', 'checkout', '-B', branch, `origin/${branch}`], root)
-    // Merge origin/main rather than rebasing (never force-push).
-    runCmd(['git', 'merge', '--no-edit', 'origin/main'], root)
+    const branchRef = `origin/${branch}`
+    oldBranchSha = runCmd(['git', 'rev-parse', branchRef], root)
+    existingMergeBase = tryRunCmd(
+      ['git', 'merge-base', 'origin/main', branchRef],
+      root,
+    )
+    branchNeedsRefresh = doesBranchNeedRefresh(root, existingMergeBase, mainSha)
+
+    if (filteredUpdates.length === 0 && !branchNeedsRefresh) {
+      return {
+        action: 'noop',
+        branch,
+        ...extraFields(),
+      }
+    }
+
+    // Never force-push a branch with commits not created by our updater bot:
+    // comment once (updated in place), stop, and report.
+    const nonBotCommits = findNonBotCommits(
+      root,
+      'origin/main',
+      branchRef,
+      updaterBotLogin,
+    )
+    if (nonBotCommits.length > 0) {
+      const first = nonBotCommits[0]!
+      const commentBody = formatBlockedComment(
+        summary.lane,
+        branch,
+        nonBotCommits,
+        updaterBotLogin,
+      )
+      upsertBlockedComment(root, existing.number, commentBody, warnings)
+      return {
+        action: 'blocked',
+        branch,
+        pr: `#${existing.number}`,
+        ...extraFields(),
+        nonBotCommits,
+        reason: `refusing to regenerate ${branch} (PR #${existing.number}): found ${nonBotCommits.length} non-updater commit(s) (expected ${updaterBotLogin}; e.g. ${first.sha.slice(0, 12)} by ${first.authorName} <${first.authorEmail}>)`,
+      }
+    }
+
+    branchHeadInventory = readInventoryAtRef(root, branchRef)
+    const baseInv = existingMergeBase
+      ? readInventoryAtRef(root, existingMergeBase)
+      : mainInventory
+    pendingUpdates = diffComponents(baseInv, branchHeadInventory)
   } else {
     const stamp = new Date()
       .toISOString()
@@ -1388,40 +2281,94 @@ export function syncUpdatePr(
       .replace(/\..+$/, '')
       .replace('T', '-')
     branch = `${laneBranchPrefix(summary.lane)}${stamp}`
-    runCmd(['git', 'checkout', '-B', branch, 'origin/main'], root)
   }
 
-  const branchInventory = loadGuestComponents(inventoryPath)
-  const merged = applyUpdates(branchInventory, summary.updates)
+  const combinedUpdates = combinePendingAndNewUpdates(
+    mainInventory,
+    pendingUpdates,
+    filteredUpdates,
+  )
+  const merged = applyUpdates(mainInventory, combinedUpdates)
+  const cumulative = diffComponents(mainInventory, merged)
+  if (cumulative.length === 0) {
+    return {
+      action: 'noop',
+      branch,
+      ...extraFields(),
+    }
+  }
+
+  // If the branch needs no refresh and already carries the exact same
+  // inventory, skip creating a duplicate commit/push.
+  if (
+    existing &&
+    branchHeadInventory &&
+    !branchNeedsRefresh &&
+    JSON.stringify(merged) === JSON.stringify(branchHeadInventory)
+  ) {
+    return {
+      action: 'noop',
+      branch,
+      ...extraFields(),
+    }
+  }
+
+  // Regenerate from current origin/main (avoids CHANGELOG.md merge conflicts).
+  runCmd(['git', 'checkout', '-B', branch, 'origin/main'], root)
   writeFileSync(inventoryPath, JSON.stringify(merged, null, 2) + '\n')
 
-  const invStatus = runCmd(
-    ['git', 'status', '--porcelain', '--', 'guest-agent/components.json'],
-    root,
-  )
-  if (!invStatus) return { action: 'noop', branch }
-
-  const cumulative = diffComponents(mainInventory, merged)
-  const allUpdatedIds =
-    cumulative.length > 0
-      ? cumulative.map((u) => u.id)
-      : summary.updates.map((u) => u.id)
-
+  const allUpdatedIds = cumulative.map((u) => u.id)
   const changelogPath = join(root, 'CHANGELOG.md')
   const updatedChangelog = updateChangelog(
     mainChangelog,
     pkgVersion,
-    cumulative.length > 0 ? cumulative : summary.updates,
+    cumulative,
   )
   writeFileSync(changelogPath, updatedChangelog)
 
   const title = formatPrTitle(allUpdatedIds)
-  const runBody = formatPrBody(summary.lane, summary.updates, summary.errors)
-  const body = existing ? mergePrBody(existing.body ?? '', runBody) : runBody
+  const newlyAddedUpdates =
+    existing && branchHeadInventory
+      ? filteredUpdates.filter((u) => {
+          const prev = branchHeadInventory!.components.find(
+            (c) => c.id === u.id,
+          )
+          if (!prev) return true
+          return (
+            prev.version !== u.toVersion ||
+            JSON.stringify(prev.sha256 ?? null) !==
+              JSON.stringify(u.sha256 ?? prev.sha256 ?? null)
+          )
+        })
+      : combinedUpdates
+
+  const body = existing
+    ? newlyAddedUpdates.length > 0
+      ? mergePrBody(
+          existing.body ?? '',
+          formatPrBody(summary.lane, newlyAddedUpdates, summary.errors),
+        )
+      : existing.body?.trim()
+        ? existing.body
+        : formatPrBody(summary.lane, cumulative, summary.errors)
+    : formatPrBody(summary.lane, combinedUpdates, summary.errors)
 
   runCmd(['git', 'add', 'guest-agent/components.json', 'CHANGELOG.md'], root)
   runCmd(['git', 'commit', '-m', title], root)
-  runCmd(['git', 'push', '-u', 'origin', branch], root)
+  if (existing && oldBranchSha) {
+    runCmd(
+      [
+        'git',
+        'push',
+        `--force-with-lease=refs/heads/${branch}:${oldBranchSha}`,
+        'origin',
+        branch,
+      ],
+      root,
+    )
+  } else {
+    runCmd(['git', 'push', '-u', 'origin', branch], root)
+  }
 
   if (existing) {
     runCmd(
@@ -1437,7 +2384,12 @@ export function syncUpdatePr(
       ],
       root,
     )
-    return { action: 'updated', branch, pr: `#${existing.number}` }
+    return {
+      action: 'updated',
+      branch,
+      pr: `#${existing.number}`,
+      ...extraFields(),
+    }
   }
   const url = runCmd(
     [
@@ -1455,7 +2407,12 @@ export function syncUpdatePr(
     ],
     root,
   )
-  return { action: 'created', branch, pr: url }
+  return {
+    action: 'created',
+    branch,
+    pr: url,
+    ...extraFields(),
+  }
 }
 
 function loadCache(path?: string): HttpCache {
@@ -1490,19 +2447,25 @@ if (import.meta.main) {
   const inventoryPath = resolve(arg('--inventory') ?? DEFAULT_INVENTORY_PATH)
   const cachePath = arg('--cache') ? resolve(arg('--cache')!) : undefined
   const applyProposalPath = arg('--apply-proposal')
+  const updaterBotLogin =
+    arg('--updater-bot') ??
+    process.env.UPDATER_BOT_LOGIN ??
+    DEFAULT_UPDATER_BOT_LOGIN
 
   if (applyProposalPath) {
-    const proposal = JSON.parse(
-      readFileSync(resolve(applyProposalPath), 'utf8'),
-    ) as CheckSummary
+    const proposal = parseCheckSummary(
+      JSON.parse(readFileSync(resolve(applyProposalPath), 'utf8')),
+    )
     const prResult = syncUpdatePr(
       resolve(import.meta.dir, '..'),
       inventoryPath,
       proposal,
+      { updaterBotLogin },
     )
-    // Store ETags for updated components ONLY after push + PR succeeded, and NEVER on a failed run.
-    if (proposal.errors.length === 0) {
-      saveCache(cachePath, { ...proposal.cache, ...proposal.pendingCache })
+    // Store ETags for updated components ONLY after push + PR succeeded, NEVER on a failed/blocked run,
+    // and NEVER for updates skipped as cross-lane duplicates.
+    if (proposal.errors.length === 0 && prResult.action !== 'blocked') {
+      saveCache(cachePath, buildSafeSavedCache(proposal, prResult))
     }
     writeStepSummary(formatStepSummary(proposal, prResult))
     if (has('--json')) {
@@ -1511,14 +2474,20 @@ if (import.meta.main) {
       console.log(
         `pr: ${prResult.action}${prResult.pr ? ` ${prResult.pr}` : ''}`,
       )
+      if (prResult.reason) {
+        console.error(`  ${prResult.reason}`)
+      }
+      for (const w of prResult.warnings ?? []) {
+        console.error(`  warning: ${w}`)
+      }
     }
-    process.exit(0)
+    process.exit(prResult.action === 'blocked' ? 1 : 0)
   }
 
   const lane = arg('--lane')
   if (lane !== 'hourly' && lane !== 'daily') {
     console.error(
-      'usage: check-updates.ts --lane hourly|daily [--inventory <path>] [--cache <path>] [--write-proposal <path>] [--save-cache-if-noop] [--write] [--open-pr] [--json] | --apply-proposal <path> [--cache <path>]',
+      'usage: check-updates.ts --lane hourly|daily [--inventory <path>] [--cache <path>] [--write-proposal <path>] [--check-pr-state <path>] [--save-cache-if-noop] [--write] [--open-pr] [--updater-bot <login>] [--json] | --apply-proposal <path> [--cache <path>] [--updater-bot <login>]',
     )
     process.exit(1)
   }
@@ -1540,6 +2509,27 @@ if (import.meta.main) {
     writeFileSync(outPath, JSON.stringify(summary, null, 2) + '\n')
   }
 
+  let prPlan: PrStatePlan | undefined
+  const checkPrStatePath = arg('--check-pr-state')
+  if (checkPrStatePath) {
+    try {
+      prPlan = evaluatePrState(resolve(import.meta.dir, '..'), summary)
+    } catch (err) {
+      prPlan = {
+        hasUpdates: summary.updates.length > 0,
+        needsRefresh: false,
+        skippedDuplicates: [],
+        skippedRejected: [],
+        warnings: [
+          `PR state preflight failed (falling back to raw update count): ${(err as Error).message}`,
+        ],
+      }
+    }
+    const planOutPath = resolve(checkPrStatePath)
+    mkdirSync(dirname(planOutPath), { recursive: true })
+    writeFileSync(planOutPath, JSON.stringify(prPlan, null, 2) + '\n')
+  }
+
   if (has('--write') && summary.updates.length > 0 && !has('--open-pr')) {
     const next = applyUpdates(inventory, summary.updates)
     writeFileSync(inventoryPath, JSON.stringify(next, null, 2) + '\n')
@@ -1551,22 +2541,25 @@ if (import.meta.main) {
       resolve(import.meta.dir, '..'),
       inventoryPath,
       summary,
+      { updaterBotLogin },
     )
-    if (summary.errors.length === 0) {
-      saveCache(cachePath, { ...summary.cache, ...summary.pendingCache })
+    if (summary.errors.length === 0 && prResult.action !== 'blocked') {
+      saveCache(cachePath, buildSafeSavedCache(summary, prResult))
     }
   } else if (
     has('--save-cache-if-noop') &&
     summary.errors.length === 0 &&
-    summary.updates.length === 0
+    (prPlan
+      ? !prPlan.hasUpdates && !prPlan.needsRefresh
+      : summary.updates.length === 0)
   ) {
     saveCache(cachePath, summary.cache)
   }
 
-  writeStepSummary(formatStepSummary(summary, prResult))
+  writeStepSummary(formatStepSummary(summary, prResult, prPlan))
 
   if (has('--json')) {
-    console.log(JSON.stringify({ ...summary, prResult }, null, 2))
+    console.log(JSON.stringify({ ...summary, prResult, prPlan }, null, 2))
   } else {
     console.log(
       `lane=${summary.lane} checked=${summary.checked.length} updates=${summary.updates.length} errors=${summary.errors.length}`,
@@ -1579,14 +2572,28 @@ if (import.meta.main) {
     for (const err of summary.errors) {
       console.error(`  error ${err.id} (${err.kind}): ${err.reason}`)
     }
+    if (prPlan) {
+      console.log(
+        `  plan: hasUpdates=${prPlan.hasUpdates} needsRefresh=${prPlan.needsRefresh}`,
+      )
+      for (const w of prPlan.warnings) {
+        console.error(`  warning: ${w}`)
+      }
+    }
     if (prResult) {
       console.log(
         `  pr: ${prResult.action}${prResult.pr ? ` ${prResult.pr}` : ''}`,
       )
+      if (prResult.reason) {
+        console.error(`  ${prResult.reason}`)
+      }
+      for (const w of prResult.warnings ?? []) {
+        console.error(`  warning: ${w}`)
+      }
     }
   }
 
-  if (summary.errors.length > 0) {
+  if (summary.errors.length > 0 || prResult?.action === 'blocked') {
     process.exit(1)
   }
 }
