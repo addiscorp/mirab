@@ -157,7 +157,9 @@
       "version": "0.173.0",
       "sha256": {
         "x64": "9f2e6e3cc1979d74c262aab702db9c1140d3c7480594e7bc02955544ccd24619",
-        "arm64": "a85c2cbc13783d191e1828c2474e86099a6d9350dddff42aa5fd88b6d07c39cc"
+        "arm64": "a85c2cbc13783d191e1828c2474e86099a6d9350dddff42aa5fd88b6d07c39cc",
+        "code-mode-host-x64": "637c7ff464ad1fc2bc5f21cafb4ceef4a638f9d247f762b754d295bb10faa61d",
+        "code-mode-host-arm64": "7cfb7a5aa5d80639a0986cb1b4efc12c73468aaf5cf8dbf381c4c1badb60305b"
       },
       "license": "Apache-2.0",
       "releaseUrl": "https://github.com/openai/codex/releases",
@@ -169,7 +171,9 @@
         "tagPrefix": "rust-v",
         "assets": {
           "x64": "codex-x86_64-unknown-linux-musl.tar.gz",
-          "arm64": "codex-aarch64-unknown-linux-musl.tar.gz"
+          "arm64": "codex-aarch64-unknown-linux-musl.tar.gz",
+          "code-mode-host-x64": "codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
+          "code-mode-host-arm64": "codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz"
         }
       }
     }

@@ -38,7 +38,12 @@ import {
   type CheckSummary,
   type HttpCache,
 } from './check-updates'
-import type { GuestComponents } from './guest-components'
+import {
+  dockerBuildArgs,
+  getComponent,
+  loadGuestComponents,
+  type GuestComponents,
+} from './guest-components'
 
 const ROOT = join(import.meta.dir, '..')
 const tmpRoot = join(ROOT, '.tmp')
@@ -2856,5 +2861,99 @@ describe('parseSha256Sums', () => {
     const map = parseSha256Sums(`${h}  ./foo.tar.xz\n${h} *bar.zip\n`)
     expect(map.get('foo.tar.xz')).toBe(h)
     expect(map.get('bar.zip')).toBe(h)
+  })
+})
+
+describe('codex and codex-code-mode-host move together', () => {
+  // Codex runs every tool call through codex-code-mode-host (same release).
+  // Both are assets of the one codex entry, so a bump updates both or neither.
+  const NEXT = '0.174.0'
+  const digest = (n: number) => n.toString(16).padStart(64, '0')
+  const ASSETS: Record<string, string> = {
+    'codex-x86_64-unknown-linux-musl.tar.gz': digest(1),
+    'codex-aarch64-unknown-linux-musl.tar.gz': digest(2),
+    'codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz': digest(3),
+    'codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz': digest(4),
+  }
+  function codexOnly(): GuestComponents {
+    const inv = loadGuestComponents()
+    return { schemaVersion: 1, components: [getComponent(inv, 'codex')] }
+  }
+  function releaseFetch(names: string[]): typeof fetch {
+    return (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url !== 'https://api.github.com/repos/openai/codex/releases/latest') {
+        return new Response('unexpected', { status: 404 })
+      }
+      return new Response(
+        JSON.stringify({
+          tag_name: `rust-v${NEXT}`,
+          assets: names.map((name) => ({
+            name,
+            browser_download_url: `https://example.invalid/${name}`,
+            digest: `sha256:${ASSETS[name]}`,
+          })),
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof fetch
+  }
+
+  test('a Codex release bumps codex and the host in one update, and the result builds', async () => {
+    const inventory = codexOnly()
+    const summary = await checkUpdates({
+      lane: 'hourly',
+      inventory,
+      fetchImpl: releaseFetch(Object.keys(ASSETS)),
+    })
+    expect(summary.errors).toEqual([])
+    expect(summary.updates).toHaveLength(1)
+    const [u] = summary.updates
+    expect(u!.id).toBe('codex')
+    expect(u!.toVersion).toBe(NEXT)
+    expect(u!.sha256).toEqual({
+      x64: digest(1),
+      arm64: digest(2),
+      'code-mode-host-x64': digest(3),
+      'code-mode-host-arm64': digest(4),
+    })
+
+    // The applied inventory loads (digests match assets) and gives the
+    // Dockerfile the new host digests under the new version.
+    const next = applyUpdates(inventory, summary.updates)
+    mkdirSync(tmpRoot, { recursive: true })
+    const dir = mkdtempSync(join(tmpRoot, 'codex-host-bump-'))
+    try {
+      const path = join(dir, 'components.json')
+      writeFileSync(path, JSON.stringify(next, null, 2))
+      const loaded = loadGuestComponents(path)
+      const full = loadGuestComponents()
+      full.components = full.components.map((c) =>
+        c.id === 'codex' ? getComponent(loaded, 'codex') : c,
+      )
+      const args = dockerBuildArgs(full)
+      expect(args.CODEX_VERSION).toBe(NEXT)
+      expect(args.CODEX_CODE_MODE_HOST_SHA256_X64).toBe(digest(3))
+      expect(args.CODEX_CODE_MODE_HOST_SHA256_ARM64).toBe(digest(4))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('a Codex release without the host assets bumps neither', async () => {
+    const summary = await checkUpdates({
+      lane: 'hourly',
+      inventory: codexOnly(),
+      fetchImpl: releaseFetch([
+        'codex-x86_64-unknown-linux-musl.tar.gz',
+        'codex-aarch64-unknown-linux-musl.tar.gz',
+        'codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz',
+      ]),
+    })
+    expect(summary.updates).toEqual([])
+    expect(summary.errors.map((e) => e.id)).toEqual(['codex'])
+    expect(summary.errors[0]!.reason).toContain(
+      'missing asset codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz',
+    )
   })
 })

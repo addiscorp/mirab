@@ -157,6 +157,19 @@ export function loadGuestComponents(
         `component ${c.id} has lane '${c.lane}', expected '${expectedLane}'`,
       )
     }
+    // The updater writes one digest per upstream asset (check-updates.ts), so a
+    // release component's pinned digests are exactly its assets: an asset can't
+    // be added or dropped without its digest, and every asset moves with the
+    // component's one version (codex + codex-code-mode-host).
+    if (c.upstream.type === 'github-release') {
+      const assetKeys = Object.keys(c.upstream.assets).sort()
+      const shaKeys = Object.keys(c.sha256 ?? {}).sort()
+      if (assetKeys.join(',') !== shaKeys.join(',')) {
+        throw new Error(
+          `component ${c.id} has sha256 keys [${shaKeys.join(', ')}] but upstream assets [${assetKeys.join(', ')}]; they must match`,
+        )
+      }
+    }
   }
   return parsed
 }
@@ -249,6 +262,13 @@ export function dockerBuildArgs(
     CODEX_VERSION: codex.version,
     CODEX_SHA256_X64: requireSha(codex, 'x64'),
     CODEX_SHA256_ARM64: requireSha(codex, 'arm64'),
+    // Codex runs every tool call through codex-code-mode-host, a second
+    // binary from the same release: same version, its own digests.
+    CODEX_CODE_MODE_HOST_SHA256_X64: requireSha(codex, 'code-mode-host-x64'),
+    CODEX_CODE_MODE_HOST_SHA256_ARM64: requireSha(
+      codex,
+      'code-mode-host-arm64',
+    ),
   }
 }
 

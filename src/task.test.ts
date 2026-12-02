@@ -302,6 +302,39 @@ describe('a contained task', () => {
     expect(fake.closed()).toBe(true)
   })
 
+  test('a refused host is not an escalation: nothing waits for a person, in mirab escalations or anywhere in the config', async () => {
+    // Codex asks for hosts the caller never listed (ab.chatgpt.com); no
+    // person watches a task, and its caller owns the allow-list.
+    const { base, workspace } = await folder()
+    const fake = fakeVm(base, async ({ station }) => {
+      for (const host of ['ab.chatgpt.com', 'example.com'])
+        await fromGuest(
+          station,
+          `CONNECT ${host}:443 HTTP/1.1\r\nhost: ${host}:443\r\n\r\n`,
+        )
+      return 0
+    })
+    const configDir = join(base, 'cfg')
+    const { task, requests } = await run(
+      fake,
+      base,
+      spec(workspace, { domains: ['api.openai.com'] }),
+    )
+    await task.done
+    expect(requests.map((r) => [r.target, r.allowed])).toEqual([
+      ['ab.chatgpt.com', false],
+      ['example.com', false],
+    ])
+    const { asks } = await import('rixse')
+    expect(asks(configDir)).toEqual([])
+    const left = await readdir(configDir).catch(() => [] as string[])
+    expect(left).not.toContain('asks')
+    // And the task's own state, asks included, went with it.
+    expect((await readdir(base)).filter((n) => n.includes('.audit-'))).toEqual(
+      [],
+    )
+  })
+
   test('plain HTTP, another port and an unknown route are refused and recorded too', async () => {
     const { base, workspace } = await folder()
     const answers: string[] = []
