@@ -54,6 +54,33 @@ opens the next section.
 
 ### Added
 
+- **The release archive pins the VM manifest** (`mirab-<platform>.tar.gz`,
+  `lib/release.json` `vm_manifest`; `src/isolation/image.ts`
+  `VM_MANIFEST_PINS`). A packaged mirab refuses a
+  `<release>/vm/manifest.json` whose sha256 isn't the one its archive pins,
+  or a release it has no pin for, with a `VmImageError` (`prepare` answers
+  `image_unavailable`) before any file is downloaded, so pinning the archive
+  by sha256 now pins the guest image and helper it fetches too. Both the
+  canary's manifest and the stable one its promotion writes are pinned.
+  `vm/image.json` records the manifest's sha256 (`manifest`); an image
+  installed from another manifest is fetched again. A checkout, the npm
+  library and an unpinned `scripts/package.sh` build trust the manifest as
+  before and log that it is not pinned. Release side: a `vm-manifest` job
+  writes the manifest before packaging; `publish` refuses a manifest that
+  differs from the packaged one or an archive that pins nothing, and
+  `promote` checks the archives pinned the stable manifest
+  (`scripts/vm-release.ts pins | bundle-vz | check-pins`).
+- **`mirab-vz` ships in the macOS archives** (`mirab-darwin-x64.tar.gz`,
+  `mirab-darwin-arm64.tar.gz`: `mirab-darwin-<arch>/libexec/mirab-vz`),
+  the manifest's helper, checked against it when packaged. An app embedding
+  mirab signs it with its own identity (with `vz/mirab-vz.entitlements`).
+  A packaged mirab uses it (`vm.vz`'s default; `bundledVz`, `defaultVz`
+  exports of `src/isolation/image.ts`) and no longer downloads the
+  manifest's, which the manifest keeps listing for older mirabs. `mirab
+  image pull macos` runs the bundled helper without checking it against
+  `vm/image.json`. `scripts/package.sh` takes the release's vm dir as a
+  fourth argument.
+
 - **`mirab control`: `task` and `task_stop`**, a contained task: one command
   run to its end in a VM of its own, for a program that hands work to a
   terminal agent (`docs/control.md`, `src/task.ts`). The VM has a copy of one
@@ -97,6 +124,14 @@ opens the next section.
 ### Fixed
 
 - **Guest update checker lanes (`scripts/check-updates.ts`, `.github/workflows/check-updates-hourly.yml`, `.github/workflows/check-updates-daily.yml`)**: enforced one owner per component across hourly and daily lanes (any component touched by the other lane's open PR is covered at any version, omitted from saved ETag caches, and serialized via a shared `propose` concurrency group); automatically refreshed behind-`main` lane PRs when `main` changes `CHANGELOG.md` or `guest-agent/components.json` even with no new upstream updates; skipped `propose` when no actionable updates or refreshes are needed; prevented downgrades and equal-version proposals against `main`; suppressed reopening closed-unmerged (rejected) component versions until a newer release ships; reported and skipped broken other-lane branch schemas without halting the active lane; restricted updater commit matching to the configured App bot login (`mirab-updater[bot]` by default, configurable via `updater_bot_login` input / `MIRAB_UPDATER_BOT_LOGIN` var) and posted/updated a single blocked comment on the PR; preserved `CHANGELOG.md`'s trailing newline; fixed `propose` job `if:` conditions with `!cancelled()`; and added strict Zod validation of `proposal-*.json` in `--apply-proposal`.
+
+### Upgrade notes
+
+- **An app that embeds mirab for macOS** signs
+  `mirab-darwin-<arch>/libexec/mirab-vz` with its own identity and the
+  `com.apple.security.virtualization` entitlement, as it signs
+  `libexec/bun`, and pins the archive by its sha256 as before: that pin now
+  covers the VM image too.
 
 ## 0.2.2
 

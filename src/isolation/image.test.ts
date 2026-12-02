@@ -2,16 +2,33 @@
 // A fake bucket (Bun.serve) holds a release laid out exactly as the release
 // workflow uploads it, with the manifest written by the same function.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  writeFile,
+} from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
-import { promoteVmManifest, writeVmManifest } from '../../scripts/vm-release'
 import {
+  bundleVz,
+  checkArchivePins,
+  promoteVmManifest,
+  vmManifestPins,
+  writeVmManifest,
+} from '../../scripts/vm-release'
+import {
+  defaultVz,
   ensureVmImage,
   MIRAB_RELEASE,
   MIRAB_VERSION,
   releaseImageInstalled,
+  VM_MANIFEST_PINS,
   VM_PLATFORMS,
   vmImagePaths,
   vmPlatform,
@@ -437,5 +454,249 @@ describe('no image can be fetched', () => {
     expect(() =>
       resolveForHost(containerHost, { flag: 'vm' }, machine(true)),
     ).toThrow(/isolation "vm" \(from flag\) is not available/)
+  })
+})
+
+const sha256 = (b: Buffer | string) =>
+  createHash('sha256').update(b).digest('hex')
+
+/** A darwin-arm64 release (vz helper and agent included) on the fake bucket. */
+async function publishArm(tag: string) {
+  const dir = join(root, 'bucket', tag)
+  const arm = VM_PLATFORMS['darwin-arm64'] as Record<string, string>
+  const bytes = (role: string) => Buffer.from(`${role} arm ${tag} `.repeat(500))
+  await mkdir(join(dir, 'darwin-arm64'), { recursive: true })
+  for (const [role, name] of Object.entries(arm))
+    await writeFile(
+      join(dir, 'darwin-arm64', `${name}.gz`),
+      gzipSync(bytes(role)),
+    )
+  await writeVmManifest(dir, { version: tag, commit: 'arm' })
+  const files = new Map<string, Buffer>([
+    ['vm/manifest.json', await readFile(join(dir, 'manifest.json'))],
+  ])
+  for (const name of Object.values(arm))
+    files.set(
+      `vm/darwin-arm64/${name}.gz`,
+      await readFile(join(dir, 'darwin-arm64', `${name}.gz`)),
+    )
+  releases.set(tag, files)
+  return { dir, bytes }
+}
+
+describe('the VM manifest is pinned by the archive', () => {
+  test('a manifest whose sha256 is not the pinned one is refused, and nothing is installed', async () => {
+    const tag = '9.8.1-canary-abc1234'
+    await publish(tag, undefined, { version: tag })
+    const good = sha256(releases.get(tag)!.get('vm/manifest.json')!)
+    // Whoever controls the bucket swaps the image: a valid manifest for the
+    // same release, naming other bytes.
+    await publish(tag, async (dir) => {
+      const name = roles.rootfs
+      await writeFile(
+        join(dir, platform, `${name}.gz`),
+        gzipSync(Buffer.from('a rootfs someone else built')),
+      )
+      await writeVmManifest(dir, { commit: 'abc123', version: tag })
+    })
+    expect(sha256(releases.get(tag)!.get('vm/manifest.json')!)).not.toBe(good)
+    const dir = await configDir()
+    requests = []
+    await expect(
+      ensureVmImage({
+        configDir: dir,
+        base,
+        platform,
+        version: tag,
+        pins: { [tag]: good },
+        bundledVz: null,
+      }),
+    ).rejects.toThrow(
+      /refusing the VM image manifest .*: its sha256 [0-9a-f]{64} is not the one this mirab release pins/,
+    )
+    // Only the manifest was fetched; no file, no record, no stage is left.
+    expect(requests).toEqual([`${tag}/vm/manifest.json`])
+    const paths = vmImagePaths(dir)
+    for (const role of Object.keys(roles))
+      expect(existsSync(paths[role as VmRole])).toBe(false)
+    expect(existsSync(paths.record)).toBe(false)
+    const left = (await readdir(paths.dir)).filter(
+      (n) => !n.startsWith('.lock'),
+    )
+    expect(left).toEqual([])
+  })
+
+  test('the pinned manifest installs, and its record names it', async () => {
+    const tag = '9.8.2-canary-abc1234'
+    await publish(tag, undefined, { version: tag })
+    const pin = sha256(releases.get(tag)!.get('vm/manifest.json')!)
+    const dir = await configDir()
+    const trust = { pins: { [tag]: pin }, bundledVz: null }
+    expect(
+      await ensureVmImage({
+        configDir: dir,
+        base,
+        platform,
+        version: tag,
+        ...trust,
+      }),
+    ).toBe('downloaded')
+    const record = JSON.parse(await readFile(vmImagePaths(dir).record, 'utf8'))
+    expect(record.manifest).toBe(pin)
+    expect(releaseImageInstalled(dir, tag, platform, trust)).toBe(true)
+    // An image installed from another manifest is not the pinned one.
+    expect(
+      releaseImageInstalled(dir, tag, platform, {
+        pins: { [tag]: '0'.repeat(64) },
+        bundledVz: null,
+      }),
+    ).toBe(false)
+  })
+
+  test('a pinned mirab fetches no manifest it has no pin for', async () => {
+    const dir = await configDir()
+    requests = []
+    await expect(
+      ensureVmImage({
+        configDir: dir,
+        base,
+        platform,
+        version: '9.8.3',
+        pins: { '9.8.3-canary-abc1234': '0'.repeat(64) },
+        bundledVz: null,
+      }),
+    ).rejects.toThrow(/pins the VM manifest of 9\.8\.3-canary-abc1234 only/)
+    expect(requests).toEqual([])
+  })
+
+  test('an unpinned dev build (a checkout) still installs, and says it is unpinned', async () => {
+    // This checkout has no lib/release.json: nothing is pinned.
+    expect(VM_MANIFEST_PINS).toBeUndefined()
+    await publish(MIRAB_RELEASE)
+    const dir = await configDir()
+    const lines: string[] = []
+    expect(
+      await ensureVmImage({
+        configDir: dir,
+        base,
+        platform,
+        log: (l) => lines.push(l),
+      }),
+    ).toBe('downloaded')
+    expect(lines.join('\n')).toMatch(
+      /VM image manifest for mirab .* is not pinned .*: trusting .*manifest\.json as fetched/,
+    )
+    expect(releaseImageInstalled(dir)).toBe(true)
+  })
+
+  test('a canary pins its manifest and the stable one its promotion writes', async () => {
+    const canary = '9.8.4-canary-abc1234'
+    await publish(canary, undefined, { version: canary })
+    const from = join(root, 'bucket', canary)
+    const pins = vmManifestPins(
+      await readFile(join(from, 'manifest.json')),
+      canary,
+    )
+    const to = join(root, 'bucket', '9.8.4')
+    await cp(from, to, { recursive: true })
+    await promoteVmManifest(to, '9.8.4')
+    expect(pins).toEqual({
+      [canary]: sha256(await readFile(join(from, 'manifest.json'))),
+      '9.8.4': sha256(await readFile(join(to, 'manifest.json'))),
+    })
+    expect(() =>
+      vmManifestPins(Buffer.from(JSON.stringify({})), canary),
+    ).toThrow()
+  })
+
+  test('release and promotion refuse an archive that does not pin the manifest', async () => {
+    const tag = '9.8.5-canary-abc1234'
+    const release = join(root, 'release', tag)
+    await mkdir(join(release, 'vm'), { recursive: true })
+    await publish(tag, undefined, { version: tag })
+    await cp(
+      join(root, 'bucket', tag, 'manifest.json'),
+      join(release, 'vm', 'manifest.json'),
+    )
+    const sha = sha256(await readFile(join(release, 'vm', 'manifest.json')))
+    const archive = async (stamp: object) => {
+      const stage = join(release, 'stage', 'mirab-linux-x64', 'lib')
+      await mkdir(stage, { recursive: true })
+      await writeFile(join(stage, 'release.json'), JSON.stringify(stamp))
+      const r = spawnSync('tar', [
+        '-czf',
+        join(release, 'mirab-linux-x64.tar.gz'),
+        '-C',
+        join(release, 'stage'),
+        'mirab-linux-x64',
+      ])
+      expect(r.status).toBe(0)
+    }
+    await archive({ version: tag, vm_manifest: { [tag]: sha } })
+    expect(await checkArchivePins(release, tag, true)).toEqual([
+      `mirab-linux-x64.tar.gz: pins ${tag}'s VM manifest ${sha}`,
+    ])
+    await archive({ version: tag, vm_manifest: { [tag]: '0'.repeat(64) } })
+    await expect(checkArchivePins(release, tag, false)).rejects.toThrow(
+      /pins 0{64} for .*'s VM manifest/,
+    )
+    await archive({ version: tag })
+    await expect(checkArchivePins(release, tag, true)).rejects.toThrow(
+      /pins no VM manifest/,
+    )
+    expect(await checkArchivePins(release, tag, false)).toEqual([
+      'mirab-linux-x64.tar.gz: pins no VM manifest (packaged before pins)',
+    ])
+  })
+})
+
+describe('mirab-vz ships with mirab on a Mac', () => {
+  test('the bundled mirab-vz is used, and none is downloaded', async () => {
+    const tag = '9.8.6-canary-abc1234'
+    await publishArm(tag)
+    const bundled = join(root, 'libexec-mirab-vz')
+    await writeFile(bundled, '#!/bin/sh\n', { mode: 0o755 })
+    const dir = await configDir()
+    requests = []
+    const trust = { pins: null, bundledVz: bundled }
+    expect(
+      await ensureVmImage({
+        configDir: dir,
+        base,
+        platform: 'darwin-arm64',
+        version: tag,
+        ...trust,
+      }),
+    ).toBe('downloaded')
+    expect(requests.some((r) => r.includes('mirab-vz'))).toBe(false)
+    expect(requests).toContain(`${tag}/vm/darwin-arm64/rootfs.ext4.gz`)
+    const paths = vmImagePaths(dir)
+    expect(existsSync(paths.vz)).toBe(false)
+    expect(existsSync(paths.kernel)).toBe(true)
+    expect(releaseImageInstalled(dir, tag, 'darwin-arm64', trust)).toBe(true)
+    // Without a bundled helper the image is not complete: it would fetch one.
+    expect(
+      releaseImageInstalled(dir, tag, 'darwin-arm64', { bundledVz: null }),
+    ).toBe(false)
+    // isolation.json's default helper is the bundled one, even over a fetched one.
+    await writeFile(paths.vz, 'an older download')
+    expect(defaultVz(dir, bundled)).toBe(bundled)
+    expect(defaultVz(dir, undefined)).toBe(paths.vz)
+  })
+
+  test("the archive's mirab-vz is the manifest's, checked before it is packaged", async () => {
+    const tag = '9.8.7-canary-abc1234'
+    const { dir, bytes } = await publishArm(tag)
+    const to = join(root, `mirab-vz-${tag}`)
+    await bundleVz(dir, 'darwin-arm64', to)
+    expect((await readFile(to)).equals(bytes('vz'))).toBe(true)
+    await writeFile(
+      join(dir, 'darwin-arm64', 'mirab-vz.gz'),
+      gzipSync(Buffer.from('another helper')),
+    )
+    await expect(bundleVz(dir, 'darwin-arm64', `${to}-2`)).rejects.toThrow(
+      /mirab-vz\.gz is not the file the VM manifest names/,
+    )
+    expect(existsSync(`${to}-2`)).toBe(false)
   })
 })

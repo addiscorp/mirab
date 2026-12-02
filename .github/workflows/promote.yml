@@ -4,7 +4,8 @@
 #
 # Checks the canary's release.json names the tagged commit, copies
 # <canary>/ to <X.Y.Z>/ in mirab-releases (guest images in vm/ included),
-# rewrites that release.json and vm/manifest.json for the stable channel,
+# rewrites that release.json and vm/manifest.json for the stable channel
+# (checking the archives pinned that stable manifest, scripts/vm-release.ts),
 # reads every file back, points latest.json at it, tags vX.Y.Z on the canary's commit
 # and makes the GitHub release, whose body is the X.Y.Z section of CHANGELOG.md
 # at the canary's commit (scripts/changelog.ts; refused when it is missing or
@@ -123,6 +124,10 @@ jobs:
           # The same image bytes, checked against the canary's manifest, which
           # then names X.Y.Z (src/isolation/image.ts refuses another version's).
           bun scripts/vm-release.ts promote "stable/${V}/vm" "$V"
+          # The archives (the canary's bytes) pinned, at canary time, the sha256 of
+          # the stable manifest this promotion writes; a different one stops it here.
+          # Archives packaged before pins carry none and pass.
+          bun scripts/vm-release.ts check-pins "stable/${V}" "$V"
           python3 - "stable/${V}/release.json" "$V" "${{ steps.validate.outputs.canary }}" <<'PY'
           import hashlib, json, os, sys
           path, v, canary = sys.argv[1:4]

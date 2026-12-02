@@ -11,8 +11,16 @@
 // unpacked) before it replaces anything; the manifest itself must name this
 // release and this CLI's guest protocol. At boot the guest agent handshake
 // (session.ts checkGuestProtocol) checks the protocol once more.
+//
+// The manifest's own sha256 is pinned in a packaged mirab (lib/release.json
+// `vm_manifest`, VM_MANIFEST_PINS), so whoever controls the bucket can't
+// swap the image under a mirab whose archive was pinned. On macOS a packaged
+// mirab carries its own mirab-vz (libexec/, bundledVz) and never downloads
+// the manifest's.
 import { createHash, randomBytes } from 'node:crypto'
 import {
+  accessSync,
+  constants,
   createWriteStream,
   existsSync,
   readFileSync,
@@ -45,19 +53,67 @@ import { GUEST_PROTOCOL } from './session'
 export const RELEASES = 'https://mirab-releases.addis.gg'
 export const MIRAB_VERSION: string = pkg.version
 
+/** lib/release.json in a packaged mirab (scripts/package.sh); a checkout or
+ *  the npm library has none. */
+const STAMP_PATH = join(import.meta.dir, '..', '..', 'release.json')
+const STAMP: Record<string, unknown> | undefined = (() => {
+  try {
+    const stamped = JSON.parse(readFileSync(STAMP_PATH, 'utf8'))
+    return stamped && typeof stamped === 'object' && !Array.isArray(stamped)
+      ? stamped
+      : undefined
+  } catch {
+    return undefined
+  }
+})()
+
 /** The release this copy of mirab was installed from (`0.1.0-canary-abc1234`):
  *  the release workflow stamps release.json into what it ships. From a
  *  checkout there is none, and the package version stands in. */
-export const MIRAB_RELEASE: string = (() => {
-  try {
-    const stamped = JSON.parse(
-      readFileSync(join(import.meta.dir, '..', '..', 'release.json'), 'utf8'),
-    )
-    return typeof stamped.version === 'string' ? stamped.version : pkg.version
-  } catch {
-    return pkg.version
-  }
+export const MIRAB_RELEASE: string =
+  typeof STAMP?.version === 'string' ? STAMP.version : pkg.version
+
+/** The sha256 of each `<release>/vm/manifest.json` this copy of mirab
+ *  accepts, by release: the canary's and the stable one its promotion writes
+ *  (scripts/vm-release.ts `pins`). */
+export type VmManifestPins = Readonly<Record<string, string>>
+
+/** What the release stamped into lib/release.json (`vm_manifest`), so the
+ *  archive Ava pins by sha256 also vouches for the VM manifest it fetches.
+ *  Undefined for a build with no stamp (a checkout, the npm library, a local
+ *  scripts/package.sh run): those trust the manifest as fetched. A stamp
+ *  whose pins are malformed pins nothing, so every manifest is refused. */
+export const VM_MANIFEST_PINS: VmManifestPins | undefined = (() => {
+  if (!STAMP || !('vm_manifest' in STAMP)) return undefined
+  const parsed = z
+    .record(z.string(), z.string().regex(/^[0-9a-f]{64}$/))
+    .safeParse(STAMP.vm_manifest)
+  return parsed.success ? parsed.data : {}
 })()
+
+/** The mirab-vz shipped in a packaged mirab for macOS (scripts/package.sh:
+ *  `libexec/mirab-vz`, next to Bun), which the app embedding mirab signs
+ *  with its own identity. Undefined outside a packaged mirab, or where there
+ *  is none (Linux). */
+export function bundledVz(): string | undefined {
+  if (!STAMP) return undefined
+  const path = join(STAMP_PATH, '..', '..', 'libexec', 'mirab-vz')
+  try {
+    accessSync(path, constants.X_OK)
+    return path
+  } catch {
+    return undefined
+  }
+}
+
+/** The vz helper `vm` runs when isolation.json names none: the one shipped
+ *  with mirab, else the published one in <config dir>/vm when it was
+ *  fetched, else `mirab-vz` on PATH (scripts/build-vz-helper.sh). */
+export function defaultVz(configDir: string, bundled = bundledVz()): string {
+  if (bundled) return bundled
+  const fetched = vmImagePaths(configDir).vz
+  return existsSync(fetched) ? fetched : 'mirab-vz'
+}
 
 /** Where the guest kernel, rootfs, (macOS) vz helper and macOS guest agent live, published or
  *  built by `bun run vm:image`; `vm` uses them when isolation.json names no
@@ -137,6 +193,8 @@ const recordSchema = z.object({
   platform: z.string(),
   protocol: z.number().int(),
   commit: z.string(),
+  /** sha256 of the manifest it was installed from (none before pins). */
+  manifest: hex.optional(),
   files: z.record(z.string(), z.object({ sha256: hex, size })),
 })
 type ImageRecord = z.infer<typeof recordSchema>
@@ -171,14 +229,32 @@ const rolesOf = (platform: VmPlatform) =>
  *  and their image still runs Linux VMs (`mirab image pull macos` says why it
  *  can't go on). */
 const OPTIONAL_ROLES: VmRole[] = ['agent']
-const requiredRoles = (platform: VmPlatform) =>
-  rolesOf(platform).filter((r) => !OPTIONAL_ROLES.includes(r))
+/** The roles fetched from the bucket: all but the vz helper when mirab ships
+ *  its own. */
+const fetchedRoles = (platform: VmPlatform, bundled: string | undefined) =>
+  rolesOf(platform).filter((r) => !(r === 'vz' && bundled))
+const requiredRoles = (platform: VmPlatform, bundled: string | undefined) =>
+  fetchedRoles(platform, bundled).filter((r) => !OPTIONAL_ROLES.includes(r))
 
-/** The published image for this CLI version and platform is installed and intact (cheap: sizes). */
+/** Where the pins and the bundled helper come from; tests name their own. */
+export interface ReleaseTrust {
+  /** Default: this copy's stamp (VM_MANIFEST_PINS); null: unpinned. */
+  pins?: VmManifestPins | null
+  /** Default: the mirab-vz shipped with mirab (bundledVz); null: none. */
+  bundledVz?: string | null
+}
+const trustOf = (o: ReleaseTrust) => ({
+  pins: o.pins === undefined ? VM_MANIFEST_PINS : (o.pins ?? undefined),
+  bundled: o.bundledVz === undefined ? bundledVz() : (o.bundledVz ?? undefined),
+})
+
+/** The published image for this CLI version and platform is installed and intact (cheap: sizes).
+ *  A pinned mirab also wants it installed from the manifest it pins. */
 export function releaseImageInstalled(
   configDir: string,
   version = MIRAB_RELEASE,
   platform = vmPlatform(),
+  trust: ReleaseTrust = {},
 ): boolean {
   const record = readRecord(configDir)
   if (!platform || !record || record === 'local') return false
@@ -188,8 +264,10 @@ export function releaseImageInstalled(
     record.protocol !== GUEST_PROTOCOL
   )
     return false
+  const { pins, bundled } = trustOf(trust)
+  if (pins && record.manifest !== pins[version]) return false
   const paths = vmImagePaths(configDir)
-  return requiredRoles(platform).every((role) => {
+  return requiredRoles(platform, bundled).every((role) => {
     try {
       return statSync(paths[role]).size === record.files[role]?.size
     } catch {
@@ -202,7 +280,7 @@ export function releaseImageInstalled(
 export const localImageInstalled = (configDir: string) =>
   readRecord(configDir) === 'local'
 
-export interface EnsureOptions {
+export interface EnsureOptions extends ReleaseTrust {
   configDir: string
   version?: string
   /** Default: this machine's; null: a machine with no published image. */
@@ -264,13 +342,20 @@ export async function ensureVmImage(o: EnsureOptions): Promise<EnsureResult> {
     throw new VmImageError(
       `no VM image is published for ${process.platform}-${process.arch} (published: ${Object.keys(VM_PLATFORMS).join(', ')})`,
     )
-  if (releaseImageInstalled(o.configDir, version, platform)) {
+  const trust = trustOf(o)
+  if (releaseImageInstalled(o.configDir, version, platform, o)) {
     await sweepStages(vmImagePaths(o.configDir).dir)
     return 'installed'
   }
   if (o.signal?.aborted) throw cancelled()
 
-  const key = JSON.stringify([resolve(o.configDir), version, platform])
+  const key = JSON.stringify([
+    resolve(o.configDir),
+    version,
+    platform,
+    trust.pins?.[version] ?? null,
+    trust.bundled ?? null,
+  ])
   let flight = flights.get(key)
   if (!flight) {
     const callers: Flight['callers'] = new Set()
@@ -283,6 +368,7 @@ export async function ensureVmImage(o: EnsureOptions): Promise<EnsureResult> {
           configDir: o.configDir,
           version,
           platform,
+          ...trust,
           base: o.base ?? RELEASES,
           idleMs: o.idleMs ?? 60_000,
           log: (line) => {
@@ -519,6 +605,8 @@ async function download(
     configDir: string
     version: string
     platform: VmPlatform
+    pins: VmManifestPins | undefined
+    bundled: string | undefined
     base: string
     idleMs: number
     log: (line: string) => void
@@ -526,13 +614,17 @@ async function download(
   },
   signal: AbortSignal,
 ): Promise<EnsureResult> {
-  const { version, platform, base, log } = o
+  const { version, platform } = o
   const paths = vmImagePaths(o.configDir)
   await mkdir(paths.dir, { recursive: true, mode: 0o700 })
   const lock = await takeLock(paths.dir, signal)
   try {
     // Another process may have installed it while this one waited.
-    if (releaseImageInstalled(o.configDir, version, platform))
+    const trust = {
+      pins: o.pins ?? null,
+      bundledVz: o.bundled ?? null,
+    }
+    if (releaseImageInstalled(o.configDir, version, platform, trust))
       return 'installed'
     if (localImageInstalled(o.configDir)) return 'local'
     await sweepStages(paths.dir)
@@ -596,6 +688,8 @@ async function fetchAndInstall(
   o: {
     version: string
     platform: VmPlatform
+    pins: VmManifestPins | undefined
+    bundled: string | undefined
     base: string
     log: (line: string) => void
     progress: (p: VmImageProgress) => void
@@ -603,8 +697,14 @@ async function fetchAndInstall(
   paths: ReturnType<typeof vmImagePaths>,
   watchdog: ReturnType<typeof idle>,
 ): Promise<EnsureResult> {
-  const { version, platform, base, log } = o
+  const { version, platform, pins, bundled, base, log } = o
   const url = `${base}/${version}/vm/manifest.json`
+  const pin = pins?.[version]
+  // A pinned mirab fetches no manifest it has no pin for.
+  if (pins && !pin)
+    throw new VmImageError(
+      `refusing the VM image for mirab ${version}: this mirab pins the VM manifest of ${Object.keys(pins).join(', ') || 'no release'} only`,
+    )
   const offline = (why: string) =>
     new VmImageError(
       `could not fetch the VM image for mirab ${version} (${platform}) from ${url}: ${why}; ${VM_IMAGE_FALLBACK_HINT}`,
@@ -621,9 +721,25 @@ async function fetchAndInstall(
         ? `HTTP 404, no image was published for this version`
         : `HTTP ${res.status}`,
     )
+  let raw: Buffer
+  try {
+    raw = Buffer.from(await res.arrayBuffer())
+  } catch (e) {
+    throw offline((e as Error).message)
+  }
+  const manifestSha = createHash('sha256').update(raw).digest('hex')
+  if (pin) {
+    if (manifestSha !== pin)
+      throw new VmImageError(
+        `refusing the VM image manifest ${url}: its sha256 ${manifestSha} is not the one this mirab release pins (${pin}); the bucket does not hold the image this mirab was released with`,
+      )
+  } else
+    log(
+      `the VM image manifest for mirab ${version} is not pinned (this mirab is not a packaged release): trusting ${url} as fetched`,
+    )
   let manifest: VmManifest
   try {
-    manifest = vmManifestSchema.parse(await res.json())
+    manifest = vmManifestSchema.parse(JSON.parse(raw.toString('utf8')))
   } catch (e) {
     throw new VmImageError(
       `the VM image manifest ${url} is malformed: ${(e as Error).message}`,
@@ -639,12 +755,15 @@ async function fetchAndInstall(
     )
   const files = manifest.platforms[platform] as
     Partial<Record<VmRole, VmFileEntry>> | undefined
-  if (!files || requiredRoles(platform).some((r) => !files[r]))
+  if (!files || requiredRoles(platform, bundled).some((r) => !files[r]))
     throw new VmImageError(
       `the VM image manifest ${url} has no complete ${platform} image`,
     )
 
-  const roles = rolesOf(platform).filter((r) => files[r])
+  // The manifest may list a vz helper for older clients; a mirab that ships
+  // its own never downloads it.
+  const roles = fetchedRoles(platform, bundled).filter((r) => files[r])
+  if (bundled) log(`using the mirab-vz shipped with mirab: ${bundled}`)
   const stage = await mkdtemp(join(paths.dir, `${STAGE}${process.pid}-`))
   try {
     const total = roles.reduce((n, r) => n + files[r]!.size, 0)
@@ -679,6 +798,7 @@ async function fetchAndInstall(
       platform,
       protocol: manifest.protocol,
       commit: manifest.commit,
+      manifest: manifestSha,
       files: Object.fromEntries(roles.map((r) => [r, files[r]!.unpacked])),
     }
     // The record is written whole in the stage, then: the old record goes

@@ -1,14 +1,23 @@
 #!/bin/sh
 # One platform's mirab, as the release ships it:
-#   scripts/package.sh <linux-x64|darwin-x64|darwin-arm64> <release> <out dir>
+#   scripts/package.sh <linux-x64|darwin-x64|darwin-arm64> <release> <out dir> [<vm dir>]
 # <out>/mirab-<platform>.tar.gz holds
 #   bin/mirab          the command (a launcher)
 #   libexec/bun        Bun, pinned by sha256 (guest-agent/components.json)
 #   libexec/firecracker  Linux only, pinned by sha256 (scripts/firecracker.json)
+#   libexec/mirab-vz   macOS only, the vz helper the VM manifest names (ad hoc
+#                      signed; an app embedding mirab signs it with its own identity)
 #   lib/               mirab's source, release.json and node_modules
-# Needs bun, curl, unzip and tar on the build machine.
+# <vm dir> is the release's vm/: its manifest.json (and, for a Mac,
+# <platform>/mirab-vz.gz). lib/release.json then pins that manifest's sha256
+# (`vm_manifest`, scripts/vm-release.ts pins), and src/isolation/image.ts
+# refuses any other. Without it the archive is unpinned and ships no
+# mirab-vz: fine for a local build, never for a release (release.yml always
+# passes it, and publish refuses an archive that pins nothing).
+# Needs bun (and the checkout's node_modules, for vm-release.ts), curl, unzip
+# and tar on the build machine.
 set -eu
-platform=$1 release=$2 out=$3
+platform=$1 release=$2 out=$3 vm=${4:-}
 here=$(cd "$(dirname "$0")/.." && pwd)
 stage="$out/mirab-$platform"
 case "$platform" in linux-x64|darwin-x64|darwin-arm64) ;; *) echo "no such platform: $platform" >&2; exit 1 ;; esac
@@ -19,7 +28,14 @@ field() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(eva
 # mirab itself: the tracked source, and which release this is.
 (cd "$here" && git archive --format=tar HEAD package.json bun.lock tsconfig.json src) | tar -xf - -C "$stage/lib"
 commit=$(cd "$here" && git rev-parse HEAD)
-printf '{\n  "version": "%s",\n  "platform": "%s",\n  "commit": "%s"\n}\n' "$release" "$platform" "$commit" > "$stage/lib/release.json"
+if [ -n "$vm" ]; then
+  vm=$(cd "$vm" && pwd)
+  pins=$(cd "$here" && bun scripts/vm-release.ts pins "$vm/manifest.json" "$release")
+  printf '{\n  "version": "%s",\n  "platform": "%s",\n  "commit": "%s",\n  "vm_manifest": %s\n}\n' "$release" "$platform" "$commit" "$pins" > "$stage/lib/release.json"
+else
+  echo "package.sh: no vm dir: mirab-$platform is unpinned and ships no mirab-vz" >&2
+  printf '{\n  "version": "%s",\n  "platform": "%s",\n  "commit": "%s"\n}\n' "$release" "$platform" "$commit" > "$stage/lib/release.json"
+fi
 # Its modules (node-pty carries prebuilt binaries for every platform).
 (cd "$stage/lib" && bun install --production --frozen-lockfile --ignore-scripts >/dev/null)
 
@@ -63,6 +79,14 @@ if [ "$platform" = linux-x64 ]; then
   mv "$out/release-v$version-x86_64/firecracker-v$version-x86_64" "$stage/libexec/firecracker"
   chmod 755 "$stage/libexec/firecracker" && rm -rf "$out/firecracker.tgz" "$out/release-v$version-x86_64"
 fi
+
+# The vz helper on a Mac, the one the VM manifest names (checked there).
+case "$platform" in darwin-*)
+  if [ -n "$vm" ]; then
+    (cd "$here" && bun scripts/vm-release.ts bundle-vz "$vm" "$platform" "$stage/libexec/mirab-vz")
+  fi
+  ;;
+esac
 
 # The command: Bun running mirab, wherever the install lives (symlinks followed).
 cat > "$stage/bin/mirab" <<'SH'

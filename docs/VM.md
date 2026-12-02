@@ -116,6 +116,54 @@ not the manifest's; nothing is replaced until every file checks out, and
 `vm/image.json` records what was installed. Later runs use it offline. At
 boot the guest agent handshake below checks the protocol again.
 
+### The archive pins the manifest
+
+The manifest is fetched at run time, so a packaged mirab carries its sha256:
+`lib/release.json` in `mirab-<platform>.tar.gz` has
+
+```json
+"vm_manifest": {"0.2.3-canary-abc1234": "<sha256>", "0.2.3": "<sha256>"}
+```
+
+the canary's manifest and the stable one its promotion writes (promotion
+changes only the manifest's `version`, so those bytes are known when the
+canary is packaged; `scripts/vm-release.ts pins`). A packaged mirab refuses a
+manifest whose sha256 isn't the pin for its release, and a release it has no
+pin for, before it downloads any file (`VmImageError`, nothing installed);
+`vm/image.json` records the manifest's sha256, and an image installed from
+another manifest is fetched again. Whoever pins the archive (an app that
+ships mirab, by its sha256) so pins the kernel, rootfs and agent too, and the
+bucket can't swap them.
+
+A checkout, the npm library, or a local `scripts/package.sh` run without a
+vm dir has no pins: it trusts the manifest as fetched, as before, and says
+so in its log (`... is not pinned ...`).
+
+The release orders its jobs for this (`.github/workflows/release.yml`):
+`images` and `vz` build the files, `vm-manifest` writes the manifest once,
+`package` stamps its sha256 into each archive, and `publish` writes the
+manifest again from the same files, refuses bytes that differ from the
+staged ones, and refuses any archive that doesn't pin them
+(`vm-release.ts check-pins --require`). `promote.yml` checks the archives
+pinned the stable manifest it wrote.
+
+### mirab-vz ships with mirab on a Mac
+
+`mirab-darwin-x64.tar.gz` and `mirab-darwin-arm64.tar.gz` carry
+`libexec/mirab-vz` (next to `libexec/bun`): the manifest's helper, checked
+against it when packaged, ad hoc signed with the virtualization entitlement.
+An app that embeds mirab signs it with its own identity (keeping
+`vz/mirab-vz.entitlements`). A packaged mirab uses it and never downloads the
+manifest's `mirab-vz`, which the manifest keeps listing for older mirabs;
+isolation.json's `vm.vz` default is that file, then `<config dir>/vm/mirab-vz`,
+then `mirab-vz` on PATH. `mirab image pull macos` runs it without checking it
+against `vm/image.json` (the signer changes its bytes; the archive is what
+vouches for it).
+
+The macOS guest agent (`mirab-guest-agent`, darwin-arm64) stays in the
+image: it runs inside macOS guests, not on the host, so the host app has
+nothing to sign, and the pinned manifest covers its sha256.
+
 When the image cannot be fetched (offline, no image for this version or
 platform), `mirab spawn --vm` fails with the reason, since it never runs an
 agent on the host; `mirab runner` falls to the next tier the floor allows
