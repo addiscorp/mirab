@@ -22,6 +22,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { vmImagePaths } from '../src/isolation'
 import { GUEST_PROTOCOL } from '../src/isolation/session'
+import { kernelSpec, loadGuestComponents } from './guest-components'
 import { buildGuest } from './vm-release'
 
 const ROOT = resolve(import.meta.dir, '..')
@@ -47,15 +48,11 @@ await mkdir(join(configDir, 'vm'), { recursive: true, mode: 0o700 })
 const work = await mkdtemp(join(configDir, 'vm', '.build-'))
 // The kernel changes only with its config or version, so a compile is kept
 // under their hash and reused; the rootfs is built fresh each time.
+const kernel = kernelSpec(loadGuestComponents())
 const kernelKey = sha256(
   Buffer.concat([
     await readFile(join(ROOT, 'guest-agent/kernel-x86_64.config')),
-    Buffer.from(
-      (await readFile(join(ROOT, 'scripts/build-vm-guest.sh'), 'utf8'))
-        .split('\n')
-        .filter((line) => /^kernel(_sha256)?=/.test(line))
-        .join('\n'),
-    ),
+    Buffer.from(`kernel=${kernel.version}\nkernel_sha256=${kernel.sha256}`),
   ]),
 ).slice(0, 16)
 const kernelCache = join(configDir, 'vm', `kernel-${kernelKey}`)

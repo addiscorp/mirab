@@ -26,7 +26,6 @@ permissions:
 
 env:
   R2_BUCKET_RELEASES: mirab-releases
-  BUN_VERSION: 1.4.3
 
 jobs:
   promote:
@@ -43,9 +42,14 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+      - name: Read Bun version from inventory
+        id: bun-version
+        run: |
+          v="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; print(next(c['version'] for c in cs if c['id']=='bun'))")"
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: ${{ env.BUN_VERSION }}
+          bun-version: ${{ steps.bun-version.outputs.version }}
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Release keys are present
         run: |
@@ -69,11 +73,17 @@ jobs:
             echo "::error::v${V} already exists. A version is promoted once; bump it for the next release."
             exit 1
           fi
+          commit="$(git rev-parse "${CANARY}^{}")"
+          has_components="false"
+          if git cat-file -e "${commit}:guest-agent/components.json" 2>/dev/null; then
+            has_components="true"
+          fi
           {
             echo "canary=${CANARY}"
             echo "canary_dir=${CANARY#v}"
             echo "v=${V}"
-            echo "commit=$(git rev-parse "${CANARY}^{}")"
+            echo "commit=${commit}"
+            echo "has_components=${has_components}"
           } >> "$GITHUB_OUTPUT"
       # Before anything is copied: the release notes are the X.Y.Z section of
       # CHANGELOG.md at the canary's commit. No section, or an empty one, and
@@ -127,6 +137,15 @@ jobs:
               f.write("\n")
           PY
           aws s3 sync "stable/${V}/" "s3://${R2_BUCKET_RELEASES}/${V}/" --endpoint-url="${R2_ENDPOINT}"
+          if [ "${{ steps.validate.outputs.has_components }}" = "true" ]; then
+            if [ ! -f "stable/${V}/components.json" ]; then
+              echo "::error::${{ steps.validate.outputs.canary }} carries guest-agent/components.json in git but is missing components.json on R2"
+              exit 1
+            fi
+            aws s3 cp "stable/${V}/components.json" "s3://${R2_BUCKET_RELEASES}/${V}/components.json" \
+              --endpoint-url="${R2_ENDPOINT}" --content-type "application/json; charset=utf-8" \
+              --cache-control "public, max-age=31536000, immutable"
+          fi
       - name: Read it back from mirab-releases.addis.gg
         run: |
           set -euo pipefail
@@ -134,6 +153,10 @@ jobs:
           base="https://mirab-releases.addis.gg/${V}"
           curl -fsSL "$base/release.json" -o served.json
           cmp served.json "stable/${V}/release.json"
+          if [ "${{ steps.validate.outputs.has_components }}" = "true" ]; then
+            curl -fsSL "$base/components.json" -o served-components.json
+            cmp served-components.json "stable/${V}/components.json"
+          fi
           for platform in linux-x64 darwin-x64 darwin-arm64; do
             want="$(python3 -c "import json; print(json.load(open('served.json'))['binaries']['${platform}']['sha256'])")"
             got="$(curl -fsSL "$base/mirab-${platform}.tar.gz" | sha256sum | cut -d' ' -f1)"

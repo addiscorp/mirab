@@ -1,0 +1,154 @@
+{
+  "schemaVersion": 1,
+  "components": [
+    {
+      "id": "ubuntu",
+      "name": "Ubuntu",
+      "kind": "base-os",
+      "version": "24.04",
+      "release": "24.04 LTS (Noble Numbat)",
+      "image": "ubuntu:24.04",
+      "packages": [
+        "ca-certificates",
+        "git",
+        "iproute2",
+        "unzip",
+        "curl",
+        "python3",
+        "busybox-static",
+        "bash",
+        "less",
+        "openssh-client",
+        "procps",
+        "ripgrep",
+        "xz-utils"
+      ],
+      "sha256": {
+        "index": "261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2",
+        "x64": "b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486",
+        "arm64": "0441d7a15b4d567b3e581c598cea45bd2f38cb2834c3b706550c8bebf075064f"
+      },
+      "license": "NOASSERTION",
+      "licenseNote": "Ubuntu 24.04 LTS base distribution; individual packages carry their own open-source licences.",
+      "releaseUrl": "https://releases.ubuntu.com/24.04/",
+      "repositoryUrl": "https://launchpad.net/ubuntu/noble",
+      "lane": "daily",
+      "upstream": {
+        "type": "oci-image",
+        "registry": "https://registry-1.docker.io",
+        "tokenUrl": "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/ubuntu:pull",
+        "repository": "library/ubuntu",
+        "tag": "24.04"
+      }
+    },
+    {
+      "id": "linux",
+      "name": "Linux kernel",
+      "kind": "kernel",
+      "version": "6.12.112",
+      "sha256": {
+        "source": "164dc9d1f6c93c61a15e1f071c48379b467f2b17c469cce7223471968208ed03"
+      },
+      "license": "GPL-2.0-only",
+      "releaseUrl": "https://www.kernel.org/",
+      "repositoryUrl": "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git",
+      "lane": "daily",
+      "upstream": {
+        "type": "kernel-org",
+        "url": "https://www.kernel.org/releases.json",
+        "series": "6.12",
+        "checksumUrl": "https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc",
+        "assetTemplate": "linux-{version}.tar.xz"
+      }
+    },
+    {
+      "id": "mirab-guest-agent",
+      "name": "mirab-guest-agent",
+      "kind": "guest-agent",
+      "version": "0.2.3",
+      "license": "MIT",
+      "releaseUrl": "https://github.com/addiscorp/mirab/releases",
+      "repositoryUrl": "https://github.com/addiscorp/mirab",
+      "lane": "daily",
+      "upstream": {
+        "type": "local",
+        "manifest": "guest-agent/Cargo.toml"
+      }
+    },
+    {
+      "id": "bun",
+      "name": "Bun",
+      "kind": "runtime",
+      "version": "1.4.3",
+      "sha256": {
+        "x64": "3e730528d89775f03f87f05c06787c4df4099d0a37f3f252e7b829cb23816e18",
+        "arm64": "efa9813da5ed72423bf847f916e8d2c47c0d776add972354026a75e10da9aa21",
+        "darwin-x64": "62660e6438eb872278877acca77e1152d5d031324df368d4a81b428211489d2d",
+        "darwin-arm64": "80afd4c069b46a6fa8f3ec520bebc750a7843e4a8d5b9583d29ad436c00a3403"
+      },
+      "license": "MIT",
+      "releaseUrl": "https://github.com/oven-sh/bun/releases",
+      "repositoryUrl": "https://github.com/oven-sh/bun",
+      "lane": "hourly",
+      "upstream": {
+        "type": "github-release",
+        "repo": "oven-sh/bun",
+        "tagPrefix": "bun-v",
+        "assets": {
+          "x64": "bun-linux-x64.zip",
+          "arm64": "bun-linux-aarch64.zip",
+          "darwin-x64": "bun-darwin-x64.zip",
+          "darwin-arm64": "bun-darwin-aarch64.zip"
+        },
+        "checksumAsset": "SHASUMS256.txt"
+      }
+    },
+    {
+      "id": "node",
+      "name": "Node.js",
+      "kind": "runtime",
+      "version": "24.21.0",
+      "sha256": {
+        "x64": "fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6",
+        "arm64": "6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2"
+      },
+      "license": "MIT",
+      "releaseUrl": "https://nodejs.org/en/download",
+      "repositoryUrl": "https://github.com/nodejs/node",
+      "lane": "daily",
+      "upstream": {
+        "type": "nodejs-dist",
+        "url": "https://nodejs.org/dist/index.json",
+        "major": 24,
+        "checksumUrlTemplate": "https://nodejs.org/dist/v{version}/SHASUMS256.txt",
+        "assets": {
+          "x64": "node-v{version}-linux-x64.tar.xz",
+          "arm64": "node-v{version}-linux-arm64.tar.xz"
+        }
+      }
+    },
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "kind": "program",
+      "version": "2.1.310",
+      "sha256": {
+        "x64": "b73676430af12f97316a798b8371f81d640f90a58bdcb8f3ce56a835bb47df56",
+        "arm64": "9c64d9a7442436b65fcd7cc02c1aa0051bb5a7041e7788576ed3b5f29c447d54"
+      },
+      "license": "LicenseRef-Anthropic-Commercial",
+      "releaseUrl": "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md",
+      "repositoryUrl": null,
+      "lane": "hourly",
+      "upstream": {
+        "type": "claude-manifest",
+        "baseUrl": "https://downloads.claude.ai/claude-code-releases",
+        "channel": "stable",
+        "platforms": {
+          "x64": "linux-x64",
+          "arm64": "linux-arm64"
+        }
+      }
+    }
+  ]
+}
