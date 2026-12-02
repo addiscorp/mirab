@@ -71,7 +71,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-15, macos-15-intel]
-    runs-on: ${{ vars.HOST_RUNNERS == 'true' && (matrix.os == 'macos-15' && 'host-macos-arm64' || 'host-macos-x64') || matrix.os }}
+    # Always our own Macs (Sami, 2 Dec): GitHub-hosted Apple Silicon jobs sat
+    # 15 minutes unassigned and were cancelled on most PRs. The matrix values
+    # keep the check names (`macos (macos-15)`) stable.
+    runs-on: ${{ matrix.os == 'macos-15' && 'host-macos-arm64' || 'host-macos-x64' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -135,7 +138,8 @@ jobs:
 
   vz-helper:
     # The macOS `vm` backend's launcher must compile and carry its entitlement.
-    runs-on: ${{ vars.HOST_RUNNERS == 'true' && 'host-macos-arm64' || 'macos-15' }}
+    # Our own Apple Silicon Mac, like the `macos` job above.
+    runs-on: host-macos-arm64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: scripts/build-vz-helper.sh
