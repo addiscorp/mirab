@@ -281,6 +281,46 @@ describe('mirab image pull macos', () => {
     await rm(dir, { recursive: true, force: true })
   })
 
+  test('the mirab-vz shipped with mirab runs unchecked by the record; the agent is still checked', async () => {
+    const dir = await configDir()
+    const paths = vmImagePaths(dir)
+    await mkdir(paths.dir, { recursive: true })
+    // The embedding app signed the bundled helper: its bytes are no record's.
+    const tools = await fakeTools(join(dir, 'libexec'))
+    await writeFile(paths.agent, 'guest agent bytes')
+    const r = {
+      source: 'release',
+      version: '0.3.0',
+      platform: 'darwin-arm64',
+      protocol: 2,
+      commit: 'x',
+      files: { agent: { sha256: '0'.repeat(64), size: 0 } },
+    }
+    await writeFile(paths.record, JSON.stringify(r))
+    const { elevate, calls } = fakeElevate()
+    const o = {
+      configDir: dir,
+      elevate,
+      host: 'darwin-arm64',
+      bundledVz: tools.helper,
+    }
+    // The agent is still the release's, or nothing runs as root.
+    await expect(pullMacos(o)).rejects.toThrow(
+      /refusing to run .*mirab-guest-agent-macos as root/,
+    )
+    expect(calls).toHaveLength(0)
+    r.files.agent.sha256 = sha('guest agent bytes')
+    await writeFile(paths.record, JSON.stringify(r))
+    await pullMacos(o)
+    expect(calls[0]!.argv[0]).toBe(tools.helper)
+    expect(calls[0]!.argv.at(-1)).toBe(paths.agent)
+    // Without it, the record has no vz to check a fetched helper against.
+    await expect(pullMacos({ ...o, bundledVz: null })).rejects.toThrow(
+      /mirab-vz helper is missing|has no vz file/,
+    )
+    await rm(dir, { recursive: true, force: true })
+  })
+
   test('only on Apple silicon, and only a macOS this Mac can run', async () => {
     const dir = await configDir()
     const tools = await fakeTools(dir)

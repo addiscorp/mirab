@@ -38,8 +38,9 @@ order. A frame with `event` is something mirab says unprompted.
 
 ## Before the first VM: `availability` and `prepare`
 
-A VM boots this mirab's published guest image (kernel, rootfs and, on a Mac,
-the `mirab-vz` helper), fetched once into `<config dir>/vm` and used offline
+A VM boots this mirab's published guest image (kernel and rootfs, and on a
+Mac the `mirab-vz` helper, unless mirab ships its own in `libexec/`, as the
+macOS archives do), fetched once into `<config dir>/vm` and used offline
 after. `availability` says whether a VM can boot now, and downloads nothing:
 
 ```json
@@ -55,7 +56,9 @@ after. `availability` says whether a VM can boot now, and downloads nothing:
 
 `prepare` fetches the published image if it isn't installed, checks every
 file against the release's manifest (sha256, compressed and unpacked) before
-it replaces anything, and then answers as `availability` does, or with
+it replaces anything (a packaged mirab first checks the manifest itself
+against the sha256 its archive pins, and refuses another: docs/VM.md, "The
+archive pins the manifest"), and then answers as `availability` does, or with
 `image_unavailable` when the image couldn't be fetched or was refused
 (`detail` says why; nothing was installed). Installed already, it answers at
 once with no network. On a platform with no published image it fetches

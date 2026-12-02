@@ -41,6 +41,7 @@ import {
   type Resolved,
 } from './policy'
 import {
+  defaultVz,
   ensureVmImage,
   localImageInstalled,
   MIRAB_RELEASE,
@@ -69,16 +70,11 @@ export const hostConfigSchema = (configDir: string) =>
       .strictObject({
         /** Linux: the bundled one next to mirab, else `firecracker` on PATH. */
         firecracker: z.string().default(() => defaultFirecracker()),
-        /** macOS: the signed Virtualization.framework helper: the published
-         *  one in <config dir>/vm when it was fetched, else `mirab-vz` on PATH
+        /** macOS: the signed Virtualization.framework helper: the one
+         *  shipped with mirab (libexec/mirab-vz), else the published one in
+         *  <config dir>/vm when it was fetched, else `mirab-vz` on PATH
          *  (scripts/build-vz-helper.sh). */
-        vz: z
-          .string()
-          .default(() =>
-            existsSync(vmImagePaths(configDir).vz)
-              ? vmImagePaths(configDir).vz
-              : 'mirab-vz',
-          ),
+        vz: z.string().default(() => defaultVz(configDir)),
         kernel: z.string().default(vmImagePaths(configDir).kernel),
         rootfs: z.string().default(vmImagePaths(configDir).rootfs),
         memoryMiB: z.number().int().min(128).default(1024),
@@ -245,7 +241,7 @@ export async function prepareVm(
     if (!(e instanceof VmImageError)) throw e
     return { host, vmUnavailable: e.message }
   }
-  // Load again after the download: the vz helper default looks in <config dir>/vm.
+  // Load again after the download: without a bundled helper, the vz default looks in <config dir>/vm.
   const fresh = await loadHostConfig(configDir)
   return {
     host: {

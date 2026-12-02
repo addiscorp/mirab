@@ -4,7 +4,9 @@
 #
 # R2 layout (mirab-releases, served at https://mirab-releases.addis.gg); directories
 # are the release's full version with no "v":
-#   <version>/mirab-<platform>.tar.gz   mirab for one platform (scripts/package.sh)
+#   <version>/mirab-<platform>.tar.gz   mirab for one platform (scripts/package.sh); its
+#                                       lib/release.json pins vm/manifest.json's sha256,
+#                                       and the macOS ones carry libexec/mirab-vz
 #   <version>/release.json              version, commit, channel, sha256 per platform
 #   <version>/components.json           guest component inventory (guest-agent/components.json, immutable)
 #   <version>/vm/manifest.json          the guest images (src/isolation/image.ts)
@@ -37,6 +39,14 @@
 # admits this public repo (addiscorp/infra#34): host-linux-x64, and the
 # darwin-arm64 / darwin-x64 Macs (host-macos-arm64, host-macos-x64). CI
 # (ci.yml) stays on GitHub-hosted runners.
+#
+# Order: images and vz build the VM files; vm-manifest writes vm/manifest.json
+# from them once; package stamps that manifest's sha256 into each archive
+# (and copies mirab-vz into the macOS ones); publish writes the manifest
+# again from the same files and refuses to go on unless the bytes are the
+# ones staged, and every archive pins them. Promotion rewrites only the
+# manifest's version; the archives pin the bytes it will write too
+# (scripts/vm-release.ts pins).
 name: Release (canary)
 
 on:
@@ -192,9 +202,40 @@ jobs:
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
         run: bun scripts/r2.ts stage out "${STAGING}/vz-${{ matrix.platform }}/"
 
+  vm-manifest:
+    # vm/manifest.json, once, before any archive is packaged: each archive
+    # pins its sha256. publish writes it again from the same files and checks
+    # the bytes are these.
+    name: VM manifest
+    needs: [resolve, images, vz]
+    runs-on: host-linux-x64
+    environment: release-staging # the mirab-staging key, for the fetch and stage steps only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ needs.resolve.outputs.bun_version }}
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Write it from the staged VM files, and stage it
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
+          STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
+          STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          for part in vm-x64 vm-arm64 vz-darwin-x64 vz-darwin-arm64; do
+            bun scripts/r2.ts fetch "${STAGING}/${part}/" vm
+          done
+          bun scripts/vm-release.ts manifest vm "$VERSION" > /dev/null
+          mkdir -p manifest
+          cp vm/manifest.json manifest/
+          cat manifest/manifest.json
+          bun scripts/r2.ts stage manifest "${STAGING}/vm-manifest/"
+
   package:
     name: Package (${{ matrix.platform }})
-    needs: [resolve]
+    needs: [resolve, vm-manifest]
     strategy:
       fail-fast: false
       matrix:
@@ -206,7 +247,21 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ needs.resolve.outputs.bun_version }}
-      - run: scripts/package.sh ${{ matrix.platform }} "${{ needs.resolve.outputs.version }}" dist
+      - run: bun install --frozen-lockfile --ignore-scripts
+      # The manifest the archive pins, and on a Mac the mirab-vz it ships
+      # (package.sh checks it against the manifest).
+      - name: The VM manifest (and mirab-vz) from R2 staging
+        env:
+          STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
+          STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
+          STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          bun scripts/r2.ts fetch "${STAGING}/vm-manifest/" vm
+          case "${{ matrix.platform }}" in
+            darwin-*) bun scripts/r2.ts fetch "${STAGING}/vz-${{ matrix.platform }}/" vm ;;
+          esac
+      - run: scripts/package.sh ${{ matrix.platform }} "${{ needs.resolve.outputs.version }}" dist vm
       - name: Stage on R2
         env:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
@@ -265,11 +320,22 @@ jobs:
           test -f "$home/agent/agent/agent.ts"
           run vm status
           grep -q '"version": "${{ needs.resolve.outputs.version }}"' "$home/mirab-${{ matrix.platform }}/lib/release.json"
+          # mirab itself, run by the archive's own Bun, reads the pin for its
+          # release (and on a Mac uses its own mirab-vz), not just a file that has one.
+          root="$home/mirab-${{ matrix.platform }}"
+          vz=""
+          case "${{ matrix.platform }}" in darwin-*) vz=--vz ;; esac
+          env -i HOME="$home" PATH=/usr/bin:/bin "$root/libexec/bun" "$PWD/scripts/check-packaged.ts" \
+            "$root/lib" "${{ needs.resolve.outputs.version }}" $vz
+          # A Mac's mirab-vz carries its entitlement.
+          if [ -n "$vz" ]; then
+            codesign -d --entitlements - "$root/libexec/mirab-vz" 2>/dev/null | grep -q com.apple.security.virtualization
+          fi
           echo "mirab ${VERSION} runs on ${{ matrix.platform }}"
 
   publish:
     name: Publish to R2
-    needs: [resolve, images, vz, smoke]
+    needs: [resolve, images, vz, vm-manifest, smoke]
     # Uploads to R2 and dispatches publish.yml; npm itself publishes from
     # publish.yml on a GitHub-hosted runner (trusted publishing, APS 11).
     runs-on: host-linux-x64
@@ -298,7 +364,7 @@ jobs:
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          for part in mirab-linux-x64 mirab-darwin-x64 mirab-darwin-arm64 vm-x64 vm-arm64 vz-darwin-x64 vz-darwin-arm64; do
+          for part in mirab-linux-x64 mirab-darwin-x64 mirab-darwin-arm64 vm-x64 vm-arm64 vz-darwin-x64 vz-darwin-arm64 vm-manifest; do
             bun scripts/r2.ts fetch "${STAGING}/${part}/" "artifacts/${part}"
           done
       - name: Lay out the release and its manifests
@@ -319,6 +385,10 @@ jobs:
           bun scripts/guest-components.ts --check
           cp guest-agent/components.json "$out/components.json"
           bun scripts/vm-release.ts manifest "$out/vm" "$VERSION" > /dev/null
+          # The bytes the archives were packaged with and pin, or nothing is published.
+          cmp "$out/vm/manifest.json" artifacts/vm-manifest/manifest.json \
+            || { echo "::error::vm/manifest.json differs from the one the archives were packaged with"; exit 1; }
+          bun scripts/vm-release.ts check-pins "$out" "$VERSION" --require
           python3 - "$out" <<'PY'
           import hashlib, json, os, sys
           from datetime import datetime, timezone
@@ -348,6 +418,28 @@ jobs:
         run: |
           if [ -z "${R2_ENDPOINT:-}" ] || [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
             echo "::error::publishing needs R2_ENDPOINT, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY in the release environment."
+            exit 1
+          fi
+      # Shipped archives of this version pin the VM manifest already at
+      # <version>/vm/ for good. A re-run that built other images (they aren't
+      # reproducible) must not replace it: every copy out there would refuse
+      # the bucket from then on. "Re-run failed jobs" re-reads the same
+      # staging, so its manifest is the same bytes and goes on.
+      - name: The version's VM manifest, if already published, is these bytes
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve.outputs.version }}"
+          if aws s3 cp "s3://${R2_BUCKET_RELEASES}/${VERSION}/vm/manifest.json" published-vm.json \
+            --endpoint-url="${R2_ENDPOINT}" 2> published-vm.err; then
+            cmp -s published-vm.json "release/${VERSION}/vm/manifest.json" || {
+              echo "::error::${VERSION} is already published with another VM image; shipped archives pin that one. Cut a new canary instead."
+              exit 1
+            }
+            echo "${VERSION}/vm/manifest.json is already published with these bytes"
+          elif grep -qE '\(404\)|NoSuchKey|does not exist' published-vm.err; then
+            echo "${VERSION} has no VM manifest yet"
+          else
+            cat published-vm.err >&2
             exit 1
           fi
       - name: Upload the versioned release

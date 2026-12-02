@@ -13,13 +13,37 @@
 //   bun scripts/vm-release.ts promote <vm dir> <X.Y.Z>
 //                                                 promote.yml: checks a copy of a canary's vm/
 //                                                 and names the stable release in its manifest
+//   bun scripts/vm-release.ts pins <manifest.json> <release>
+//                                                 scripts/package.sh: the sha256 of the canary's
+//                                                 manifest and of the stable one its promotion
+//                                                 will write, for lib/release.json `vm_manifest`
+//   bun scripts/vm-release.ts bundle-vz <vm dir> <platform> <to>
+//                                                 scripts/package.sh: the manifest's mirab-vz,
+//                                                 unpacked and checked, into a macOS archive
+//   bun scripts/vm-release.ts check-pins <release dir> <version> [--require]
+//                                                 release.yml / promote.yml: every archive in
+//                                                 <release dir> pins <release dir>/vm/manifest.json
+//
+// The manifest is written before the archives are packaged (release.yml's
+// vm-manifest job), so each archive pins it. Promotion rewrites only the
+// `version` field; promotedVmManifest and vmManifestJson are the one way that
+// happens, so the stable manifest's bytes are known, and pinned, at canary
+// time. Nothing is rebuilt to promote (APS 9).
 //
 // `bun run vm:image` (scripts/build-vm-image.ts) builds the guest with the
 // same recipe for a local install.
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { createReadStream, existsSync } from 'node:fs'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -93,6 +117,125 @@ async function build(arch: 'x64' | 'arm64', out: string) {
   }
 }
 
+/** A manifest's bytes, as every manifest is written: the canary's, and the
+ *  stable one its promotion writes. Its sha256 is what an archive pins. */
+export const vmManifestJson = (m: VmManifest) =>
+  JSON.stringify(m, null, 2) + '\n'
+
+/** The stable release's manifest: the canary's, naming `version`. */
+export const promotedVmManifest = (canary: VmManifest, version: string) =>
+  vmManifestSchema.parse({ ...canary, version })
+
+const sha256 = (bytes: string | Buffer) =>
+  createHash('sha256').update(bytes).digest('hex')
+
+/** The base version a canary promotes to (`0.2.3-canary-abc1234` → `0.2.3`). */
+export const stableOf = (release: string) =>
+  release.replace(/-canary-[0-9a-f]+$/, '')
+
+/** What lib/release.json pins (`vm_manifest`): the sha256 of `bytes`, the
+ *  manifest of `release`, and, for a canary, of the stable manifest its
+ *  promotion will write. Refuses a manifest for another release, or one not
+ *  written by vmManifestJson (its promoted bytes could not be foretold). */
+export function vmManifestPins(
+  bytes: Buffer,
+  release: string,
+): Record<string, string> {
+  const manifest = vmManifestSchema.parse(JSON.parse(bytes.toString('utf8')))
+  if (manifest.version !== release)
+    throw new Error(
+      `the VM manifest is for ${manifest.version}, not ${release}`,
+    )
+  if (vmManifestJson(manifest) !== bytes.toString('utf8'))
+    throw new Error('the VM manifest is not as vm-release.ts writes it')
+  const pins: Record<string, string> = { [release]: sha256(bytes) }
+  const stable = stableOf(release)
+  if (stable !== release)
+    pins[stable] = sha256(vmManifestJson(promotedVmManifest(manifest, stable)))
+  return pins
+}
+
+/** The manifest's mirab-vz for `platform`, unpacked to `to` (mode 755) and
+ *  checked against the manifest first: the archive carries the bytes the
+ *  manifest names. */
+export async function bundleVz(dir: string, platform: VmPlatform, to: string) {
+  const manifest = vmManifestSchema.parse(
+    JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8')),
+  )
+  const want = (
+    manifest.platforms[platform] as Record<string, VmFileEntry> | undefined
+  )?.vz
+  if (!want)
+    throw new Error(`the VM manifest lists no mirab-vz for ${platform}`)
+  const got = await digest(join(dir, want.file))
+  if (
+    got.sha256 !== want.sha256 ||
+    got.size !== want.size ||
+    got.unpacked.sha256 !== want.unpacked.sha256 ||
+    got.unpacked.size !== want.unpacked.size
+  )
+    throw new Error(`${want.file} is not the file the VM manifest names`)
+  const part = `${to}.part`
+  await pipeline(
+    createReadStream(join(dir, want.file)),
+    createGunzip(),
+    createWriteStream(part, { mode: 0o755 }),
+  )
+  await chmod(part, 0o755)
+  await rename(part, to)
+}
+
+/** The lib/release.json inside one archive. */
+function stampIn(archive: string) {
+  const name = archive
+    .split('/')
+    .pop()!
+    .replace(/\.tar\.gz$/, '')
+  const r = spawnSync('tar', ['-xzOf', archive, `${name}/lib/release.json`], {
+    encoding: 'utf8',
+    maxBuffer: 1 << 20,
+  })
+  if (r.status !== 0)
+    throw new Error(`${archive} has no ${name}/lib/release.json: ${r.stderr}`)
+  return JSON.parse(r.stdout) as { vm_manifest?: Record<string, string> }
+}
+
+/** Every mirab-<platform>.tar.gz in `dir` pins `<dir>/vm/manifest.json` for
+ *  `version`. A release whose archives all carry no pins (packaged before
+ *  pins) passes unless `require`; one where only some pin, or one whose pins
+ *  leave out `version` or name another sha256, never does. */
+export async function checkArchivePins(
+  dir: string,
+  version: string,
+  require: boolean,
+): Promise<string[]> {
+  const sha = sha256(await readFile(join(dir, 'vm', 'manifest.json')))
+  const archives = (await readdir(dir)).filter((n) =>
+    /^mirab-.+\.tar\.gz$/.test(n),
+  )
+  if (archives.length === 0) throw new Error(`no mirab archives in ${dir}`)
+  const stamps = archives
+    .sort()
+    .map((name) => ({ name, pins: stampIn(join(dir, name)).vm_manifest }))
+  // One release is packaged once: all its archives pin, or none do.
+  const unpinned = stamps.filter((s) => !s.pins).map((s) => s.name)
+  if (unpinned.length > 0 && (require || unpinned.length < stamps.length))
+    throw new Error(`${unpinned.join(', ')} pins no VM manifest`)
+  const lines: string[] = []
+  for (const { name, pins } of stamps) {
+    if (!pins) {
+      lines.push(`${name}: pins no VM manifest (packaged before pins)`)
+      continue
+    }
+    if (pins[version] !== sha)
+      throw new Error(
+        `${name} pins ${pins[version] ?? 'nothing'} for ${version}'s VM manifest, which is ${sha}`,
+      )
+    lines.push(`${name}: pins ${version}'s VM manifest ${sha}`)
+  }
+  return lines
+}
+
 async function digest(path: string): Promise<VmFileEntry> {
   const packed = createHash('sha256'),
     unpacked = createHash('sha256')
@@ -153,10 +296,7 @@ export async function writeVmManifest(
       }).stdout.trim(),
     platforms,
   })
-  await writeFile(
-    join(dir, 'manifest.json'),
-    JSON.stringify(manifest, null, 2) + '\n',
-  )
+  await writeFile(join(dir, 'manifest.json'), vmManifestJson(manifest))
   return manifest
 }
 
@@ -184,8 +324,8 @@ export async function promoteVmManifest(
       )
         throw new Error(`${e.file} is not the file the canary recorded`)
     }
-  const stable = vmManifestSchema.parse({ ...canary, version })
-  await writeFile(path, JSON.stringify(stable, null, 2) + '\n')
+  const stable = promotedVmManifest(canary, version)
+  await writeFile(path, vmManifestJson(stable))
   return stable
 }
 
@@ -210,9 +350,25 @@ if (import.meta.main) {
       console.log(
         JSON.stringify(await promoteVmManifest(resolve(a), b), null, 2),
       )
+    else if (command === 'pins' && a && b)
+      console.log(JSON.stringify(vmManifestPins(await readFile(a), b)))
+    else if (
+      command === 'bundle-vz' &&
+      a &&
+      (b === 'darwin-x64' || b === 'darwin-arm64') &&
+      process.argv[5]
+    )
+      await bundleVz(resolve(a), b, resolve(process.argv[5]))
+    else if (command === 'check-pins' && a && b)
+      for (const line of await checkArchivePins(
+        resolve(a),
+        b,
+        process.argv.slice(5).includes('--require'),
+      ))
+        console.log(line)
     else
       throw new Error(
-        'usage: vm-release.ts build <x64|arm64> <out> | manifest <vm dir> [release] | promote <vm dir> <stable version>',
+        'usage: vm-release.ts build <x64|arm64> <out> | manifest <vm dir> [release] | promote <vm dir> <stable version> | pins <manifest.json> <release> | bundle-vz <vm dir> <darwin-x64|darwin-arm64> <to> | check-pins <release dir> <version> [--require]',
       )
   } catch (e) {
     console.error(`vm-release: ${(e as Error).message}`)

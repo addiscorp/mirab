@@ -28,7 +28,7 @@ import { basename, join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
-import { MIRAB_RELEASE, vmImagePaths } from './image'
+import { bundledVz, MIRAB_RELEASE, vmImagePaths } from './image'
 
 export const macosDir = (configDir: string) => join(configDir, 'macos')
 
@@ -124,6 +124,8 @@ export interface PullOptions {
   /** The helper and agent; tests and checkouts point elsewhere. */
   helper?: string
   agent?: string
+  /** The mirab-vz shipped with mirab (default: bundledVz(); null: none). */
+  bundledVz?: string | null
   /** `<os>-<arch>` of this machine (tests pretend). */
   host?: string
   /** Live progress of the long steps (the CLI draws it as one line on a
@@ -157,7 +159,15 @@ async function sha256(path: string) {
  *  they run as root. A hand-built image (no record) is trusted as its builder's. */
 async function releaseTools(o: PullOptions) {
   const paths = vmImagePaths(o.configDir)
-  const helper = o.helper ?? paths.vz
+  // The helper shipped with mirab is the embedding app's to sign (its bytes
+  // change when it is signed), and the archive it came in is pinned: it is
+  // never checked against the image record, which doesn't list it.
+  const bundled = o.helper
+    ? undefined
+    : o.bundledVz === undefined
+      ? bundledVz()
+      : (o.bundledVz ?? undefined)
+  const helper = o.helper ?? bundled ?? paths.vz
   const agent = o.agent ?? paths.agent
   for (const [what, path] of [
     ['the mirab-vz helper', helper],
@@ -178,9 +188,9 @@ async function releaseTools(o: PullOptions) {
     : undefined
   if (!o.helper && !o.agent && record?.source === 'release') {
     for (const [role, path] of [
-      ['vz', helper],
-      ['agent', agent],
-    ] as const) {
+      ...(bundled ? [] : [['vz', helper] as const]),
+      ['agent', agent] as const,
+    ]) {
       const want = record.files?.[role]?.sha256
       if (!want)
         throw new MacosPullError(
