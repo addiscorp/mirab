@@ -61,6 +61,6 @@ pub use events::EventStream;
 pub use protocol::{
     AvailabilityResult, AvailabilityResultReason, ChannelMessage, ControlErrorCode, Decision,
     Event, GuestEntry, HeldRequest, HeldRequestEntry, HeldStatus, Manifest, ManifestResult,
-    PROTOCOL, PendingReach, SessionInfo, SpawnStopResult, SpawnedSession, StopResult, SyncSummary,
-    TaskEndReason, TaskParamsRoute, TaskRequest,
+    PROTOCOL, PendingReach, PrepareResult, PrepareResultReason, SessionInfo, SpawnStopResult,
+    SpawnedSession, StopResult, SyncSummary, TaskEndReason, TaskParamsRoute, TaskRequest,
 };

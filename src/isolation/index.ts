@@ -42,9 +42,13 @@ import {
 } from './policy'
 import {
   ensureVmImage,
+  localImageInstalled,
+  MIRAB_RELEASE,
+  releaseImageInstalled,
   vmImagePaths,
   vmPlatform,
   VmImageError,
+  type VmImageProgress,
   type VmPlatform,
 } from './image'
 import type { Isolation } from './session'
@@ -52,6 +56,7 @@ import type { Isolation } from './session'
 export * from './policy'
 export type { Isolation } from './session'
 export { vmImagePaths } from './image'
+export type { VmImageProgress, VmPlatform } from './image'
 
 const level = z.enum(LEVELS)
 
@@ -172,6 +177,22 @@ export async function loadHostConfig(configDir: string): Promise<HostConfig> {
 export const requestedLevel = (host: HostConfig, req: Request) =>
   req.flag ?? req.job ?? req.profile ?? host.default
 
+/** The `vm` backend's own prerequisites (Firecracker, mke2fs and /dev/kvm;
+ *  or the hypervisor on a Mac), which no image download can supply. */
+export const vmHostReady = (host: HostConfig) =>
+  vmBackend() === 'vz'
+    ? vzHostReady()
+    : firecrackerHostReady(host.vm?.firecracker ?? defaultFirecracker())
+
+/** `vm` describes the owner's own kernel or rootfs, not the published image. */
+const ownImage = (configDir: string, vm: VmConfig | undefined) => {
+  const paths = vmImagePaths(configDir)
+  return (
+    !!vm &&
+    (resolve(vm.kernel) !== paths.kernel || resolve(vm.rootfs) !== paths.rootfs)
+  )
+}
+
 export interface PreparedVm {
   host: HostConfig
   /** Why the published VM image could not be fetched; `vm` then falls to the next tier. */
@@ -196,24 +217,15 @@ export async function prepareVm(
     platform?: VmPlatform
     /** The backend's own prerequisites (Firecracker, /dev/kvm) are present. */
     backendReady?: (host: HostConfig) => boolean
+    /** The download's bytes as they arrive (ensureVmImage). */
+    progress?: (p: VmImageProgress) => void
   },
 ): Promise<PreparedVm> {
   const host = await loadHostConfig(configDir)
   if (!o.want) return { host }
-  const paths = vmImagePaths(configDir)
-  if (
-    host.vm &&
-    (resolve(host.vm.kernel) !== paths.kernel ||
-      resolve(host.vm.rootfs) !== paths.rootfs)
-  )
-    return { host } // the owner's own image: theirs to manage
+  if (ownImage(configDir, host.vm)) return { host } // theirs to manage
   const platform = o.platform ?? vmPlatform()
-  const ready =
-    o.backendReady ??
-    ((h: HostConfig) =>
-      vmBackend() === 'vz'
-        ? vzHostReady()
-        : firecrackerHostReady(h.vm?.firecracker ?? defaultFirecracker()))
+  const ready = o.backendReady ?? vmHostReady
   // No Firecracker, /dev/kvm or hypervisor: an image would not help; vmAvailable says what is missing.
   if (platform && !ready(host)) return { host }
   try {
@@ -223,6 +235,7 @@ export async function prepareVm(
       base: o.base,
       version: o.version,
       platform,
+      progress: o.progress,
     })
   } catch (e) {
     if (!(e instanceof VmImageError)) throw e
@@ -236,6 +249,71 @@ export async function prepareVm(
       vm: fresh.vm ?? hostConfigSchema(configDir).parse({ vm: {} }).vm,
     },
   }
+}
+
+export type VmStatus =
+  | { available: true }
+  | {
+      available: false
+      reason: 'not_configured' | 'image_missing' | 'backend_unavailable'
+      detail: string
+    }
+
+/**
+ * Whether a VM can boot here right now, without downloading anything.
+ * `image_missing` with the published image means prepareVm (the control
+ * protocol's `prepare`) fetches it; the next VM would fetch it too.
+ */
+export async function vmStatus(
+  configDir: string,
+  o: {
+    version?: string
+    /** Default: this machine's; null: one with no published image. */
+    platform?: VmPlatform | null
+    backendReady?: (host: HostConfig) => boolean
+    /** The backend runs this config (vmAvailable). */
+    available?: (vm: VmConfig) => boolean
+  } = {},
+): Promise<VmStatus> {
+  const no = (
+    reason: 'not_configured' | 'image_missing' | 'backend_unavailable',
+    detail: string,
+  ): VmStatus => ({ available: false, reason, detail })
+  const backend = vmBackend()
+  const host = await loadHostConfig(configDir)
+  let vm = host.vm
+  if (!ownImage(configDir, vm)) {
+    const version = o.version ?? MIRAB_RELEASE,
+      platform = o.platform === undefined ? vmPlatform() : o.platform,
+      dir = vmImagePaths(configDir).dir
+    if (
+      !localImageInstalled(configDir) &&
+      (!platform || !releaseImageInstalled(configDir, version, platform))
+    ) {
+      if (!platform)
+        return no(
+          'not_configured',
+          `no VM image is published for ${process.platform}-${process.arch}, and ${configDir}/isolation.json names no vm kernel and rootfs (docs/VM.md)`,
+        )
+      if (!(o.backendReady ?? vmHostReady)(host))
+        return no(
+          'backend_unavailable',
+          backend === 'vz'
+            ? `this Mac has no hypervisor for vz (sysctl kern.hv_support is not 1)`
+            : `firecracker can't run here: it needs Firecracker, mke2fs and a writable /dev/kvm (docs/VM.md)`,
+        )
+      return no(
+        'image_missing',
+        `the VM image for mirab ${version} (${platform}) is not in ${dir} yet; prepare fetches and verifies it`,
+      )
+    }
+    vm ??= hostConfigSchema(configDir).parse({ vm: {} }).vm!
+  }
+  for (const path of [vm!.kernel, vm!.rootfs])
+    if (!existsSync(path)) return no('image_missing', `${path} is missing`)
+  if (!(o.available ?? ((v: VmConfig) => vmAvailable(v)))(vm!))
+    return no('backend_unavailable', `${backend} can't run here`)
+  return { available: true }
 }
 
 /** What this machine can do; tests pass their own. */

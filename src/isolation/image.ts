@@ -185,6 +185,19 @@ export interface EnsureOptions {
   /** The release root (cli/ on the bucket); tests point it at a fake. */
   base?: string
   log?: (line: string) => void
+  /** Bytes as they arrive, for a progress bar: at most once per whole
+   *  percent of each file, and once when it is complete. */
+  progress?: (p: VmImageProgress) => void
+}
+
+/** How far a download is, in compressed bytes (what crosses the network). */
+export interface VmImageProgress {
+  role: VmRole
+  done: number
+  total: number
+  /** Over every file of the image. */
+  imageDone: number
+  imageTotal: number
 }
 
 /**
@@ -256,14 +269,27 @@ export async function ensureVmImage(
     log(
       `downloading the VM image for mirab ${version} (${platform}, ${mb(total)}) into ${paths.dir}`,
     )
-    for (const role of roles)
+    let before = 0
+    for (const role of roles) {
+      const offset = before
       await download(
         `${base}/${version}/vm/${files[role]!.file}`,
         files[role]!,
         join(stage, role),
         role,
         log,
+        o.progress &&
+          ((done) =>
+            o.progress!({
+              role,
+              done,
+              total: files[role]!.size,
+              imageDone: offset + done,
+              imageTotal: total,
+            })),
       )
+      before += files[role]!.size
+    }
     for (const role of roles) {
       await chmod(
         join(stage, role),
@@ -310,6 +336,7 @@ async function download(
   to: string,
   role: VmRole,
   log: (line: string) => void,
+  progress?: (done: number) => void,
 ) {
   let res: Response
   try {
@@ -321,8 +348,14 @@ async function download(
   }
   if (!res.ok || !res.body)
     throw new VmImageError(`could not fetch ${url}: HTTP ${res.status}`)
-  let shown = -1
+  let shown = -1,
+    told = -1
   const packed = hashing((n) => {
+    const percent = Math.floor((n / Math.max(want.size, 1)) * 100)
+    if (progress && (percent > told || n === want.size)) {
+      told = percent
+      progress(n)
+    }
     const pct = Math.floor((n / Math.max(want.size, 1)) * 10) * 10
     if (pct > shown && want.size > 0) {
       shown = pct

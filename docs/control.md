@@ -28,13 +28,53 @@ order. A frame with `event` is something mirab says unprompted.
 
 | Operations | |
 |---|---|
-| `hello`, `availability` | Protocol check; whether VMs can run here, with a typed reason |
+| `hello`, `availability`, `prepare` | Protocol check; whether VMs can run here, with a typed reason; fetching the VM image ahead of the first VM (below) |
 | `manifest` | The agent in a project, read in a VM, and what waits for approval |
 | `start`, `stop`, `sessions`, `send` | Agent sessions, as `mirab dev` runs them |
 | `requests`, `decide` | What the gateway holds, and a person's answer |
 | `file_put`, `file_get`, `file_list` | Files in a session's guest |
 | `spawn`, `spawned`, `spawn_send`, `spawn_stop` | Terminal agents as sub-agents, always in a VM |
 | `task`, `task_stop` | One command, run to its end in a VM of its own (below) |
+
+## Before the first VM: `availability` and `prepare`
+
+A VM boots this mirab's published guest image (kernel, rootfs and, on a Mac,
+the `mirab-vz` helper), fetched once into `<config dir>/vm` and used offline
+after. `availability` says whether a VM can boot now, and downloads nothing:
+
+```json
+{"id":2,"op":"availability","params":{}}
+{"id":2,"ok":true,"result":{"available":false,"backend":"firecracker","reason":"image_missing","detail":"the VM image for mirab 0.2.3 (linux-x64) is not in /home/me/.mirab/vm yet; prepare fetches and verifies it"}}
+```
+
+| `reason` | Means | `prepare` |
+|---|---|---|
+| `image_missing` | The published image isn't installed (or a kernel or rootfs `isolation.json` names is missing) | fetches the published one |
+| `backend_unavailable` | No hypervisor (macOS), or no Firecracker, mke2fs or writable `/dev/kvm` (Linux) | can't help |
+| `not_configured` | No image is published for this platform, and `isolation.json` names none | can't help |
+
+`prepare` fetches the published image if it isn't installed, checks every
+file against the release's manifest (sha256, compressed and unpacked) before
+it replaces anything, and then answers as `availability` does, or with
+`image_unavailable` when the image couldn't be fetched or was refused
+(`detail` says why; nothing was installed). Installed already, it answers at
+once with no network. Call it before the first `task`, so the download
+(about 300 MB) doesn't run inside the task's start. Two at once share one
+download.
+
+```json
+{"id":3,"op":"prepare","params":{}}
+{"event":"prepare_log","line":"downloading the VM image for mirab 0.2.3 (linux-x64, 290 MB) into /home/me/.mirab/vm"}
+{"event":"prepare_progress","file":"kernel","done":1048576,"total":9437184,"image_done":1048576,"image_total":304087040}
+{"event":"prepare_progress","file":"rootfs","done":294649856,"total":294649856,"image_done":304087040,"image_total":304087040}
+{"event":"prepare_log","line":"VM image for mirab 0.2.3 verified and installed"}
+{"id":3,"ok":true,"result":{"available":true,"backend":"firecracker"}}
+```
+
+`prepare_progress` counts compressed bytes (what crosses the network), at
+most once per whole percent of each file; `image_done` / `image_total` cover
+every file, for one bar. `file` is `kernel`, `rootfs`, `vz` or `agent`.
+Neither event belongs to a session, and both come before the answer.
 
 ## A contained task
 

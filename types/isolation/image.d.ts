@@ -159,6 +159,18 @@ export interface EnsureOptions {
     /** The release root (cli/ on the bucket); tests point it at a fake. */
     base?: string;
     log?: (line: string) => void;
+    /** Bytes as they arrive, for a progress bar: at most once per whole
+     *  percent of each file, and once when it is complete. */
+    progress?: (p: VmImageProgress) => void;
+}
+/** How far a download is, in compressed bytes (what crosses the network). */
+export interface VmImageProgress {
+    role: VmRole;
+    done: number;
+    total: number;
+    /** Over every file of the image. */
+    imageDone: number;
+    imageTotal: number;
 }
 /**
  * Make sure <config dir>/vm holds the published guest image for this mirab

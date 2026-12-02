@@ -121,8 +121,13 @@ impl Drop for Forget<'_> {
     }
 }
 
+/// The queue `prepare`'s events go to: they belong to no session, and no
+/// session id is empty.
+const PREPARE: &str = "";
+
 fn session_of(event: &Event) -> &str {
     match event {
+        Event::PrepareProgress { .. } | Event::PrepareLog { .. } => PREPARE,
         Event::Message { session, .. }
         | Event::Held { session, .. }
         | Event::Asked { session, .. }
@@ -308,6 +313,22 @@ impl Client {
     /// Whether VMs can run here, and if not, why. Downloads nothing.
     pub async fn availability(&self) -> Result<AvailabilityResult, Error> {
         self.shared.call(&AvailabilityParams {}).await
+    }
+
+    /// Fetches and verifies this mirab's published VM image if it isn't
+    /// installed yet, then answers as [`Client::availability`] does, or with
+    /// `image_unavailable` when the image couldn't be fetched. Installed
+    /// already: answers at once, offline. Call it before the first
+    /// [`Client::task`] so the download doesn't run inside the task's start.
+    /// Its progress is on [`Client::prepare_events`].
+    pub async fn prepare(&self) -> Result<PrepareResult, Error> {
+        self.shared.call(&PrepareParams {}).await
+    }
+
+    /// [`Event::PrepareProgress`] and [`Event::PrepareLog`], from every
+    /// [`Client::prepare`], until the client ends. Can be taken once.
+    pub fn prepare_events(&self) -> Result<EventStream, Error> {
+        take_events(&self.shared, PREPARE)
     }
 
     /// The agent in `project`, as mirab reads it (in a VM that boots for it),

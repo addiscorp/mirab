@@ -183,6 +183,18 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    #[serde(rename = "prepare_progress")]
+    PrepareProgress {
+        file: String,
+        done: i64,
+        total: i64,
+        image_done: i64,
+        image_total: i64,
+    },
+    #[serde(rename = "prepare_log")]
+    PrepareLog {
+        line: String,
+    },
     #[serde(rename = "spawn_exited")]
     SpawnExited {
         session: String,
@@ -474,6 +486,33 @@ pub struct PendingReachGatewaySecretsValue {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrepareParams {
+
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrepareResult {
+    pub available: bool,
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<PrepareResultReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PrepareResultReason {
+    #[serde(rename = "not_configured")]
+    NotConfigured,
+    #[serde(rename = "image_missing")]
+    ImageMissing,
+    #[serde(rename = "backend_unavailable")]
+    BackendUnavailable,
+    #[serde(rename = "image_unavailable")]
+    ImageUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Recovery {
     pub directory: String,
     pub note: String,
@@ -698,6 +737,11 @@ impl Operation for HelloParams {
 impl Operation for AvailabilityParams {
     const OP: &'static str = "availability";
     type Result = AvailabilityResult;
+}
+
+impl Operation for PrepareParams {
+    const OP: &'static str = "prepare";
+    type Result = PrepareResult;
 }
 
 impl Operation for FilePutParams {

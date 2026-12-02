@@ -1,11 +1,25 @@
-import { describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { afterAll, describe, expect, test } from 'bun:test'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
+import { gzipSync } from 'node:zlib'
+import { writeVmManifest } from '../../scripts/vm-release'
+import {
+  MIRAB_RELEASE,
+  VM_PLATFORMS,
+  vmImagePaths,
+  type VmPlatform,
+  type VmRole,
+} from '../isolation/image'
 import { CONTROL_PROTOCOL, eventSchema, operations } from './protocol'
-import { serveControl, syncSummary } from './server'
+import { serveControl, syncSummary, type ControlOptions } from './server'
 
-async function talk(lines: unknown[], configDir = '/nonexistent-mirab-config') {
+async function talk(
+  lines: unknown[],
+  configDir = '/nonexistent-mirab-config',
+  vm?: ControlOptions['vm'],
+) {
   const input = new PassThrough()
   const out: Record<string, any>[] = []
   const done = serveControl({
@@ -17,6 +31,7 @@ async function talk(lines: unknown[], configDir = '/nonexistent-mirab-config') {
     configDir,
     version: '1.2.3',
     self: ['false'],
+    vm,
   })
   for (const line of lines)
     input.write((typeof line === 'string' ? line : JSON.stringify(line)) + '\n')
@@ -28,6 +43,71 @@ async function talk(lines: unknown[], configDir = '/nonexistent-mirab-config') {
 const hello = { id: 1, op: 'hello', params: { protocol: CONTROL_PROTOCOL } }
 const errorOf = (out: Record<string, any>[], id: number) =>
   out.find((f) => f.id === id)?.error?.code
+const resultOf = (out: Record<string, any>[], id: number) =>
+  out.find((f) => f.id === id)?.result
+
+// A stand-in release bucket, laid out as the release workflow uploads it
+// (manifest written by the same function), so `prepare` touches no network.
+const platform: VmPlatform = 'linux-x64'
+const names = VM_PLATFORMS[platform] as Record<string, string>
+const contents = Object.fromEntries(
+  Object.keys(names).map((role) => [
+    role,
+    Buffer.from(`${role} bytes for the control test `.repeat(20_000)),
+  ]),
+) as Record<string, Buffer>
+let bucketRequests: string[] = []
+let bucket = new Map<string, Buffer>()
+const server = Bun.serve({
+  port: 0,
+  fetch(req) {
+    const path = new URL(req.url).pathname.slice(1)
+    bucketRequests.push(path)
+    const body = bucket.get(path)
+    return body
+      ? new Response(new Blob([new Uint8Array(body)]))
+      : new Response('no', { status: 404 })
+  },
+})
+afterAll(() => server.stop(true))
+const base = `http://127.0.0.1:${server.port}`
+const offline = 'http://127.0.0.1:9' // discard port: connection refused
+
+/** Publish this mirab's image on the stand-in bucket; `corrupt` swaps the
+ *  rootfs for the same bytes gzipped differently (only its sha256 tells). */
+async function publish(dir: string, corrupt = false) {
+  await mkdir(join(dir, platform), { recursive: true })
+  for (const [role, name] of Object.entries(names))
+    await writeFile(
+      join(dir, platform, `${name}.gz`),
+      gzipSync(contents[role]!),
+    )
+  await writeVmManifest(dir, { commit: 'abc123' })
+  if (corrupt)
+    await writeFile(
+      join(dir, platform, `${names.rootfs}.gz`),
+      gzipSync(contents.rootfs!, { level: 1 }),
+    )
+  bucket = new Map([
+    [
+      `${MIRAB_RELEASE}/vm/manifest.json`,
+      await readFile(join(dir, 'manifest.json')),
+    ],
+  ])
+  for (const name of Object.values(names))
+    bucket.set(
+      `${MIRAB_RELEASE}/vm/${platform}/${name}.gz`,
+      await readFile(join(dir, platform, `${name}.gz`)),
+    )
+}
+
+/** A machine whose backend is ready, fetching from `from`. */
+const machine = (from: string, ready = true): ControlOptions['vm'] => ({
+  base: from,
+  platform,
+  backendReady: () => ready,
+  available: () => true,
+})
 
 describe('mirab control', () => {
   test('nothing runs before hello', async () => {
@@ -102,8 +182,11 @@ describe('mirab control', () => {
     await mkdir(resolve('.tmp'), { recursive: true })
     const base = await mkdtemp(join(resolve('.tmp'), 'control-'))
     try {
-      const none = await talk([hello, { id: 2, op: 'availability' }], base)
-      expect(none.find((f) => f.id === 2)?.result.reason).toBe('not_configured')
+      // No published image for this machine and no vm block: nothing to fetch.
+      const none = await talk([hello, { id: 2, op: 'availability' }], base, {
+        platform: null,
+      })
+      expect(resultOf(none, 2).reason).toBe('not_configured')
       await writeFile(
         join(base, 'isolation.json'),
         JSON.stringify({
@@ -114,11 +197,146 @@ describe('mirab control', () => {
         }),
       )
       const missing = await talk([hello, { id: 2, op: 'availability' }], base)
-      const result = missing.find((f) => f.id === 2)?.result
+      const result = resultOf(missing, 2)
       expect(result.available).toBe(false)
       expect(result.reason).toBe('image_missing')
     } finally {
       await rm(base, { recursive: true, force: true })
+    }
+  })
+
+  test('a fresh machine: availability says image_missing, prepare fetches and verifies it, then it is available and a second prepare is offline', async () => {
+    await mkdir(resolve('.tmp'), { recursive: true })
+    const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
+    try {
+      await publish(join(root, 'bucket'))
+      const config = join(root, 'config')
+      bucketRequests = []
+      const before = await talk(
+        [hello, { id: 2, op: 'availability' }],
+        config,
+        machine(base),
+      )
+      expect(resultOf(before, 2)).toMatchObject({
+        available: false,
+        reason: 'image_missing',
+      })
+      expect(resultOf(before, 2).detail).toContain('prepare')
+      expect(bucketRequests).toEqual([]) // availability downloads nothing
+
+      const out = await talk(
+        [hello, { id: 2, op: 'prepare' }, { id: 3, op: 'prepare' }],
+        config,
+        machine(base),
+      )
+      for (const id of [2, 3])
+        expect(resultOf(out, id)).toMatchObject({ available: true })
+      // Two at once: one download.
+      expect(
+        bucketRequests.filter((r) => r.endsWith('manifest.json')),
+      ).toHaveLength(1)
+      const paths = vmImagePaths(config)
+      for (const role of Object.keys(names))
+        expect(
+          (await readFile(paths[role as VmRole])).equals(contents[role]!),
+        ).toBe(true)
+      const progress = out.filter((f) => f.event === 'prepare_progress')
+      expect(new Set(progress.map((p) => p.file))).toEqual(
+        new Set(Object.keys(names)),
+      )
+      const last = progress.at(-1)!
+      expect(last.image_done).toBe(last.image_total)
+      expect(last.done).toBe(last.total)
+      expect(
+        progress.every(
+          (p, i) => i === 0 || p.image_done >= progress[i - 1]!.image_done,
+        ),
+      ).toBe(true)
+      expect(
+        out.some(
+          (f) =>
+            f.event === 'prepare_log' && /verified and installed/.test(f.line),
+        ),
+      ).toBe(true)
+      for (const f of out.filter((f) => f.event))
+        expect(eventSchema.safeParse(f).success).toBe(true)
+      // Every event comes before the answer it belongs to.
+      expect(out.findIndex((f) => f.id === 2)).toBeGreaterThan(
+        out.indexOf(last),
+      )
+
+      const after = await talk(
+        [hello, { id: 2, op: 'availability' }],
+        config,
+        machine(base),
+      )
+      expect(resultOf(after, 2)).toEqual({
+        available: true,
+        backend: expect.any(String),
+      })
+
+      // Installed: no network, no events, the same answer.
+      bucketRequests = []
+      const again = await talk(
+        [hello, { id: 2, op: 'prepare' }],
+        config,
+        machine(offline),
+      )
+      expect(resultOf(again, 2)).toMatchObject({ available: true })
+      expect(again.filter((f) => f.event)).toEqual([])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('prepare refuses a file that is not the published one and installs nothing', async () => {
+    await mkdir(resolve('.tmp'), { recursive: true })
+    const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
+    try {
+      await publish(join(root, 'bucket'), true)
+      const config = join(root, 'config')
+      const out = await talk(
+        [hello, { id: 2, op: 'prepare' }],
+        config,
+        machine(base),
+      )
+      const result = resultOf(out, 2)
+      expect(result).toMatchObject({
+        available: false,
+        reason: 'image_unavailable',
+      })
+      expect(result.detail).toMatch(/refusing .*rootfs\.ext4\.gz: sha256/)
+      expect(existsSync(vmImagePaths(config).record)).toBe(false)
+      expect(existsSync(vmImagePaths(config).rootfs)).toBe(false)
+      const still = await talk(
+        [hello, { id: 2, op: 'availability' }],
+        config,
+        machine(base),
+      )
+      expect(resultOf(still, 2).reason).toBe('image_missing')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('without the backend (no /dev/kvm, no hypervisor) neither says prepare would help, and nothing is fetched', async () => {
+    await mkdir(resolve('.tmp'), { recursive: true })
+    const config = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
+    try {
+      bucketRequests = []
+      const out = await talk(
+        [hello, { id: 2, op: 'availability' }, { id: 3, op: 'prepare' }],
+        config,
+        machine(base, false),
+      )
+      for (const id of [2, 3])
+        expect(resultOf(out, id)).toMatchObject({
+          available: false,
+          reason: 'backend_unavailable',
+        })
+      expect(bucketRequests).toEqual([])
+    } finally {
+      await rm(config, { recursive: true, force: true })
     }
   })
 
