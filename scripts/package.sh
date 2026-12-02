@@ -3,7 +3,7 @@
 #   scripts/package.sh <linux-x64|darwin-x64|darwin-arm64> <release> <out dir>
 # <out>/mirab-<platform>.tar.gz holds
 #   bin/mirab          the command (a launcher)
-#   libexec/bun        Bun, pinned by sha256 (scripts/bun.json)
+#   libexec/bun        Bun, pinned by sha256 (guest-agent/components.json)
 #   libexec/firecracker  Linux only, pinned by sha256 (scripts/firecracker.json)
 #   lib/               mirab's source, release.json and node_modules
 # Needs bun, curl, unzip and tar on the build machine.
@@ -23,10 +23,30 @@ printf '{\n  "version": "%s",\n  "platform": "%s",\n  "commit": "%s"\n}\n' "$rel
 # Its modules (node-pty carries prebuilt binaries for every platform).
 (cd "$stage/lib" && bun install --production --frozen-lockfile --ignore-scripts >/dev/null)
 
-# Bun, pinned.
-bun_version=$(field "$here/scripts/bun.json" "['version']")
-zip=$(field "$here/scripts/bun.json" "['zips']['$platform']['name']")
-want=$(field "$here/scripts/bun.json" "['zips']['$platform']['sha256']")
+# Bun, pinned in guest-agent/components.json (single source with the guest image).
+bun_key=$platform
+[ "$platform" = linux-x64 ] && bun_key=x64
+bun_field() {
+  python3 - "$here/guest-agent/components.json" "$bun_key" "$1" <<'PY'
+import json, sys
+inv = json.load(open(sys.argv[1]))
+bun = next(c for c in inv["components"] if c["id"] == "bun")
+key, kind = sys.argv[2], sys.argv[3]
+if kind == "version":
+    print(bun["version"])
+elif kind == "zip":
+    asset = bun["upstream"]["assets"][key]
+    assert asset.endswith(".zip"), f"unexpected bun asset {asset}"
+    print(asset[:-4])
+elif kind == "sha256":
+    print(bun["sha256"][key])
+else:
+    raise SystemExit(f"unknown bun_field kind: {kind}")
+PY
+}
+bun_version=$(bun_field version)
+zip=$(bun_field zip)
+want=$(bun_field sha256)
 curl -fsSL -o "$out/$zip.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$bun_version/$zip.zip"
 [ "$(sha "$out/$zip.zip")" = "$want" ] || { echo "bun $zip.zip does not match its pinned sha256" >&2; exit 1; }
 unzip -p "$out/$zip.zip" "$zip/bun" > "$stage/libexec/bun" && chmod 755 "$stage/libexec/bun"
