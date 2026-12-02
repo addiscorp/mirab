@@ -320,14 +320,17 @@ jobs:
           test -f "$home/agent/agent/agent.ts"
           run vm status
           grep -q '"version": "${{ needs.resolve.outputs.version }}"' "$home/mirab-${{ matrix.platform }}/lib/release.json"
-          # It pins its VM manifest; a Mac's carries its own mirab-vz, signed with its entitlement.
-          grep -q '"vm_manifest": {"${{ needs.resolve.outputs.version }}":"[0-9a-f]\{64\}"' "$home/mirab-${{ matrix.platform }}/lib/release.json"
-          case "${{ matrix.platform }}" in
-            darwin-*)
-              vz="$home/mirab-${{ matrix.platform }}/libexec/mirab-vz"
-              test -x "$vz"
-              codesign -d --entitlements - "$vz" 2>/dev/null | grep -q com.apple.security.virtualization ;;
-          esac
+          # mirab itself, run by the archive's own Bun, reads the pin for its
+          # release (and on a Mac uses its own mirab-vz), not just a file that has one.
+          root="$home/mirab-${{ matrix.platform }}"
+          vz=""
+          case "${{ matrix.platform }}" in darwin-*) vz=--vz ;; esac
+          env -i HOME="$home" PATH=/usr/bin:/bin "$root/libexec/bun" "$PWD/scripts/check-packaged.ts" \
+            "$root/lib" "${{ needs.resolve.outputs.version }}" $vz
+          # A Mac's mirab-vz carries its entitlement.
+          if [ -n "$vz" ]; then
+            codesign -d --entitlements - "$root/libexec/mirab-vz" 2>/dev/null | grep -q com.apple.security.virtualization
+          fi
           echo "mirab ${VERSION} runs on ${{ matrix.platform }}"
 
   publish:
@@ -415,6 +418,28 @@ jobs:
         run: |
           if [ -z "${R2_ENDPOINT:-}" ] || [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
             echo "::error::publishing needs R2_ENDPOINT, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY in the release environment."
+            exit 1
+          fi
+      # Shipped archives of this version pin the VM manifest already at
+      # <version>/vm/ for good. A re-run that built other images (they aren't
+      # reproducible) must not replace it: every copy out there would refuse
+      # the bucket from then on. "Re-run failed jobs" re-reads the same
+      # staging, so its manifest is the same bytes and goes on.
+      - name: The version's VM manifest, if already published, is these bytes
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve.outputs.version }}"
+          if aws s3 cp "s3://${R2_BUCKET_RELEASES}/${VERSION}/vm/manifest.json" published-vm.json \
+            --endpoint-url="${R2_ENDPOINT}" 2> published-vm.err; then
+            cmp -s published-vm.json "release/${VERSION}/vm/manifest.json" || {
+              echo "::error::${VERSION} is already published with another VM image; shipped archives pin that one. Cut a new canary instead."
+              exit 1
+            }
+            echo "${VERSION}/vm/manifest.json is already published with these bytes"
+          elif grep -qE '\(404\)|NoSuchKey|does not exist' published-vm.err; then
+            echo "${VERSION} has no VM manifest yet"
+          else
+            cat published-vm.err >&2
             exit 1
           fi
       - name: Upload the versioned release

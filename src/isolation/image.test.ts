@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import {
+  chmod,
   cp,
   mkdir,
   mkdtemp,
@@ -25,6 +26,7 @@ import {
 import {
   defaultVz,
   ensureVmImage,
+  readStamp,
   MIRAB_RELEASE,
   MIRAB_VERSION,
   releaseImageInstalled,
@@ -619,16 +621,16 @@ describe('the VM manifest is pinned by the archive', () => {
       join(release, 'vm', 'manifest.json'),
     )
     const sha = sha256(await readFile(join(release, 'vm', 'manifest.json')))
-    const archive = async (stamp: object) => {
-      const stage = join(release, 'stage', 'mirab-linux-x64', 'lib')
+    const archive = async (stamp: object, name = 'mirab-linux-x64') => {
+      const stage = join(release, 'stage', name, 'lib')
       await mkdir(stage, { recursive: true })
       await writeFile(join(stage, 'release.json'), JSON.stringify(stamp))
       const r = spawnSync('tar', [
         '-czf',
-        join(release, 'mirab-linux-x64.tar.gz'),
+        join(release, `${name}.tar.gz`),
         '-C',
         join(release, 'stage'),
-        'mirab-linux-x64',
+        name,
       ])
       expect(r.status).toBe(0)
     }
@@ -647,6 +649,12 @@ describe('the VM manifest is pinned by the archive', () => {
     expect(await checkArchivePins(release, tag, false)).toEqual([
       'mirab-linux-x64.tar.gz: pins no VM manifest (packaged before pins)',
     ])
+    // One release, some archives pinned and some not: never.
+    await archive({ version: tag }, 'mirab-darwin-x64')
+    await archive({ version: tag, vm_manifest: { [tag]: sha } })
+    await expect(checkArchivePins(release, tag, false)).rejects.toThrow(
+      /mirab-darwin-x64\.tar\.gz pins no VM manifest/,
+    )
   })
 })
 
@@ -698,5 +706,158 @@ describe('mirab-vz ships with mirab on a Mac', () => {
       /mirab-vz\.gz is not the file the VM manifest names/,
     )
     expect(existsSync(`${to}-2`)).toBe(false)
+  })
+})
+
+/** A packaged mirab as scripts/package.sh lays it out: lib/src (this
+ *  checkout's code, copied), lib/package.json, lib/release.json and
+ *  libexec/mirab-vz. Under .tmp, so lib/src finds the checkout's
+ *  node_modules. */
+async function packagedLayout(stamp: string | undefined, vz = true) {
+  const root = await mkdtemp(join(resolve('.tmp'), 'packaged-'))
+  await mkdir(join(root, 'lib'), { recursive: true })
+  await cp(resolve('src'), join(root, 'lib', 'src'), { recursive: true })
+  await cp(resolve('package.json'), join(root, 'lib', 'package.json'))
+  if (stamp !== undefined)
+    await writeFile(join(root, 'lib', 'release.json'), stamp)
+  await mkdir(join(root, 'libexec'), { recursive: true })
+  if (vz)
+    await writeFile(join(root, 'libexec', 'mirab-vz'), '#!/bin/sh\n', {
+      mode: 0o755,
+    })
+  return { root, lib: join(root, 'lib') }
+}
+
+const run = (argv: string[]) => {
+  const r = spawnSync(process.execPath, argv, { encoding: 'utf8' })
+  return { code: r.status, out: r.stdout, err: r.stderr }
+}
+
+describe('a packaged mirab reads its own stamp', () => {
+  const release = '9.7.1-canary-abc1234'
+  const pin = 'a'.repeat(64)
+  const stamp = JSON.stringify({
+    version: release,
+    platform: 'darwin-arm64',
+    commit: 'c',
+    vm_manifest: { [release]: pin, '9.7.1': 'b'.repeat(64) },
+  })
+
+  test("the shipped image.ts pins its release and uses its own mirab-vz (release smoke's check)", async () => {
+    const { lib } = await packagedLayout(stamp)
+    const r = run([resolve('scripts/check-packaged.ts'), lib, release, '--vz'])
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    // The same check refuses a release the stamp doesn't pin.
+    const other = run([resolve('scripts/check-packaged.ts'), lib, '9.7.2'])
+    expect(other.code).toBe(1)
+    expect(other.err).toMatch(/pins no VM manifest for 9\.7\.2/)
+  })
+
+  test('readStamp: only a missing release.json means unpackaged', async () => {
+    const { lib } = await packagedLayout(stamp)
+    expect(readStamp(lib)).toEqual({
+      packaged: true,
+      release,
+      pins: { [release]: pin, '9.7.1': 'b'.repeat(64) },
+      bundledVz: join(lib, '..', 'libexec', 'mirab-vz'),
+    })
+    const bare = await packagedLayout(undefined)
+    expect(readStamp(bare.lib)).toEqual({ packaged: false })
+    expect(readStamp(undefined)).toEqual({ packaged: false })
+    // A stamp written without a vm dir (a local package.sh run): unpinned.
+    const unpinned = await packagedLayout(JSON.stringify({ version: release }))
+    expect(readStamp(unpinned.lib)).toMatchObject({
+      packaged: true,
+      release,
+      pins: undefined,
+    })
+  })
+
+  test('a damaged stamp fails closed: it pins nothing, says why, and keeps its mirab-vz', async () => {
+    const cases: [string, string, RegExp][] = [
+      ['empty', '', /is malformed/],
+      ['truncated', stamp.slice(0, 40), /is malformed/],
+      ['not an object', '[]', /is malformed/],
+      ['no version', JSON.stringify({ vm_manifest: {} }), /is malformed/],
+      [
+        'bad pins',
+        JSON.stringify({ version: release, vm_manifest: { [release]: 'x' } }),
+        /is malformed/,
+      ],
+    ]
+    for (const [, text, why] of cases) {
+      const { lib } = await packagedLayout(text)
+      const got = readStamp(lib)
+      expect(got.packaged).toBe(true)
+      expect(got.pins).toEqual({})
+      expect(got.damaged).toMatch(why)
+      expect(got.bundledVz).toBe(join(lib, '..', 'libexec', 'mirab-vz'))
+    }
+    if (process.getuid?.() !== 0) {
+      const { lib } = await packagedLayout(stamp)
+      await chmod(join(lib, 'release.json'), 0o000)
+      expect(readStamp(lib)).toMatchObject({
+        packaged: true,
+        pins: {},
+        damaged: expect.stringMatching(/can't be read/),
+      })
+      await chmod(join(lib, 'release.json'), 0o644)
+    }
+  })
+
+  test('a packaged mirab with a damaged stamp refuses every VM image, and says why', async () => {
+    const { lib } = await packagedLayout(stamp.slice(0, 40))
+    const r = run([
+      '-e',
+      `const m = await import(${JSON.stringify(join(lib, 'src/isolation/image.ts'))})
+       try {
+         await m.ensureVmImage({ configDir: process.argv[1], base: 'http://127.0.0.1:9', platform: 'linux-x64' })
+         console.log('accepted')
+       } catch (e) { console.log(e.constructor.name + ': ' + e.message) }`,
+      await configDir(),
+    ])
+    expect(r.out).toMatch(
+      /VmImageError: refusing the VM image for mirab .*: this mirab's release stamp is damaged \(.*release\.json is malformed/,
+    )
+  })
+
+  test('a pinned mirab never takes an installed image it has no pin for', async () => {
+    // What a mirab from before pins installed: a record with no manifest.
+    const tag = '9.7.3-canary-abc1234'
+    await publish(tag, undefined, { version: tag })
+    const dir = await configDir()
+    await ensureVmImage({
+      configDir: dir,
+      base,
+      platform,
+      version: tag,
+      pins: null,
+      bundledVz: null,
+    })
+    const record = JSON.parse(await readFile(vmImagePaths(dir).record, 'utf8'))
+    delete record.manifest
+    await writeFile(vmImagePaths(dir).record, JSON.stringify(record))
+    const unpinned = { pins: null, bundledVz: null }
+    expect(releaseImageInstalled(dir, tag, platform, unpinned)).toBe(true)
+    for (const pins of [{}, { 'another-release': 'c'.repeat(64) }] as Record<
+      string,
+      string
+    >[])
+      expect(
+        releaseImageInstalled(dir, tag, platform, { pins, bundledVz: null }),
+      ).toBe(false)
+    requests = []
+    await expect(
+      ensureVmImage({
+        configDir: dir,
+        base,
+        platform,
+        version: tag,
+        pins: {},
+        bundledVz: null,
+      }),
+    ).rejects.toThrow(/pins the VM manifest of no release only/)
+    expect(requests).toEqual([])
   })
 })

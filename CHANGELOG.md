@@ -62,14 +62,20 @@ opens the next section.
   `image_unavailable`) before any file is downloaded, so pinning the archive
   by sha256 now pins the guest image and helper it fetches too. Both the
   canary's manifest and the stable one its promotion writes are pinned.
-  `vm/image.json` records the manifest's sha256 (`manifest`); an image
-  installed from another manifest is fetched again. A checkout, the npm
-  library and an unpinned `scripts/package.sh` build trust the manifest as
-  before and log that it is not pinned. Release side: a `vm-manifest` job
+  `vm/image.json` records the manifest's sha256 (`manifest`); a pinned
+  mirab takes no installed image but one from the manifest it pins. A
+  checkout, the npm library and an unpinned `scripts/package.sh` build
+  (no `lib/release.json`, or one without `vm_manifest`) trust the manifest as
+  before and log that it is not pinned; a `lib/release.json` that exists but
+  is empty, cut short, unreadable or malformed refuses every VM image
+  (`readStamp`, `VM_STAMP_DAMAGED`). Release side: a `vm-manifest` job
   writes the manifest before packaging; `publish` refuses a manifest that
   differs from the packaged one or an archive that pins nothing, and
-  `promote` checks the archives pinned the stable manifest
-  (`scripts/vm-release.ts pins | bundle-vz | check-pins`).
+  `promote` writes the stable manifest with the canary commit's own code and
+  checks the archives pinned it (`scripts/vm-release.ts pins | bundle-vz |
+  check-pins`). `publish` refuses to replace a version's published VM
+  manifest with other bytes. The release smoke imports the shipped
+  `image.ts` with the archive's Bun (`scripts/check-packaged.ts`).
 - **`mirab-vz` ships in the macOS archives** (`mirab-darwin-x64.tar.gz`,
   `mirab-darwin-arm64.tar.gz`: `mirab-darwin-<arch>/libexec/mirab-vz`),
   the manifest's helper, checked against it when packaged. An app embedding

@@ -79,12 +79,18 @@ jobs:
           if git cat-file -e "${commit}:guest-agent/components.json" 2>/dev/null; then
             has_components="true"
           fi
+          # Canaries packaged since the archives pin the VM manifest.
+          has_pins="false"
+          if git grep -q vm_manifest "${commit}" -- scripts/package.sh; then
+            has_pins="true"
+          fi
           {
             echo "canary=${CANARY}"
             echo "canary_dir=${CANARY#v}"
             echo "v=${V}"
             echo "commit=${commit}"
             echo "has_components=${has_components}"
+            echo "has_pins=${has_pins}"
           } >> "$GITHUB_OUTPUT"
       # Before anything is copied: the release notes are the X.Y.Z section of
       # CHANGELOG.md at the canary's commit. No section, or an empty one, and
@@ -123,11 +129,20 @@ jobs:
             --endpoint-url="${R2_ENDPOINT}"
           # The same image bytes, checked against the canary's manifest, which
           # then names X.Y.Z (src/isolation/image.ts refuses another version's).
-          bun scripts/vm-release.ts promote "stable/${V}/vm" "$V"
+          # The stable manifest is written by the canary's own code (its
+          # vm-release.ts, schema and serializer), the code that computed the
+          # pin its archives carry: a later change on main to the manifest's
+          # shape can't make an older canary unpromotable.
+          git worktree add --detach "$RUNNER_TEMP/canary-src" "${{ steps.validate.outputs.commit }}"
+          (cd "$RUNNER_TEMP/canary-src" && bun install --frozen-lockfile --ignore-scripts)
+          bun "$RUNNER_TEMP/canary-src/scripts/vm-release.ts" promote "$PWD/stable/${V}/vm" "$V"
           # The archives (the canary's bytes) pinned, at canary time, the sha256 of
           # the stable manifest this promotion writes; a different one stops it here.
-          # Archives packaged before pins carry none and pass.
-          bun scripts/vm-release.ts check-pins "stable/${V}" "$V"
+          # Required when the canary's commit packages pins; only older canaries,
+          # whose archives all carry none, pass without.
+          require=""
+          if [ "${{ steps.validate.outputs.has_pins }}" = "true" ]; then require=--require; fi
+          bun scripts/vm-release.ts check-pins "stable/${V}" "$V" $require
           python3 - "stable/${V}/release.json" "$V" "${{ steps.validate.outputs.canary }}" <<'PY'
           import hashlib, json, os, sys
           path, v, canary = sys.argv[1:4]

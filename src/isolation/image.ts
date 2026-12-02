@@ -53,59 +53,73 @@ import { GUEST_PROTOCOL } from './session'
 export const RELEASES = 'https://mirab-releases.addis.gg'
 export const MIRAB_VERSION: string = pkg.version
 
-/** lib/release.json in a packaged mirab (scripts/package.sh); a checkout or
- *  the npm library has none. Undefined where this module runs bundled under
- *  Node (the spawn worker), which has no `import.meta.dir`. */
-const STAMP_PATH: string | undefined = (() => {
-  try {
-    return join(import.meta.dir, '..', '..', 'release.json')
-  } catch {
-    return undefined
-  }
-})()
-const STAMP: Record<string, unknown> | undefined = (() => {
-  if (!STAMP_PATH) return undefined
-  try {
-    const stamped = JSON.parse(readFileSync(STAMP_PATH, 'utf8'))
-    return stamped && typeof stamped === 'object' && !Array.isArray(stamped)
-      ? stamped
-      : undefined
-  } catch {
-    return undefined
-  }
-})()
-
-/** The release this copy of mirab was installed from (`0.1.0-canary-abc1234`):
- *  the release workflow stamps release.json into what it ships. From a
- *  checkout there is none, and the package version stands in. */
-export const MIRAB_RELEASE: string =
-  typeof STAMP?.version === 'string' ? STAMP.version : pkg.version
-
 /** The sha256 of each `<release>/vm/manifest.json` this copy of mirab
  *  accepts, by release: the canary's and the stable one its promotion writes
  *  (scripts/vm-release.ts `pins`). */
 export type VmManifestPins = Readonly<Record<string, string>>
 
-/** What the release stamped into lib/release.json (`vm_manifest`), so the
- *  archive Ava pins by sha256 also vouches for the VM manifest it fetches.
- *  Undefined for a build with no stamp (a checkout, the npm library, a local
- *  scripts/package.sh run): those trust the manifest as fetched. A stamp
- *  whose pins are malformed pins nothing, so every manifest is refused. */
-export const VM_MANIFEST_PINS: VmManifestPins | undefined = (() => {
-  if (!STAMP || !('vm_manifest' in STAMP)) return undefined
-  const parsed = z
-    .record(z.string(), z.string().regex(/^[0-9a-f]{64}$/))
-    .safeParse(STAMP.vm_manifest)
-  return parsed.success ? parsed.data : {}
-})()
+/** What a mirab's `lib/` says about how it was released. */
+export interface ReleaseStamp {
+  /** lib/release.json exists: this is a packaged mirab (scripts/package.sh). */
+  packaged: boolean
+  /** The release it was packaged as; undefined unpackaged or damaged. */
+  release?: string
+  /** `vm_manifest`: undefined for no pins (unpackaged, or a stamp written
+   *  without a vm dir); `{}`, refusing every manifest, when the stamp is damaged. */
+  pins?: VmManifestPins
+  /** Why the stamp can't be trusted: it exists but can't be read or parsed. */
+  damaged?: string
+  /** `<lib>/../libexec/mirab-vz` when packaged and executable. */
+  bundledVz?: string
+}
 
-/** The mirab-vz shipped in a packaged mirab for macOS (scripts/package.sh:
- *  `libexec/mirab-vz`, next to Bun), which the app embedding mirab signs
- *  with its own identity. Undefined outside a packaged mirab, or where there
- *  is none (Linux). */
-export function bundledVz(): string | undefined {
-  if (!STAMP || !STAMP_PATH) return undefined
-  const path = join(STAMP_PATH, '..', '..', 'libexec', 'mirab-vz')
+const stampSchema = z.object({
+  version: z.string().min(1),
+  vm_manifest: z
+    .record(z.string(), z.string().regex(/^[0-9a-f]{64}$/))
+    .optional(),
+})
+
+/** Read `<lib>/release.json`, the stamp scripts/package.sh writes. Only a
+ *  missing file means "not packaged" (a checkout, the npm library). A stamp
+ *  that exists but is empty, cut short, unreadable or malformed fails
+ *  closed: it pins nothing, so every VM manifest is refused, and says why. */
+export function readStamp(lib: string | undefined): ReleaseStamp {
+  if (!lib) return { packaged: false }
+  const path = join(lib, 'release.json')
+  let text: string
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT')
+      return { packaged: false }
+    return damaged(lib, `${path} can't be read: ${(e as Error).message}`)
+  }
+  let parsed: z.infer<typeof stampSchema>
+  try {
+    parsed = stampSchema.parse(JSON.parse(text))
+  } catch (e) {
+    return damaged(
+      lib,
+      `${path} is malformed: ${(e as Error).message.split('\n')[0]}`,
+    )
+  }
+  return {
+    packaged: true,
+    release: parsed.version,
+    pins: parsed.vm_manifest,
+    bundledVz: executable(join(lib, '..', 'libexec', 'mirab-vz')),
+  }
+}
+
+const damaged = (lib: string, why: string): ReleaseStamp => ({
+  packaged: true,
+  pins: {},
+  damaged: why,
+  bundledVz: executable(join(lib, '..', 'libexec', 'mirab-vz')),
+})
+
+const executable = (path: string) => {
   try {
     accessSync(path, constants.X_OK)
     return path
@@ -113,6 +127,39 @@ export function bundledVz(): string | undefined {
     return undefined
   }
 }
+
+/** This copy's stamp. No `lib` where this module runs bundled under Node
+ *  (the spawn worker), which has no `import.meta.dir` and no VM code. */
+const STAMP: ReleaseStamp = readStamp(
+  (() => {
+    try {
+      return join(import.meta.dir, '..', '..')
+    } catch {
+      return undefined
+    }
+  })(),
+)
+
+/** The release this copy of mirab was installed from (`0.1.0-canary-abc1234`):
+ *  the release workflow stamps release.json into what it ships. From a
+ *  checkout there is none, and the package version stands in. */
+export const MIRAB_RELEASE: string = STAMP.release ?? pkg.version
+
+/** What the release stamped into lib/release.json (`vm_manifest`), so the
+ *  archive Ava pins by sha256 also vouches for the VM manifest it fetches.
+ *  Undefined for a build with no stamp (a checkout, the npm library, a local
+ *  scripts/package.sh run): those trust the manifest as fetched. A damaged
+ *  stamp pins nothing, so every manifest is refused (VM_STAMP_DAMAGED). */
+export const VM_MANIFEST_PINS: VmManifestPins | undefined = STAMP.pins
+
+/** Why this copy's lib/release.json can't be trusted, if it can't. */
+export const VM_STAMP_DAMAGED: string | undefined = STAMP.damaged
+
+/** The mirab-vz shipped in a packaged mirab for macOS (scripts/package.sh:
+ *  `libexec/mirab-vz`, next to Bun), which the app embedding mirab signs
+ *  with its own identity. Undefined outside a packaged mirab, or where there
+ *  is none (Linux). */
+export const bundledVz = (): string | undefined => STAMP.bundledVz
 
 /** The vz helper `vm` runs when isolation.json names none: the one shipped
  *  with mirab, else the published one in <config dir>/vm when it was
@@ -273,7 +320,10 @@ export function releaseImageInstalled(
   )
     return false
   const { pins, bundled } = trustOf(trust)
-  if (pins && record.manifest !== pins[version]) return false
+  // A pinned mirab trusts only an image from the manifest it pins: none for
+  // a release it has no pin for, and none from before pins (no `manifest`).
+  if (pins && (!pins[version] || record.manifest !== pins[version]))
+    return false
   const paths = vmImagePaths(configDir)
   return requiredRoles(platform, bundled).every((role) => {
     try {
@@ -711,7 +761,9 @@ async function fetchAndInstall(
   // A pinned mirab fetches no manifest it has no pin for.
   if (pins && !pin)
     throw new VmImageError(
-      `refusing the VM image for mirab ${version}: this mirab pins the VM manifest of ${Object.keys(pins).join(', ') || 'no release'} only`,
+      Object.keys(pins).length === 0 && VM_STAMP_DAMAGED
+        ? `refusing the VM image for mirab ${version}: this mirab's release stamp is damaged (${VM_STAMP_DAMAGED}), so it pins no VM manifest; reinstall mirab`
+        : `refusing the VM image for mirab ${version}: this mirab pins the VM manifest of ${Object.keys(pins).join(', ') || 'no release'} only`,
     )
   const offline = (why: string) =>
     new VmImageError(

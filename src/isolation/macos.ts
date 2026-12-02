@@ -124,6 +124,8 @@ export interface PullOptions {
   /** The helper and agent; tests and checkouts point elsewhere. */
   helper?: string
   agent?: string
+  /** The mirab-vz shipped with mirab (default: bundledVz(); null: none). */
+  bundledVz?: string | null
   /** `<os>-<arch>` of this machine (tests pretend). */
   host?: string
   /** Live progress of the long steps (the CLI draws it as one line on a
@@ -160,7 +162,11 @@ async function releaseTools(o: PullOptions) {
   // The helper shipped with mirab is the embedding app's to sign (its bytes
   // change when it is signed), and the archive it came in is pinned: it is
   // never checked against the image record, which doesn't list it.
-  const bundled = o.helper ? undefined : bundledVz()
+  const bundled = o.helper
+    ? undefined
+    : o.bundledVz === undefined
+      ? bundledVz()
+      : (o.bundledVz ?? undefined)
   const helper = o.helper ?? bundled ?? paths.vz
   const agent = o.agent ?? paths.agent
   for (const [what, path] of [

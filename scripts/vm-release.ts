@@ -170,6 +170,7 @@ export async function bundleVz(dir: string, platform: VmPlatform, to: string) {
   const got = await digest(join(dir, want.file))
   if (
     got.sha256 !== want.sha256 ||
+    got.size !== want.size ||
     got.unpacked.sha256 !== want.unpacked.sha256 ||
     got.unpacked.size !== want.unpacked.size
   )
@@ -200,9 +201,9 @@ function stampIn(archive: string) {
 }
 
 /** Every mirab-<platform>.tar.gz in `dir` pins `<dir>/vm/manifest.json` for
- *  `version`. An archive with no pins (packaged before pins) passes unless
- *  `require`; one with pins that leave out `version` or name another sha256
- *  never does. */
+ *  `version`. A release whose archives all carry no pins (packaged before
+ *  pins) passes unless `require`; one where only some pin, or one whose pins
+ *  leave out `version` or name another sha256, never does. */
 export async function checkArchivePins(
   dir: string,
   version: string,
@@ -213,11 +214,16 @@ export async function checkArchivePins(
     /^mirab-.+\.tar\.gz$/.test(n),
   )
   if (archives.length === 0) throw new Error(`no mirab archives in ${dir}`)
+  const stamps = archives
+    .sort()
+    .map((name) => ({ name, pins: stampIn(join(dir, name)).vm_manifest }))
+  // One release is packaged once: all its archives pin, or none do.
+  const unpinned = stamps.filter((s) => !s.pins).map((s) => s.name)
+  if (unpinned.length > 0 && (require || unpinned.length < stamps.length))
+    throw new Error(`${unpinned.join(', ')} pins no VM manifest`)
   const lines: string[] = []
-  for (const name of archives.sort()) {
-    const pins = stampIn(join(dir, name)).vm_manifest
+  for (const { name, pins } of stamps) {
     if (!pins) {
-      if (require) throw new Error(`${name} pins no VM manifest`)
       lines.push(`${name}: pins no VM manifest (packaged before pins)`)
       continue
     }

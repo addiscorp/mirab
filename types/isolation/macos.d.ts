@@ -43,6 +43,8 @@ export interface PullOptions {
     /** The helper and agent; tests and checkouts point elsewhere. */
     helper?: string;
     agent?: string;
+    /** The mirab-vz shipped with mirab (default: bundledVz(); null: none). */
+    bundledVz?: string | null;
     /** `<os>-<arch>` of this machine (tests pretend). */
     host?: string;
     /** Live progress of the long steps (the CLI draws it as one line on a

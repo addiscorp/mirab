@@ -130,22 +130,37 @@ changes only the manifest's `version`, so those bytes are known when the
 canary is packaged; `scripts/vm-release.ts pins`). A packaged mirab refuses a
 manifest whose sha256 isn't the pin for its release, and a release it has no
 pin for, before it downloads any file (`VmImageError`, nothing installed);
-`vm/image.json` records the manifest's sha256, and an image installed from
-another manifest is fetched again. Whoever pins the archive (an app that
+`vm/image.json` records the manifest's sha256, and a pinned mirab takes no
+installed image but one from the manifest it pins (not one an older,
+unpinned mirab installed, and none for a release it has no pin for). Whoever pins the archive (an app that
 ships mirab, by its sha256) so pins the kernel, rootfs and agent too, and the
 bucket can't swap them.
 
 A checkout, the npm library, or a local `scripts/package.sh` run without a
 vm dir has no pins: it trusts the manifest as fetched, as before, and says
-so in its log (`... is not pinned ...`).
+so in its log (`... is not pinned ...`). Only a *missing* `lib/release.json`
+means that. One that is empty, cut short, unreadable or malformed pins
+nothing: every VM image is refused with "this mirab's release stamp is
+damaged (…); reinstall mirab" (`readStamp`, `VM_STAMP_DAMAGED`). The release
+smoke job imports the shipped `image.ts` with the archive's own Bun and checks
+it reads its pin and its `mirab-vz` (`scripts/check-packaged.ts`); a unit
+test does the same over a packaged layout.
 
 The release orders its jobs for this (`.github/workflows/release.yml`):
 `images` and `vz` build the files, `vm-manifest` writes the manifest once,
 `package` stamps its sha256 into each archive, and `publish` writes the
 manifest again from the same files, refuses bytes that differ from the
 staged ones, and refuses any archive that doesn't pin them
-(`vm-release.ts check-pins --require`). `promote.yml` checks the archives
-pinned the stable manifest it wrote.
+(`vm-release.ts check-pins --require`). `publish` also refuses to replace a
+`<version>/vm/manifest.json` that is already on the bucket with other bytes:
+shipped archives pin it for good, so a canary that published once is never
+re-published with other images (cut a new canary), and a canary directory,
+promoted or not, is never deleted. `promote.yml` writes the stable manifest
+with the canary commit's own `vm-release.ts` (a worktree at that commit), the
+code that computed the pin, so a later change on main to the manifest's
+shape can't make it unpromotable; it then checks the archives pinned what it
+wrote, `--require`d whenever the canary's `scripts/package.sh` stamps pins.
+Within a release the archives all pin, or (before pins) none do.
 
 ### mirab-vz ships with mirab on a Mac
 
