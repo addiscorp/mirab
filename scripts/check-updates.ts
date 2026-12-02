@@ -6,9 +6,14 @@
 //                                [--cache <path>] [--write-proposal <path>]
 //                                [--check-pr-state <path>] [--save-cache-if-noop] [--json]
 //
-// Write phase (propose job, GitHub App token):
-//   bun scripts/check-updates.ts --apply-proposal <path> [--inventory <path>]
-//                                [--cache <path>] [--updater-bot <login>] [--json]
+// Relock phase (relock job, no write token, the proposal's Bun):
+//   bun scripts/check-updates.ts --prepare-locks <proposal> --open-prs <path>
+//                                --out <path>
+//
+// Write phase (propose job, GitHub App token, the Bun pinned on main):
+//   bun scripts/check-updates.ts --apply-proposal <path> [--locks <path>]
+//                                [--inventory <path>] [--cache <path>]
+//                                [--updater-bot <login>] [--json]
 //
 // Combined local mode:
 //   bun scripts/check-updates.ts --lane hourly|daily [--cache <path>] [--write | --open-pr] [--json]
@@ -18,6 +23,7 @@
 // identifying itself as `mirab-updater (+https://github.com/addiscorp/mirab)`.
 // Never publishes or merges; at most opens or updates ONE PR per lane.
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   appendFileSync,
   existsSync,
@@ -1525,8 +1531,8 @@ export type Relock = (dir: string) => void
 
 export const bunRelock: Relock = (dir) => {
   // The Bun running this script: the pinned Bun the PR leaves in the
-  // inventory (the propose workflows set it up from the proposal), the same
-  // one that installs the lockfile in the image. Its registry requests carry
+  // inventory (the relock job sets it up from the proposal, with no write
+  // token), the same one that installs the lockfile in the image. Its registry requests carry
   // Bun's own User-Agent (Bun/<version>): Bun has no setting for it.
   const r = spawnSync(
     process.execPath,
@@ -1629,6 +1635,99 @@ export function relockTools(
     files,
     changes,
   }
+}
+
+/**
+ * Lockfiles made ahead of the propose job, by the relock job: the Bun a
+ * proposal moves to is a release nobody has reviewed yet, so it runs only
+ * where no write token is (the relock job), never in the job holding the
+ * updater App's token. `locks` maps the sha256 of each package.json relocked
+ * to the bun.lock written for it; `bun` is the Bun that wrote them.
+ */
+export const preparedLocksSchema = z.object({
+  bun: z.string().regex(PLAIN_SEMVER_RE),
+  locks: z.record(z.string().regex(/^[0-9a-f]{64}$/), z.string()),
+})
+export type PreparedLocks = z.infer<typeof preparedLocksSchema>
+
+function sha256Hex(data: string | Buffer): string {
+  return createHash('sha256').update(data).digest('hex')
+}
+
+/** Wraps `relock`, recording each lockfile it writes under its package.json. */
+export function recordingRelock(
+  relock: Relock,
+  into: PreparedLocks['locks'],
+): Relock {
+  return (dir) => {
+    relock(dir)
+    into[sha256Hex(readFileSync(join(dir, 'package.json')))] = readFileSync(
+      join(dir, 'bun.lock'),
+      'utf8',
+    )
+  }
+}
+
+/** A relock that runs no Bun: it writes the lockfile the relock job made for
+ *  this exact package.json, and refuses one it did not make. relockTools still
+ *  checks the package set of what it gets. */
+export function preparedRelock(prepared: PreparedLocks): Relock {
+  return (dir) => {
+    const key = sha256Hex(readFileSync(join(dir, 'package.json')))
+    const lock = prepared.locks[key]
+    if (lock === undefined) {
+      throw new UpstreamError(
+        `the relock job made no lockfile for this package.json (sha256 ${key}); the lane changed between the two jobs, the next run retries`,
+      )
+    }
+    writeFileSync(join(dir, 'bun.lock'), lock)
+  }
+}
+
+/**
+ * The inventories the propose job may end up committing for `proposal`: the
+ * proposal on main, and, with an open lane PR, its pending updates on main
+ * with and without the proposal (syncUpdatePr combines them the same way).
+ * Filtering against the other lane or a rejected PR only drops updates, which
+ * leaves each remaining tool's package.json one of these.
+ */
+export function lockTargets(
+  main: GuestComponents,
+  proposal: CheckSummary,
+  lanePr?: { mergeBase: GuestComponents; head: GuestComponents },
+): GuestComponents[] {
+  const fresh = filterUpdatesAgainstMain(main, proposal.updates)
+  const targets = [applyUpdates(main, fresh)]
+  if (lanePr) {
+    const pending = diffComponents(lanePr.mergeBase, lanePr.head)
+    targets.push(
+      applyUpdates(main, combinePendingAndNewUpdates(main, pending, fresh)),
+      applyUpdates(main, combinePendingAndNewUpdates(main, pending, [])),
+    )
+  }
+  return targets
+}
+
+/**
+ * The relock job: relock each target's tools the way syncUpdatePr would, with
+ * the Bun running this (the proposal's), and record the lockfiles. A target
+ * pinning another Bun is skipped: its relock needs that Bun.
+ */
+export function prepareLocks(
+  root: string,
+  main: GuestComponents,
+  targets: GuestComponents[],
+  readFile: (path: string) => string,
+  relock: Relock = bunRelock,
+  bun: string = process.versions.bun,
+): PreparedLocks {
+  const locks: PreparedLocks['locks'] = {}
+  const recording = recordingRelock(relock, locks)
+  for (const target of targets) {
+    if (target.components.find((c) => c.id === 'bun')?.version !== bun) continue
+    relockTools(root, main, target, readFile, recording, bun)
+  }
+  return preparedLocksSchema.parse({ bun, locks })
 }
 
 /** The PR body's account of each regenerated lockfile. */
@@ -2558,15 +2657,77 @@ if (import.meta.main) {
     process.env.UPDATER_BOT_LOGIN ??
     DEFAULT_UPDATER_BOT_LOGIN
 
+  const prepareLocksPath = arg('--prepare-locks')
+  if (prepareLocksPath) {
+    // The relock job: no write token, the proposal's Bun. Reads the refs the
+    // checkout fetched (fetch-depth 0) and the open PRs a token-holding step
+    // listed, so nothing here needs a token.
+    const root = resolve(import.meta.dir, '..')
+    const proposal = parseCheckSummary(
+      JSON.parse(readFileSync(resolve(prepareLocksPath), 'utf8')),
+    )
+    const openPrsPath = arg('--open-prs')
+    const out = arg('--out')
+    if (!openPrsPath || !out) {
+      console.error(
+        'usage: check-updates.ts --prepare-locks <proposal> --open-prs <path> --out <path>',
+      )
+      process.exit(1)
+    }
+    const openPrs = JSON.parse(
+      readFileSync(resolve(openPrsPath), 'utf8'),
+    ) as OpenPrInfo[]
+    const main = readInventoryAtRef(root, 'origin/main')
+    const existing = findLanePr(openPrs, proposal.lane)
+    let lanePr:
+      { mergeBase: GuestComponents; head: GuestComponents } | undefined
+    if (existing) {
+      const ref = `origin/${existing.headRefName}`
+      const mergeBase = tryRunCmd(
+        ['git', 'merge-base', 'origin/main', ref],
+        root,
+      )
+      lanePr = {
+        mergeBase: mergeBase ? readInventoryAtRef(root, mergeBase) : main,
+        head: readInventoryAtRef(root, ref),
+      }
+    }
+    const prepared = prepareLocks(
+      root,
+      main,
+      lockTargets(main, proposal, lanePr),
+      (path) => runCmdRaw(['git', 'show', `origin/main:${path}`], root),
+    )
+    mkdirSync(dirname(resolve(out)), { recursive: true })
+    writeFileSync(resolve(out), JSON.stringify(prepared, null, 2) + '\n')
+    console.log(
+      `relocked with Bun ${prepared.bun}: ${Object.keys(prepared.locks).length} lockfile(s)`,
+    )
+    process.exit(0)
+  }
+
   if (applyProposalPath) {
     const proposal = parseCheckSummary(
       JSON.parse(readFileSync(resolve(applyProposalPath), 'utf8')),
     )
+    // With --locks (the workflows), no Bun is run here: the lockfiles come
+    // from the relock job. Without it (local use), the Bun running this.
+    const locksPath = arg('--locks')
+    const prepared = locksPath
+      ? preparedLocksSchema.parse(
+          JSON.parse(readFileSync(resolve(locksPath), 'utf8')),
+        )
+      : undefined
     const prResult = syncUpdatePr(
       resolve(import.meta.dir, '..'),
       inventoryPath,
       proposal,
-      { updaterBotLogin },
+      {
+        updaterBotLogin,
+        ...(prepared
+          ? { relock: preparedRelock(prepared), bunVersion: prepared.bun }
+          : {}),
+      },
     )
     // Store ETags for updated components ONLY after push + PR succeeded, NEVER on a failed/blocked run,
     // and NEVER for updates skipped as cross-lane duplicates.
@@ -2593,7 +2754,7 @@ if (import.meta.main) {
   const lane = arg('--lane')
   if (lane !== 'hourly' && lane !== 'daily') {
     console.error(
-      'usage: check-updates.ts --lane hourly|daily [--inventory <path>] [--cache <path>] [--write-proposal <path>] [--check-pr-state <path>] [--save-cache-if-noop] [--write] [--open-pr] [--updater-bot <login>] [--json] | --apply-proposal <path> [--cache <path>] [--updater-bot <login>]',
+      'usage: check-updates.ts --lane hourly|daily [--inventory <path>] [--cache <path>] [--write-proposal <path>] [--check-pr-state <path>] [--save-cache-if-noop] [--write] [--open-pr] [--updater-bot <login>] [--json] | --prepare-locks <proposal> --open-prs <path> --out <path> | --apply-proposal <path> [--locks <path>] [--cache <path>] [--updater-bot <login>]',
     )
     process.exit(1)
   }

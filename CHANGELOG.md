@@ -206,6 +206,17 @@ opens the next section.
 
 ### Fixed
 
+- **The update checks run on their schedules, and a proposed Bun never runs
+  next to the updater's token** (`.github/workflows/check-updates-hourly.yml`,
+  `.github/workflows/check-updates-daily.yml`, `scripts/check-updates.ts`;
+  APS 29 §6, Sami 2 Dec). Hourly at minute 0 for the hourly lane, daily at
+  09:00 UTC (02:00 MST) for everything; the `mirab-updater` App opens the
+  PRs. A lockfile is relocked with the Bun the PR pins, which may be a new,
+  unreviewed release: that now happens in its own `relock` job, with no
+  write token and no Bun cache saved, through `--prepare-locks`. The
+  `propose` job, holding the App token, runs the Bun pinned on main and
+  commits the relock job's lockfiles (`--apply-proposal … --locks`), each
+  matched to its exact package.json by sha256 and checked as before.
 - **Guest update checker lanes (`scripts/check-updates.ts`, `.github/workflows/check-updates-hourly.yml`, `.github/workflows/check-updates-daily.yml`)**: enforced one owner per component across hourly and daily lanes (any component touched by the other lane's open PR is covered at any version, omitted from saved ETag caches, and serialized via a shared `propose` concurrency group); automatically refreshed behind-`main` lane PRs when `main` changes `CHANGELOG.md` or `guest-agent/components.json` even with no new upstream updates; skipped `propose` when no actionable updates or refreshes are needed; prevented downgrades and equal-version proposals against `main`; suppressed reopening closed-unmerged (rejected) component versions until a newer release ships; reported and skipped broken other-lane branch schemas without halting the active lane; restricted updater commit matching to the configured App bot login (`mirab-updater[bot]` by default, configurable via `updater_bot_login` input / `MIRAB_UPDATER_BOT_LOGIN` var) and posted/updated a single blocked comment on the PR; preserved `CHANGELOG.md`'s trailing newline; fixed `propose` job `if:` conditions with `!cancelled()`; and added strict Zod validation of `proposal-*.json` in `--apply-proposal`.
 
 ### Upgrade notes

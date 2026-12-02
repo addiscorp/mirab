@@ -28,6 +28,9 @@ import {
   compareVersions,
   DEFAULT_UPDATER_BOT_LOGIN,
   evaluatePrState,
+  lockTargets,
+  prepareLocks,
+  preparedRelock,
   filterUpdatesCoveredByOtherLane,
   findLanePr,
   formatPrBody,
@@ -2604,6 +2607,8 @@ describe('workflow propose job condition and proposal schema validation', () => 
       .replaceAll('success()', String(implicitSuccess))
       .replaceAll('failure()', String(ctx.checkResult === 'failure'))
       .replaceAll('needs.check.result', JSON.stringify(ctx.checkResult))
+      // The relock job, when it ran: propose runs only after it succeeded.
+      .replaceAll('needs.relock.result', JSON.stringify('success'))
       .replaceAll(
         'needs.check.outputs.has_updates',
         JSON.stringify(ctx.hasUpdates ? 'true' : 'false'),
@@ -2619,10 +2624,15 @@ describe('workflow propose job condition and proposal schema validation', () => 
     '.github/workflows/check-updates-hourly.yml',
     '.github/workflows/check-updates-daily.yml',
   ]) {
-    test(`${file}: propose runs on updates or refresh (even on partial failure), skips when neither, configures updater bot login, and keeps schedule commented out`, () => {
+    test(`${file}: propose runs on updates or refresh (even on partial failure), skips when neither, configures updater bot login, and runs on its schedule`, () => {
       const text = readFileSync(join(ROOT, file), 'utf8')
-      // Schedule stays commented out until Sami's GitHub App is configured.
-      expect(text).not.toMatch(/^\s+schedule:/m)
+      // APS 29 §6 (Sami, 2 Dec): hourly at minute 0, daily at 09:00 UTC.
+      const wf = Bun.YAML.parse(text) as {
+        on: { schedule?: { cron: string }[] }
+      }
+      expect(wf.on.schedule).toEqual([
+        { cron: file.includes('hourly') ? '0 * * * *' : '0 9 * * *' },
+      ])
       // Configurable updater bot login defaulting to mirab-updater[bot].
       expect(text).toContain('updater_bot_login:')
       expect(text).toContain('vars.MIRAB_UPDATER_BOT_LOGIN')
@@ -2636,9 +2646,19 @@ describe('workflow propose job condition and proposal schema validation', () => 
       // so the 09:00 UTC overlap cannot race gh pr list / gh pr create.
       expect(proposeSection).toContain('group: check-updates-propose')
       expect(proposeSection).toContain('cancel-in-progress: false')
+      // relock and propose run on the same condition (propose also needs
+      // relock to have succeeded).
+      const relockSection = text.slice(
+        text.indexOf('\n  relock:'),
+        text.indexOf('\n  propose:'),
+      )
+      const relockIf = /^\s+if:\s*(.+)$/m.exec(relockSection)![1]!
       const m = /^\s+if:\s*(.+)$/m.exec(proposeSection)
       expect(m).not.toBeNull()
       const rawIf = m![1]!
+      expect(rawIf.replace(" && needs.relock.result == 'success'", '')).toBe(
+        relockIf,
+      )
 
       // Must explicitly use !cancelled() (a status check function) so GitHub
       // does not prepend implicit success() and skip propose when one source fails.
@@ -2699,6 +2719,71 @@ describe('workflow propose job condition and proposal schema validation', () => 
           needsRefresh: false,
         }),
       ).toBe(false)
+    })
+  }
+
+  type Step = {
+    name?: string
+    uses?: string
+    run?: string
+    env?: Record<string, string>
+    with?: Record<string, unknown>
+  }
+  type Job = {
+    needs?: string[]
+    if?: string
+    permissions?: Record<string, string>
+    steps: Step[]
+  }
+  for (const file of [
+    '.github/workflows/check-updates-hourly.yml',
+    '.github/workflows/check-updates-daily.yml',
+  ]) {
+    test(`${file}: the proposal's Bun runs only in the relock job, which holds no write token; propose runs main's Bun`, () => {
+      const lane = file.includes('hourly') ? 'hourly' : 'daily'
+      const wf = Bun.YAML.parse(readFileSync(join(ROOT, file), 'utf8')) as {
+        jobs: Record<string, Job>
+      }
+      const { relock, propose } = wf.jobs
+      const text = (j: Job) => JSON.stringify(j)
+      const setupBun = (j: Job) =>
+        j.steps.find((s) => s.uses?.startsWith('oven-sh/setup-bun@'))!
+      const bunVersionRun = (j: Job) =>
+        j.steps.find((s) => s.name?.startsWith('Read Bun version'))!.run!
+
+      // Relock: the proposal's Bun, no App token, no write permission, no
+      // credentials left in the checkout, no Bun cache saved for another job,
+      // and the read token only in the step that runs no Bun.
+      expect(relock).toBeDefined()
+      expect(bunVersionRun(relock!)).toContain(`proposal-${lane}.json`)
+      expect(setupBun(relock!).with?.['no-cache']).toBe(true)
+      expect(text(relock!)).not.toContain('MIRAB_UPDATER')
+      expect(text(relock!)).not.toContain('app-token')
+      expect(Object.values(relock!.permissions ?? {})).not.toContain('write')
+      expect(
+        relock!.steps.find((s) => s.uses?.startsWith('actions/checkout@'))!
+          .with?.['persist-credentials'],
+      ).toBe(false)
+      const withToken = relock!.steps.filter((s) =>
+        JSON.stringify(s).includes('secrets.'),
+      )
+      expect(withToken.map((s) => s.run)).toEqual([
+        expect.stringMatching(/^gh pr list /),
+      ])
+      expect(
+        relock!.steps.some((s) => s.run?.includes('--prepare-locks')),
+      ).toBe(true)
+
+      // Propose: after relock, main's Bun, and the relock job's lockfiles.
+      expect(propose!.needs).toEqual(['check', 'relock'])
+      expect(propose!.if).toContain("needs.relock.result == 'success'")
+      expect(bunVersionRun(propose!)).not.toContain('proposal')
+      expect(setupBun(propose!).with?.['bun-version']).toBe(
+        '${{ steps.bun-version.outputs.version }}',
+      )
+      expect(
+        propose!.steps.find((s) => s.run?.includes('--apply-proposal'))!.run,
+      ).toContain(`--locks .cache/locks-${lane}.json`)
     })
   }
 
@@ -3251,5 +3336,123 @@ describe('agent CLIs update by version and a regenerated lockfile', () => {
     expect(calls).toBe(0)
     expect(out.files).toEqual([])
     expect(out.inventory).toEqual(inv)
+  })
+
+  const codexTo = (v: string) => ({
+    id: 'codex',
+    name: 'Codex',
+    fromVersion: '0.173.0',
+    toVersion: v,
+    digestSource: 'lockfile' as const,
+    digestNotes: [],
+  })
+
+  test('the relock job makes the lockfile; the propose job commits exactly it and runs no Bun', () => {
+    const base = withRunningBun()
+    const next = applyUpdates(base, [codexTo(NEXT)])
+    // Relock job: the proposal's Bun (here, the one running the tests).
+    const prepared = prepareLocks(ROOT, base, [next], fromRoot, relock)
+    expect(prepared.bun).toBe(process.versions.bun)
+    const locks = Object.values(prepared.locks)
+    expect(locks).toHaveLength(1)
+
+    // Propose job: the lockfile comes from the relock job, byte for byte...
+    const out = relockTools(
+      ROOT,
+      base,
+      next,
+      fromRoot,
+      preparedRelock(prepared),
+      prepared.bun,
+    )
+    expect(out.files.map((f) => f.lock)).toEqual(locks)
+    // ...and is the one a relock with that Bun makes.
+    expect(out.files).toEqual(
+      relockTools(ROOT, base, next, fromRoot, relock).files,
+    )
+    // relockTools still checks what it is handed: a lockfile with another
+    // package in it is refused.
+    const key = Object.keys(prepared.locks)[0]!
+    const forged = {
+      ...prepared,
+      locks: {
+        [key]: prepared.locks[key]!.replace(
+          '"packages": {',
+          '"packages": {\n    "left-pad": ["left-pad@1.3.0", "", {}, "sha512-x"],',
+        ),
+      },
+    }
+    expect(() =>
+      relockTools(
+        ROOT,
+        base,
+        next,
+        fromRoot,
+        preparedRelock(forged),
+        forged.bun,
+      ),
+    ).toThrow(/left-pad/)
+    // A package.json the relock job made no lockfile for is refused.
+    expect(() =>
+      relockTools(
+        ROOT,
+        base,
+        next,
+        fromRoot,
+        preparedRelock({ bun: prepared.bun, locks: {} }),
+        prepared.bun,
+      ),
+    ).toThrow(/made no lockfile/)
+    // So is a lockfile from a Bun other than the one the PR pins.
+    expect(() =>
+      relockTools(
+        ROOT,
+        base,
+        next,
+        fromRoot,
+        preparedRelock({ ...prepared, bun: '1.0.0' }),
+        '1.0.0',
+      ),
+    ).toThrow(/needs the pinned Bun/)
+  })
+
+  test("the relock job relocks the lane PR's pending updates with the proposal, and skips a target pinning another Bun", () => {
+    const base = withRunningBun()
+    const proposal: CheckSummary = {
+      lane: 'hourly',
+      checked: ['codex'],
+      upToDate: [],
+      skippedLocal: [],
+      updates: [codexTo(NEXT)],
+      errors: [],
+      cache: {},
+      pendingCache: {},
+    }
+    // The open lane PR already moves codex to 0.176.0.
+    const head = applyUpdates(base, [codexTo('0.176.0')])
+    const targets = lockTargets(base, proposal, { mergeBase: base, head })
+    expect(targets.map((t) => getComponent(t, 'codex').version)).toEqual([
+      NEXT,
+      '0.176.0',
+      '0.176.0',
+    ])
+    expect(lockTargets(base, proposal)).toHaveLength(1)
+
+    let calls = 0
+    const otherBun = applyUpdates(base, [
+      {
+        id: 'bun',
+        name: 'Bun',
+        fromVersion: base.components.find((c) => c.id === 'bun')!.version,
+        toVersion: '99.0.0',
+        digestSource: 'upstream',
+        digestNotes: [],
+      },
+    ])
+    const prepared = prepareLocks(ROOT, base, [otherBun], fromRoot, () => {
+      calls++
+    })
+    expect(calls).toBe(0)
+    expect(prepared.locks).toEqual({})
   })
 })
