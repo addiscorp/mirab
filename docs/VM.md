@@ -210,7 +210,7 @@ It writes:
 | file | what |
 |---|---|
 | `vm/vmlinux` | mirab's kernel (version and sha256 pinned in `guest-agent/components.json`, built with `guest-agent/kernel-x86_64.config`, Landlock and seccomp filters for sandboxes in the guest): the same compile Intel Macs boot as `bzImage` under vz |
-| `vm/rootfs.ext4` | `guest-agent/rootfs.Dockerfile` (one recipe for every platform): Ubuntu 24.04 (pinned by OCI image digest) with bash, git, curl, python3, ripgrep, Node, Bun, Claude Code and Codex with `codex-code-mode-host`, the program Codex runs every tool call through (all pinned by sha256 in `guest-agent/components.json`; the host is two more assets of the `codex` entry, so it moves with Codex's version), plus the guest agent compiled from this checkout |
+| `vm/rootfs.ext4` | `guest-agent/rootfs.Dockerfile` (one recipe for every platform): Ubuntu 24.04 (pinned by OCI image digest) with bash, git, curl, python3, ripgrep, Node and Bun (pinned by sha256 in `guest-agent/components.json`), Claude Code and Codex (below), plus the guest agent compiled from this checkout |
 | `vm/image.json` | protocol, agent version, commit and sha256 of both files |
 
 and, if `isolation.json` has no `vm` block yet, adds `"vm": {}`. With no
@@ -219,6 +219,70 @@ If the block names other files, the script says so and leaves it alone.
 
 The mke2fs step uses a fixed UUID, hash seed and timestamp, so the same tree
 packs to the same bytes; apt packages still follow the Ubuntu mirror.
+
+### The agent CLIs
+
+Claude Code and Codex install the way their makers ship them: their own npm
+packages (`@anthropic-ai/claude-code`, `@openai/codex`), each with its
+launcher and its per-platform package (Codex's carries `codex`,
+`codex-code-mode-host`, `rg` and `bwrap` side by side). Nothing is copied out
+of a release archive by hand. Each tool is a small package directory,
+`guest-agent/tools/<name>/`: a `package.json` naming the exact version and a
+`bun.lock` pinning every package it pulls in, for every platform (os, cpu and
+libc), by the registry's sha512. The image build runs
+`bun install --frozen-lockfile --production --ignore-scripts` there into
+`/opt/tools/<name>` (one layer per tool):
+
+- `/usr/local/bin/claude` links to Claude Code's native binary (Bun links it
+  itself; the package's postinstall, which would copy it over a stub, never
+  runs);
+- `/usr/local/bin/codex` runs Codex's JS launcher with the image's Bun, which
+  execs the native `codex` (APS 29 §3: Bun, not Node).
+
+No install script runs, twice over: each `package.json` has
+`"trustedDependencies": []` (without the field, Bun would run the scripts of
+packages on its built-in list), and the install says `--ignore-scripts`.
+Neither CLI updates itself: `/etc/claude-code/managed-settings.json` sets
+`DISABLE_AUTOUPDATER=1` for every Claude Code session, and
+`/etc/codex/config.toml` sets `check_for_update_on_startup = false` (Codex
+reads it even with `--ignore-user-config`).
+
+`guest-agent/components.json` lists each tool's version and every package in
+its lockfile with its integrity. `bun scripts/guest-components.ts --check`
+refuses: a `package.json` without `trustedDependencies` or naming another
+version; a lockfile made for another `package.json`, without `libc` where one
+platform has two builds, or holding anything but the tool's package and the
+platform packages it names; an inventory list that differs from the
+lockfile; and a Dockerfile step that doesn't install from the lockfile this
+way. To update a tool, bump the version in its `package.json`, run
+`bun install --lockfile-only` there with the inventory's pinned Bun, and copy
+the lockfile's packages into its entry. `scripts/check-updates.ts` does all
+three for its update PRs, relocks every tool when the pinned Bun moves, and
+lists in the PR the packages a relock added or removed and those that declare
+install scripts.
+
+Every rootfs build (`scripts/build-vm-guest.sh`) then checks the image:
+
+- `--check-installed`: the packages under `/opt/tools/*/node_modules` are
+  exactly each lockfile's for this platform (a platform package that 404'd is
+  only a warning to Bun; a lockfile without `libc` installs the musl build
+  too);
+- `guest-agent/tools-check.sh`, with no network, as the runtime user: each
+  CLI's version, `claude doctor` and `codex doctor` (own build, no
+  self-update), then one real tool call each with Ava's flags against a
+  stand-in model API on 127.0.0.1. The stand-in asks for `cat nonce.txt`, a
+  fresh nonce comes back through Claude Code's Bash tool and through Codex's
+  exec tool in its code-mode host, and the stand-in reads it in the tool's
+  result. No account and no secret.
+
+The vm-linux CI job runs the same script inside a task VM. That is CI's
+check: no sign-in goes into CI. A real, signed-in task through each CLI runs
+only on a person's own machine, with their own sign-ins (Ava's opt-in live
+test).
+
+A release's `<version>/components.json` adds `ubuntu.installed`: every Ubuntu
+package in each architecture's image (`x64`, `arm64`) with its version, from
+`dpkg-query` at build (`scripts/build-vm-guest.sh` writes `dpkg.tsv`).
 
 ## macOS (`vz`)
 

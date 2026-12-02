@@ -2,7 +2,9 @@
 # Build the microVM guest without root on the host, entirely inside docker
 # (Colima on macOS), for the docker host's architecture:
 #   <out>/mirab-guest-agent   static musl guest agent (guest-agent/)
-#   <out>/rootfs.ext4         guest-agent/rootfs.Dockerfile as an ext4 image
+#   <out>/rootfs.ext4         guest-agent/rootfs.Dockerfile as an ext4 image, its agent
+#                             CLIs checked (guest-agent/tools-check.sh)
+#   <out>/dpkg.tsv            the rootfs's Ubuntu packages, `<package>\t<version>`
 #   <out>/Image               arm64: the vz guest kernel (guest-agent/kernel-arm64-vz.config)
 #   <out>/bzImage, vmlinux    x86_64: one kernel (guest-agent/kernel-x86_64.config),
 #                             bzImage for vz on Intel Macs, vmlinux for Firecracker
@@ -21,10 +23,14 @@ guest_env=$(bun "$here/scripts/guest-components.ts" --shell)
 eval "$guest_env"
 tag="mirab-guest-$$"
 src=''
+# The rootfs image is this run's own (another build may be running), and goes
+# once the ext4 is out.
+image=''
 cleanup() {
   docker rm -f "$tag-agent" "$tag-kernel" >/dev/null 2>&1 || true
+  [ -z "$image" ] || docker rmi -f "$image" >/dev/null 2>&1 || true
   [ -z "$src" ] || rm -rf "$src"
-  rm -f "$out/mirab-guest-agent.part" "$out/rootfs.ext4.part" "$out/Image.part" "$out/bzImage.part" "$out/vmlinux.part"
+  rm -f "$out/mirab-guest-agent.part" "$out/rootfs.ext4.part" "$out/dpkg.tsv.part" "$out/Image.part" "$out/bzImage.part" "$out/vmlinux.part"
 }
 trap cleanup EXIT INT TERM
 
@@ -66,7 +72,7 @@ build_rootfs_image() {
     [ -n "$arg" ] && set -- "$@" --build-arg "$arg"
   done
   IFS=$old_ifs
-  docker build -q "$@" -t mirab-vm-rootfs "$ctx" >/dev/null
+  docker build -q "$@" -t "$image" "$ctx" >/dev/null
 }
 
 if [ ! -s "$out/rootfs.ext4" ]; then
@@ -74,8 +80,51 @@ if [ ! -s "$out/rootfs.ext4" ]; then
   mkdir -p "$ctx"
   cp "$here/guest-agent/rootfs.Dockerfile" "$ctx/Dockerfile"
   cp "$here/guest-agent/init-mirab.sh" "$out/mirab-guest-agent" "$ctx/"
+  # Each agent CLI's package.json and bun.lock, and nothing else from its
+  # directory (a local node_modules stays out of the image).
+  bun "$here/scripts/guest-components.ts" --tools >"$ctx/tools.tsv"
+  while IFS='	' read -r id dir version; do
+    mkdir -p "$ctx/tools/$id"
+    cp "$here/$dir/package.json" "$here/$dir/bun.lock" "$ctx/tools/$id/"
+    eval "${id}_version=\$version"
+  done <"$ctx/tools.tsv"
+  image="$tag-rootfs"
   build_rootfs_image "$ctx"
-  cid=$(docker create mirab-vm-rootfs)
+  # Bun installed exactly each lockfile's packages for this platform: a
+  # platform package that 404'd is only a warning to Bun, and a lockfile
+  # without libc fields installs the musl build too.
+  case "$(docker info --format '{{.Architecture}}')" in
+    x86_64) tool_arch=x64 ;;
+    aarch64) tool_arch=arm64 ;;
+    *) echo "build-vm-guest: no agent CLIs for this architecture" >&2; exit 1 ;;
+  esac
+  docker run --rm --network none "$image" bun -e '
+    const fs = require("fs"); const out = {};
+    for (const id of fs.readdirSync("/opt/tools")) {
+      const nm = "/opt/tools/" + id + "/node_modules"; const list = [];
+      for (const e of fs.readdirSync(nm)) {
+        if (e.startsWith(".")) continue;
+        const names = e.startsWith("@") ? fs.readdirSync(nm + "/" + e).map((n) => e + "/" + n) : [e];
+        for (const n of names) {
+          const p = JSON.parse(fs.readFileSync(nm + "/" + n + "/package.json", "utf8"));
+          list.push({ name: n, package: p.name, version: p.version });
+        }
+      }
+      out[id] = list;
+    }
+    console.log(JSON.stringify(out));' >"$ctx/installed.json"
+  bun "$here/scripts/guest-components.ts" --check-installed "$tool_arch" "$ctx/installed.json"
+  # Each agent CLI makes a real tool call, offline, as the runtime user, with
+  # Ava's flags, against a stand-in model API (guest-agent/tools-check.sh,
+  # also run inside a VM by src/task.e2e.test.ts).
+  docker run --rm -i --network none --user 1000:1000 "$image" \
+    sh -s "$codex_version" "$claude_version" <"$here/guest-agent/tools-check.sh"
+  # Every Ubuntu package the image has, with its version, for the release's
+  # inventory (guest-components.ts --publish).
+  docker run --rm --network none "$image" \
+    dpkg-query -W -f='${Package}\t${Version}\n' >"$out/dpkg.tsv.part"
+  mv "$out/dpkg.tsv.part" "$out/dpkg.tsv"
+  cid=$(docker create "$image")
   # The filesystem goes in on stdin and the image comes out on stdout as a
   # sparse tar (GNU tar -S), so the mostly empty image stays sparse on the host.
   docker export "$cid" | docker run --rm -i alpine:3 sh -euc "
@@ -89,6 +138,8 @@ if [ ! -s "$out/rootfs.ext4" ]; then
       -E hash_seed=6b1d0b9e-3f1a-4c5e-9a57-67696c64766d,root_owner=0:0 -d /r -F /rootfs.ext4.part >&2
     tar -cSf - -C / rootfs.ext4.part" | tar -xSf - -C "$out"
   docker rm -f "$cid" >/dev/null
+  docker rmi "$image" >/dev/null
+  image=''
   mv "$out/rootfs.ext4.part" "$out/rootfs.ext4"
 fi
 ls -l "$out/rootfs.ext4"

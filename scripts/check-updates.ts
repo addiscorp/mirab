@@ -22,7 +22,9 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -31,6 +33,9 @@ import {
   DEFAULT_INVENTORY_PATH,
   guestComponentsSchema,
   loadGuestComponents,
+  checkLockedSet,
+  lockedPackages,
+  toolPackageJson,
   PEP440_FINAL_RE,
   PLAIN_SEMVER_RE,
   sha256MapSchema,
@@ -65,7 +70,9 @@ export const componentUpdateSchema = z.object({
   fromLabel: z.string().optional(),
   toLabel: z.string().optional(),
   sha256: sha256MapSchema.optional(),
-  digestSource: z.enum(['upstream', 'downloaded']),
+  /** `lockfile`: an agent CLI installed from its bun.lock; the write phase
+   *  regenerates that lockfile, and the registry's integrity is its digest. */
+  digestSource: z.enum(['upstream', 'downloaded', 'lockfile']),
   digestNotes: z.array(z.string()),
   /** Upstream check URL whose conditional-request validator corresponds to this update. */
   cacheUrl: z.string().url().optional(),
@@ -466,100 +473,6 @@ async function checkGitHubRelease(
   }
 }
 
-async function checkClaudeManifest(
-  c: GuestComponent,
-  cache: HttpCache,
-  seen: Set<string>,
-  fetchImpl: typeof fetch,
-  timeoutMs: number,
-  verifyDownloads?: boolean,
-): Promise<SingleCheckResult> {
-  if (c.upstream.type !== 'claude-manifest') return { update: null }
-  const base = c.upstream.baseUrl.replace(/\/$/, '')
-  const channelUrl = `${base}/${c.upstream.channel}`
-  const cond = await conditionalGet(
-    channelUrl,
-    cache,
-    seen,
-    fetchImpl,
-    timeoutMs,
-  )
-  const validator = cond.validator
-    ? { url: channelUrl, entry: cond.validator }
-    : undefined
-  if (cond.notModified || !cond.response) return { update: null }
-
-  const latest = (await cond.response.text()).trim()
-  parseReleaseVersion(latest, 'semver')
-  if (compareVersions(latest, c.version) <= 0) {
-    return { update: null, validator }
-  }
-
-  const manifestUrl = `${base}/${latest}/manifest.json`
-  const mRes = await plainGet(manifestUrl, fetchImpl, timeoutMs)
-  const manifest = (await mRes.json()) as {
-    version?: string
-    platforms?: Record<string, { binary?: string; checksum?: string }>
-  }
-  if (manifest.version && manifest.version !== latest) {
-    throw new DigestMismatchError(
-      `${c.id}: manifest at ${manifestUrl} declares version '${manifest.version}', expected '${latest}'`,
-    )
-  }
-
-  const nextSha: Record<string, string> = {}
-  const notes: string[] = []
-  let digestSource: 'upstream' | 'downloaded' = 'upstream'
-
-  for (const [arch, platformKey] of Object.entries(c.upstream.platforms)) {
-    const entry = manifest.platforms?.[platformKey]
-    if (!entry) {
-      throw new UpstreamError(
-        `${c.id}: manifest ${manifestUrl} is missing platform ${platformKey}`,
-      )
-    }
-    if (entry.checksum) {
-      if (!HEX64.test(entry.checksum)) {
-        throw new DigestMismatchError(
-          `${c.id} (${platformKey}): malformed checksum '${entry.checksum}'`,
-        )
-      }
-      const published = entry.checksum.toLowerCase()
-      if (verifyDownloads) {
-        const binUrl = `${base}/${latest}/${platformKey}/${entry.binary ?? 'claude'}`
-        const hashed = await downloadAndHash(binUrl, fetchImpl, timeoutMs)
-        if (hashed.sha256 !== published) {
-          throw new DigestMismatchError(
-            `${c.id} (${platformKey}): downloaded sha256 ${hashed.sha256} does not match manifest ${published}`,
-          )
-        }
-      }
-      nextSha[arch] = published
-    } else {
-      const binUrl = `${base}/${latest}/${platformKey}/${entry.binary ?? 'claude'}`
-      const hashed = await downloadAndHash(binUrl, fetchImpl, timeoutMs)
-      nextSha[arch] = hashed.sha256
-      digestSource = 'downloaded'
-      notes.push(
-        `${arch}: downloaded ${platformKey} binary and hashed locally (manifest had no checksum)`,
-      )
-    }
-  }
-
-  return {
-    update: {
-      id: c.id,
-      name: c.name,
-      fromVersion: c.version,
-      toVersion: latest,
-      sha256: nextSha,
-      digestSource,
-      digestNotes: notes,
-    },
-    validator,
-  }
-}
-
 async function checkNodeDist(
   c: GuestComponent,
   cache: HttpCache,
@@ -696,7 +609,8 @@ async function checkNpm(
     /\/$/,
     '',
   )
-  const url = `${base}/${encodeURIComponent(c.upstream.package)}/latest`
+  const tag = c.upstream.distTag ?? 'latest'
+  const url = `${base}/${encodeURIComponent(c.upstream.package)}/${tag}`
   const cond = await conditionalGet(url, cache, seen, fetchImpl, timeoutMs)
   const validator = cond.validator ? { url, entry: cond.validator } : undefined
   if (cond.notModified || !cond.response) return { update: null }
@@ -711,6 +625,23 @@ async function checkNpm(
   parseReleaseVersion(pkg.version, 'semver')
   if (compareVersions(pkg.version, c.version) <= 0) {
     return { update: null, validator }
+  }
+  // An agent CLI installed from its lockfile: the update is the version.
+  // The write phase bumps guest-agent/tools/<id>/package.json and regenerates
+  // bun.lock against the registry (relockTools), which pins every package it
+  // pulls in, per platform, by the registry's sha512.
+  if (c.install) {
+    return {
+      update: {
+        id: c.id,
+        name: c.name,
+        fromVersion: c.version,
+        toVersion: pkg.version,
+        digestSource: 'lockfile',
+        digestNotes: [],
+      },
+      validator,
+    }
   }
   if (!pkg.dist?.tarball) {
     throw new UpstreamError(
@@ -1007,16 +938,6 @@ export async function checkUpdates(
             options.verifyDownloads,
           )
           break
-        case 'claude-manifest':
-          result = await checkClaudeManifest(
-            c,
-            inputCache,
-            seenCheckUrls,
-            fetchImpl,
-            timeoutMs,
-            options.verifyDownloads,
-          )
-          break
         case 'nodejs-dist':
           result = await checkNodeDist(
             c,
@@ -1144,6 +1065,7 @@ export function formatPrBody(
   lane: UpdateLane,
   updates: ComponentUpdate[],
   errors: ComponentError[],
+  lockChanges: LockChange[] = [],
 ): string {
   const lines: string[] = [
     `Automated guest component update check (\`${lane}\` lane).`,
@@ -1157,7 +1079,9 @@ export function formatPrBody(
     const source =
       u.digestSource === 'upstream'
         ? 'upstream published digest'
-        : 'downloaded & hashed locally'
+        : u.digestSource === 'lockfile'
+          ? 'registry integrity, regenerated bun.lock'
+          : 'downloaded & hashed locally'
     lines.push(
       `| ${u.name} (\`${u.id}\`) | \`${updateFromText(u)}\` | \`${updateToText(u)}\` | ${source} |`,
     )
@@ -1169,6 +1093,7 @@ export function formatPrBody(
   if (downloadedNotes.length > 0) {
     lines.push('', '### Locally hashed digests', '', ...downloadedNotes)
   }
+  lines.push(...formatLockChanges(lockChanges))
 
   if (errors.length > 0) {
     lines.push('', '## Skipped sources (errors)', '')
@@ -1337,7 +1262,11 @@ export function formatStepSummary(
 export const DEFAULT_UPDATER_BOT_LOGIN = 'mirab-updater[bot]'
 export const BLOCKED_COMMENT_MARKER = '<!-- mirab-updater:blocked -->'
 
-const REFRESH_TRIGGER_PATHS = ['CHANGELOG.md', 'guest-agent/components.json']
+const REFRESH_TRIGGER_PATHS = [
+  'CHANGELOG.md',
+  'guest-agent/components.json',
+  'guest-agent/tools',
+]
 
 export interface OpenPrInfo {
   number: number
@@ -1583,11 +1512,149 @@ export function diffComponents(
           }
         : {}),
       ...(c.sha256 ? { sha256: c.sha256 } : {}),
-      digestSource: 'upstream',
+      digestSource: c.install ? 'lockfile' : 'upstream',
       digestNotes: [],
     })
   }
   return changed
+}
+
+/** Runs `bun install --lockfile-only` in `dir` (its package.json is there),
+ *  resolving against the registry and writing bun.lock. Tests pass a stand-in. */
+export type Relock = (dir: string) => void
+
+export const bunRelock: Relock = (dir) => {
+  // The Bun running this script: the pinned Bun the PR leaves in the
+  // inventory (the propose workflows set it up from the proposal), the same
+  // one that installs the lockfile in the image. Its registry requests carry
+  // Bun's own User-Agent (Bun/<version>): Bun has no setting for it.
+  const r = spawnSync(
+    process.execPath,
+    ['install', '--lockfile-only', '--ignore-scripts', '--no-progress'],
+    { cwd: dir, encoding: 'utf8' },
+  )
+  if (r.status !== 0) {
+    throw new UpstreamError(
+      `bun install --lockfile-only failed (${r.status ?? r.signal}): ${(r.stderr || r.stdout).trim()}`,
+    )
+  }
+}
+
+export interface ToolFiles {
+  dir: string
+  packageJson: string
+  lock: string
+}
+
+/** What a relock changed in one tool's package set, for the PR body. */
+export interface LockChange {
+  id: string
+  dir: string
+  /** The Bun that wrote the lockfile. */
+  bun: string
+  added: string[]
+  removed: string[]
+  /** Packages that declare install scripts (none runs while the tool's
+   *  trustedDependencies is empty). */
+  installScripts: string[]
+}
+
+/**
+ * A tool update is a new version in its package.json and a lockfile made for
+ * it. Each lockfile-installed component is relocked when its version in
+ * `next` differs from `base`, and every one is when the pinned Bun moves (a
+ * lockfile is what that Bun writes: Bun 1.4.0 wrote no libc fields). For
+ * each: write its package.json (from `readFile(<dir>/package.json)`, the
+ * version swapped) into a scratch directory, `relock` there with the Bun
+ * `next` pins (`bun`, the one running this, must be it), check the package
+ * set is still the tool's own and its platform packages, and list the new
+ * lockfile's packages in the inventory. Returns that inventory, the files to
+ * commit, and what changed.
+ */
+export function relockTools(
+  root: string,
+  base: GuestComponents,
+  next: GuestComponents,
+  readFile: (path: string) => string,
+  relock: Relock = bunRelock,
+  bun: string = process.versions.bun,
+): { inventory: GuestComponents; files: ToolFiles[]; changes: LockChange[] } {
+  const baseById = new Map(base.components.map((c) => [c.id, c]))
+  const pinnedBun = next.components.find((c) => c.id === 'bun')?.version
+  const bunMoved = baseById.get('bun')?.version !== pinnedBun
+  const files: ToolFiles[] = []
+  const changes: LockChange[] = []
+  const components = next.components.map((c) => {
+    if (!c.install || c.upstream.type !== 'npm') return c
+    const was = baseById.get(c.id)
+    if (was?.version === c.version && !bunMoved) return c
+    if (bun !== pinnedBun) {
+      throw new Error(
+        `relocking ${c.id} needs the pinned Bun ${pinnedBun}, but this is Bun ${bun}`,
+      )
+    }
+    const packageJson = toolPackageJson(
+      readFile(`${c.install.dir}/package.json`),
+      c.upstream.package,
+      c.version,
+    )
+    mkdirSync(join(root, '.tmp'), { recursive: true })
+    const scratch = mkdtempSync(join(root, '.tmp', `relock-${c.id}-`))
+    try {
+      writeFileSync(join(scratch, 'package.json'), packageJson)
+      relock(scratch)
+      const lock = readFileSync(join(scratch, 'bun.lock'), 'utf8')
+      checkLockedSet(lock, c.upstream.package, c.install.dir)
+      const packages = lockedPackages(lock, c.upstream.package)
+      const before = new Set((was?.install?.packages ?? []).map((p) => p.name))
+      const after = new Set(packages.map((p) => p.name))
+      changes.push({
+        id: c.id,
+        dir: c.install.dir,
+        bun,
+        added: [...after].filter((n) => !before.has(n)),
+        removed: [...before].filter((n) => !after.has(n)),
+        installScripts: packages
+          .filter((p) => p.hasInstallScript)
+          .map((p) => p.name),
+      })
+      files.push({ dir: c.install.dir, packageJson, lock })
+      return { ...c, install: { ...c.install, packages } }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+  return {
+    inventory: guestComponentsSchema.parse({ ...next, components }),
+    files,
+    changes,
+  }
+}
+
+/** The PR body's account of each regenerated lockfile. */
+export function formatLockChanges(changes: LockChange[]): string[] {
+  if (changes.length === 0) return []
+  const list = (xs: string[]) => xs.map((x) => `\`${x}\``).join(', ')
+  const lines = ['', '### Lockfiles regenerated', '']
+  for (const c of changes) {
+    const moved = [
+      ...(c.added.length ? [`added ${list(c.added)}`] : []),
+      ...(c.removed.length ? [`removed ${list(c.removed)}`] : []),
+    ]
+    lines.push(
+      `- **${c.id}** (\`${c.dir}/bun.lock\`, Bun ${c.bun}): ${moved.length ? moved.join('; ') : 'the same packages, new versions'}`,
+    )
+    if (c.installScripts.length) {
+      lines.push(
+        `  - declare install scripts, which do not run (no trustedDependencies): ${list(c.installScripts)}`,
+      )
+    }
+  }
+  lines.push(
+    '',
+    "Bun's registry requests for a relock carry Bun's own User-Agent; Bun has no setting for it.",
+  )
+  return lines
 }
 
 /**
@@ -2109,6 +2176,10 @@ export function evaluatePrState(
 
 export interface SyncPrOptions {
   updaterBotLogin?: string
+  /** Regenerates a tool's bun.lock (default: `bun install --lockfile-only`). */
+  relock?: Relock
+  /** The Bun doing it (default: the one running this). */
+  bunVersion?: string
 }
 
 export interface SyncPrResult {
@@ -2288,7 +2359,20 @@ export function syncUpdatePr(
     pendingUpdates,
     filteredUpdates,
   )
-  const merged = applyUpdates(mainInventory, combinedUpdates)
+  // A tool's new version comes with a lockfile made for it from main's
+  // package.json; its packages go in the inventory.
+  const {
+    inventory: merged,
+    files: toolFiles,
+    changes: lockChanges,
+  } = relockTools(
+    root,
+    mainInventory,
+    applyUpdates(mainInventory, combinedUpdates),
+    (path) => runCmdRaw(['git', 'show', `origin/main:${path}`], root),
+    options?.relock,
+    options?.bunVersion,
+  )
   const cumulative = diffComponents(mainInventory, merged)
   if (cumulative.length === 0) {
     return {
@@ -2346,14 +2430,36 @@ export function syncUpdatePr(
     ? newlyAddedUpdates.length > 0
       ? mergePrBody(
           existing.body ?? '',
-          formatPrBody(summary.lane, newlyAddedUpdates, summary.errors),
+          formatPrBody(
+            summary.lane,
+            newlyAddedUpdates,
+            summary.errors,
+            lockChanges,
+          ),
         )
       : existing.body?.trim()
         ? existing.body
-        : formatPrBody(summary.lane, cumulative, summary.errors)
-    : formatPrBody(summary.lane, combinedUpdates, summary.errors)
+        : formatPrBody(summary.lane, cumulative, summary.errors, lockChanges)
+    : formatPrBody(summary.lane, combinedUpdates, summary.errors, lockChanges)
 
-  runCmd(['git', 'add', 'guest-agent/components.json', 'CHANGELOG.md'], root)
+  for (const f of toolFiles) {
+    mkdirSync(join(root, f.dir), { recursive: true })
+    writeFileSync(join(root, f.dir, 'package.json'), f.packageJson)
+    writeFileSync(join(root, f.dir, 'bun.lock'), f.lock)
+  }
+  runCmd(
+    [
+      'git',
+      'add',
+      'guest-agent/components.json',
+      'CHANGELOG.md',
+      ...toolFiles.flatMap((f) => [
+        `${f.dir}/package.json`,
+        `${f.dir}/bun.lock`,
+      ]),
+    ],
+    root,
+  )
   runCmd(['git', 'commit', '-m', title], root)
   if (existing && oldBranchSha) {
     runCmd(
@@ -2531,7 +2637,17 @@ if (import.meta.main) {
   }
 
   if (has('--write') && summary.updates.length > 0 && !has('--open-pr')) {
-    const next = applyUpdates(inventory, summary.updates)
+    const root = resolve(import.meta.dir, '..')
+    const { inventory: next, files } = relockTools(
+      root,
+      inventory,
+      applyUpdates(inventory, summary.updates),
+      (path) => readFileSync(join(root, path), 'utf8'),
+    )
+    for (const f of files) {
+      writeFileSync(join(root, f.dir, 'package.json'), f.packageJson)
+      writeFileSync(join(root, f.dir, 'bun.lock'), f.lock)
+    }
     writeFileSync(inventoryPath, JSON.stringify(next, null, 2) + '\n')
   }
 

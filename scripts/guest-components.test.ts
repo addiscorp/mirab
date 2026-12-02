@@ -16,12 +16,47 @@ import {
   getComponent,
   kernelSpec,
   loadGuestComponents,
+  checkInstalled,
+  expectedInstalled,
+  lockedPackages,
+  parseDpkgList,
   PLAIN_SEMVER_RE,
+  publishedInventory,
+  toolInstallCommand,
+  toolSpecs,
+  type GuestComponents,
 } from './guest-components'
+import { registryEnv, startRegistry } from './fixtures/npm-registry'
 
 const ROOT = join(import.meta.dir, '..')
 const tmpRoot = join(ROOT, '.tmp')
 const HEX64 = /^[0-9a-f]{64}$/
+
+/** A copy of what checkConsistency reads, to break one thing in. */
+function guestCopy(prefix: string): string {
+  mkdirSync(tmpRoot, { recursive: true })
+  const dir = mkdtempSync(join(tmpRoot, prefix))
+  mkdirSync(join(dir, 'guest-agent'), { recursive: true })
+  for (const f of ['components.json', 'Cargo.toml', 'rootfs.Dockerfile']) {
+    cpSync(join(ROOT, 'guest-agent', f), join(dir, 'guest-agent', f))
+  }
+  for (const t of toolSpecs(loadGuestComponents())) {
+    mkdirSync(join(dir, t.install.dir), { recursive: true })
+    for (const f of ['package.json', 'bun.lock']) {
+      cpSync(join(ROOT, t.install.dir, f), join(dir, t.install.dir, f))
+    }
+  }
+  return dir
+}
+const writeInventory = (dir: string, inv: GuestComponents) =>
+  writeFileSync(
+    join(dir, 'guest-agent/components.json'),
+    JSON.stringify(inv, null, 2) + '\n',
+  )
+const edit = (dir: string, path: string, f: (s: string) => string) => {
+  const p = join(dir, path)
+  writeFileSync(p, f(readFileSync(p, 'utf8')))
+}
 
 describe('guest-agent/components.json inventory', () => {
   test('validates cleanly, pins digests, and supplies build args without hardcoding today’s versions', () => {
@@ -31,8 +66,6 @@ describe('guest-agent/components.json inventory', () => {
     const ubuntu = getComponent(inv, 'ubuntu')
     const bun = getComponent(inv, 'bun')
     const node = getComponent(inv, 'node')
-    const claude = getComponent(inv, 'claude')
-    const codex = getComponent(inv, 'codex')
 
     expect(args.BASE_IMAGE).toMatch(/^ubuntu:24\.04@sha256:[0-9a-f]{64}$/)
     expect(args.BASE_IMAGE).toBe(
@@ -45,40 +78,10 @@ describe('guest-agent/components.json inventory', () => {
     expect(args.BUN_SHA256_ARM64).toMatch(HEX64)
     expect(args.NODE_VERSION).toBe(node.version)
     expect(args.NODE_VERSION).toMatch(PLAIN_SEMVER_RE)
-    expect(args.CLAUDE_CODE_VERSION).toBe(claude.version)
-    expect(args.CLAUDE_CODE_VERSION).toMatch(PLAIN_SEMVER_RE)
-    expect(claude.upstream.type).toBe('claude-manifest')
-    if (claude.upstream.type === 'claude-manifest') {
-      expect(claude.upstream.channel).toBe('stable')
-    }
-    expect(args.CODEX_VERSION).toBe(codex.version)
-    expect(args.CODEX_VERSION).toMatch(PLAIN_SEMVER_RE)
-    expect(args.CODEX_SHA256_X64).toBe(codex.sha256!.x64!)
-    expect(args.CODEX_SHA256_ARM64).toBe(codex.sha256!.arm64!)
-    expect(args.CODEX_SHA256_X64).toMatch(HEX64)
-    expect(args.CODEX_SHA256_ARM64).toMatch(HEX64)
-    expect(args.CODEX_CODE_MODE_HOST_SHA256_X64).toBe(
-      codex.sha256!['code-mode-host-x64']!,
+    // The agent CLIs come from their lockfiles, never from build args.
+    expect(Object.keys(args).filter((k) => /^(CLAUDE|CODEX)_/.test(k))).toEqual(
+      [],
     )
-    expect(args.CODEX_CODE_MODE_HOST_SHA256_ARM64).toBe(
-      codex.sha256!['code-mode-host-arm64']!,
-    )
-    expect(args.CODEX_CODE_MODE_HOST_SHA256_X64).toMatch(HEX64)
-    expect(args.CODEX_CODE_MODE_HOST_SHA256_ARM64).toMatch(HEX64)
-    expect(codex.lane).toBe('hourly')
-    expect(codex.upstream).toMatchObject({
-      type: 'github-release',
-      repo: 'openai/codex',
-      tagPrefix: 'rust-v',
-      assets: {
-        x64: 'codex-x86_64-unknown-linux-musl.tar.gz',
-        arm64: 'codex-aarch64-unknown-linux-musl.tar.gz',
-        'code-mode-host-x64':
-          'codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz',
-        'code-mode-host-arm64':
-          'codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz',
-      },
-    })
 
     const kernel = kernelSpec(inv)
     expect(kernel.version).toMatch(PLAIN_SEMVER_RE)
@@ -108,138 +111,343 @@ describe('guest-agent/components.json inventory', () => {
     )
     expect(guestSh).not.toContain('eval "$(bun')
     expect(guestSh).toContain('guest-components.ts" --shell')
+    // It copies in each tool's lockfile, checks the tools, lists dpkg.
+    expect(guestSh).toContain('guest-components.ts" --tools')
+    expect(guestSh).toContain('guest-agent/tools-check.sh')
+    expect(guestSh).toContain("dpkg-query -W -f='${Package}\\t${Version}\\n'")
   })
 
-  test('the image carries Codex: without its entry or its Dockerfile step the build is refused', () => {
-    // The Dockerfile installs codex from the three args, and only from them.
+  test('Claude Code and Codex install with their own npm packages, pinned by bun.lock, and nothing runs at install', () => {
+    const inv = loadGuestComponents()
+    const tools = toolSpecs(inv)
+    expect(tools.map((t) => t.id).sort()).toEqual(['claude', 'codex'])
+
+    const claude = getComponent(inv, 'claude')
+    expect(claude.lane).toBe('hourly')
+    expect(claude.sha256).toBeUndefined()
+    expect(claude.upstream).toEqual({
+      type: 'npm',
+      package: '@anthropic-ai/claude-code',
+      distTag: 'stable',
+    })
+    const codex = getComponent(inv, 'codex')
+    expect(codex.lane).toBe('hourly')
+    expect(codex.sha256).toBeUndefined()
+    expect(codex.upstream).toEqual({ type: 'npm', package: '@openai/codex' })
+
+    for (const t of tools) {
+      const pkgs = t.install.packages
+      // The top package at the inventory's version, then every platform
+      // package, each with the registry's sha512.
+      expect(pkgs[0]).toMatchObject({ package: t.package, version: t.version })
+      for (const p of pkgs) expect(p.integrity).toMatch(/^sha512-/)
+      for (const cpu of ['x64', 'arm64']) {
+        expect(pkgs.some((p) => p.os === 'linux' && p.cpu === cpu)).toBe(true)
+      }
+      // No install script runs: none is trusted (Bun links Claude Code's
+      // native binary itself instead of running its postinstall).
+      expect(t.install.trustedDependencies).toEqual([])
+      expect(t.install.prefix).toBe(`/opt/tools/${t.id}`)
+    }
+    // Codex's platform packages are aliases of @openai/codex itself.
+    const codexLinux = getComponent(inv, 'codex').install!.packages.find(
+      (p) => p.name === '@openai/codex-linux-x64',
+    )
+    expect(codexLinux).toMatchObject({
+      package: '@openai/codex',
+      version: `${codex.version}-linux-x64`,
+    })
+    // Claude Code's glibc and musl builds are told apart by libc, so a glibc
+    // image installs only the glibc one.
+    const claudePkgs = claude.install!.packages
+    expect(
+      claudePkgs.find((p) => p.name === '@anthropic-ai/claude-code-linux-x64'),
+    ).toMatchObject({ libc: 'glibc' })
+    expect(
+      claudePkgs.find(
+        (p) => p.name === '@anthropic-ai/claude-code-linux-x64-musl',
+      ),
+    ).toMatchObject({ libc: 'musl' })
+    expect(claudePkgs[0]!.hasInstallScript).toBe(true)
+
+    // The inventory lists exactly what the lockfiles hold (one reader).
+    for (const t of tools) {
+      expect(
+        lockedPackages(
+          readFileSync(join(ROOT, t.install.dir, 'bun.lock'), 'utf8'),
+          t.package,
+        ),
+      ).toEqual(t.install.packages)
+    }
+  })
+
+  test('the Dockerfile installs each tool from its lockfile, or the check refuses', () => {
     const dockerfile = readFileSync(
       join(ROOT, 'guest-agent/rootfs.Dockerfile'),
       'utf8',
     )
-    for (const arg of [
-      'CODEX_VERSION',
-      'CODEX_SHA256_X64',
-      'CODEX_SHA256_ARM64',
-    ]) {
-      expect(dockerfile).toMatch(new RegExp(`^ARG ${arg}$`, 'm'))
+    for (const id of ['claude', 'codex']) {
+      expect(dockerfile).toContain(
+        `COPY tools/${id}/package.json tools/${id}/bun.lock /opt/tools/${id}/`,
+      )
     }
-    expect(dockerfile).toContain('/usr/local/bin/codex')
-    expect(dockerfile).toContain('rust-v${CODEX_VERSION}')
+    // Claude Code's bin is its native binary; Codex's JS launcher runs on Bun.
+    expect(dockerfile).toContain(
+      'ln -s /opt/tools/claude/node_modules/.bin/claude /usr/local/bin/claude',
+    )
+    expect(dockerfile).toContain(
+      `printf '#!/bin/sh\\nexec /usr/local/bin/bun /opt/tools/codex/node_modules/@openai/codex/bin/codex.js "$@"\\n' > /usr/local/bin/codex`,
+    )
+    // Install scripts off twice over while no package is trusted.
+    expect(toolInstallCommand([])).toBe(
+      'bun install --frozen-lockfile --production --ignore-scripts',
+    )
+    // Nothing copied out of release archives any more.
+    expect(dockerfile).not.toContain('downloads.claude.ai')
+    expect(dockerfile).not.toContain('openai/codex/releases')
 
-    mkdirSync(tmpRoot, { recursive: true })
-    const dir = mkdtempSync(join(tmpRoot, 'inv-no-codex-'))
-    try {
-      mkdirSync(join(dir, 'guest-agent'), { recursive: true })
-      for (const f of ['Cargo.toml', 'rootfs.Dockerfile']) {
-        cpSync(join(ROOT, 'guest-agent', f), join(dir, 'guest-agent', f))
+    const cases: [string, (d: string) => void, RegExp][] = [
+      [
+        'no COPY of the lockfile',
+        (d) =>
+          edit(d, 'guest-agent/rootfs.Dockerfile', (s) =>
+            s.replace(
+              'COPY tools/codex/package.json tools/codex/bun.lock /opt/tools/codex/',
+              'COPY tools/codex/package.json /opt/tools/codex/',
+            ),
+          ),
+        /must COPY tools\/codex\/package\.json tools\/codex\/bun\.lock/,
+      ],
+      [
+        'an install that may rewrite the lockfile',
+        (d) =>
+          edit(d, 'guest-agent/rootfs.Dockerfile', (s) =>
+            s.replace(
+              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && ln -s /opt/tools/claude',
+              'bun install --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && ln -s /opt/tools/claude',
+            ),
+          ),
+        /must include 'bun install --frozen-lockfile --production --ignore-scripts'/,
+      ],
+      [
+        'install scripts left on',
+        (d) =>
+          edit(d, 'guest-agent/rootfs.Dockerfile', (s) =>
+            s.replace(
+              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && printf',
+              'bun install --frozen-lockfile --production --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && printf',
+            ),
+          ),
+        /must include 'bun install --frozen-lockfile --production --ignore-scripts'/,
+      ],
+      [
+        'Codex back on Node',
+        (d) =>
+          edit(d, 'guest-agent/rootfs.Dockerfile', (s) =>
+            s.replace(
+              /&& printf '#!\/bin\/sh.*\/usr\/local\/bin\/codex \\\n/,
+              '&& ln -s /opt/tools/codex/node_modules/.bin/codex /usr/local/bin/codex \\\n',
+            ),
+          ),
+        /must include 'printf/,
+      ],
+      [
+        'a tool directory the inventory does not list',
+        (d) => {
+          mkdirSync(join(d, 'guest-agent/tools/agy'))
+          edit(
+            d,
+            'guest-agent/rootfs.Dockerfile',
+            (s) => s + 'COPY tools/agy/package.json /opt/tools/agy/\n',
+          )
+        },
+        /tools\/agy/,
+      ],
+    ]
+    for (const [, breakIt, error] of cases) {
+      const dir = guestCopy('inv-dockerfile-')
+      try {
+        expect(() => checkConsistency(dir)).not.toThrow()
+        breakIt(dir)
+        expect(() => checkConsistency(dir)).toThrow(error)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
       }
+    }
+  })
+
+  test('a tool’s version, package.json, bun.lock and inventory list must agree', () => {
+    const inv = loadGuestComponents()
+    const cases: [string, (d: string) => void, RegExp][] = [
+      [
+        'package.json bumped without a new lockfile',
+        (d) =>
+          edit(d, 'guest-agent/tools/codex/package.json', (s) =>
+            s.replace('"0.173.0"', '"0.174.0"'),
+          ),
+        /depends on .*0\.174\.0.*expected exactly/,
+      ],
+      [
+        'package.json and inventory bumped, lockfile not',
+        (d) => {
+          edit(d, 'guest-agent/tools/codex/package.json', (s) =>
+            s.replace('"0.173.0"', '"0.174.0"'),
+          )
+          const next = structuredClone(inv)
+          const c = getComponent(next, 'codex')
+          c.version = '0.174.0'
+          c.install!.packages[0]!.version = '0.174.0'
+          writeInventory(d, next)
+        },
+        /bun\.lock was made for .*0\.173\.0/,
+      ],
+      [
+        'the inventory leaves out a locked package',
+        (d) => {
+          const next = structuredClone(inv)
+          const c = getComponent(next, 'claude')
+          c.install!.packages = c.install!.packages.filter(
+            (p) => !p.name.endsWith('linux-arm64'),
+          )
+          writeInventory(d, next)
+        },
+        /claude\.install\.packages differs from guest-agent\/tools\/claude\/bun\.lock/,
+      ],
+      [
+        'a package trusted to run its install script without the inventory saying so',
+        (d) =>
+          edit(d, 'guest-agent/tools/claude/package.json', (s) =>
+            s.replace(
+              '"trustedDependencies": []',
+              '"trustedDependencies": ["@anthropic-ai/claude-code"]',
+            ),
+          ),
+        /trusts .*claude-code.* but components\.json lists \[\]/,
+      ],
+      [
+        'no trustedDependencies at all (Bun then trusts its built-in list)',
+        (d) =>
+          edit(d, 'guest-agent/tools/codex/package.json', (s) =>
+            s.replace(',\n  "trustedDependencies": []', ''),
+          ),
+        /must list trustedDependencies/,
+      ],
+      [
+        'a lockfile without libc fields (Bun 1.4.0 wrote none)',
+        (d) =>
+          edit(d, 'guest-agent/tools/claude/bun.lock', (s) =>
+            s.replace(/, "libc": "(glibc|musl)"/g, ''),
+          ),
+        /claude-code-linux-arm64 has no libc, but linux-arm64 has 2 builds/,
+      ],
+      [
+        'a lockfile without one of its platform packages',
+        (d) =>
+          edit(d, 'guest-agent/tools/codex/bun.lock', (s) =>
+            s.replace(/\n\s*"@openai\/codex-linux-x64": \[[^\n]*\],\n/, '\n'),
+          ),
+        /must hold @openai\/codex and its platform packages only; missing: @openai\/codex-linux-x64/,
+      ],
+      [
+        'a lockfile with a package the tool does not name',
+        (d) =>
+          edit(d, 'guest-agent/tools/codex/bun.lock', (s) =>
+            s.replace(
+              '"packages": {',
+              '"packages": {\n    "left-pad": ["left-pad@1.3.0", "", {}, "sha512-AAAA"],',
+            ),
+          ),
+        /platform packages only; extra: left-pad/,
+      ],
+      [
+        'Ubuntu packages written into the repo inventory',
+        (d) => {
+          const next = structuredClone(inv)
+          getComponent(next, 'ubuntu').installed = {
+            x64: [{ package: 'bash', version: '5' }],
+          }
+          writeInventory(d, next)
+        },
+        /installed is written at release/,
+      ],
+    ]
+    for (const [, breakIt, error] of cases) {
+      const dir = guestCopy('inv-tool-')
+      try {
+        breakIt(dir)
+        expect(() => checkConsistency(dir)).toThrow(error)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+
+    // A tool entry that keeps a digest map of its own, or whose top package
+    // is another version, does not load.
+    const dir = guestCopy('inv-tool-load-')
+    try {
+      const p = join(dir, 'guest-agent/components.json')
+      const withSha = structuredClone(inv)
+      getComponent(withSha, 'codex').sha256 = { x64: 'a'.repeat(64) }
+      writeFileSync(p, JSON.stringify(withSha))
+      expect(() => loadGuestComponents(p)).toThrow(/not a sha256 map/)
+      const otherVersion = structuredClone(inv)
+      getComponent(otherVersion, 'claude').version = '2.1.332'
+      writeFileSync(p, JSON.stringify(otherVersion))
+      expect(() => loadGuestComponents(p)).toThrow(
+        /is @anthropic-ai\/claude-code@2\.1\.332 but its locked packages start with @anthropic-ai\/claude-code@2\.1\.331/,
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('the image refuses to build without Codex or Claude Code', () => {
+    for (const id of ['codex', 'claude']) {
       const inv = loadGuestComponents()
       const without = structuredClone(inv)
-      without.components = without.components.filter((c) => c.id !== 'codex')
-      writeFileSync(
-        join(dir, 'guest-agent/components.json'),
-        JSON.stringify(without, null, 2),
-      )
+      without.components = without.components.filter((c) => c.id !== id)
       expect(() => dockerBuildArgs(without)).toThrow(
-        /missing component 'codex'/,
+        new RegExp(`missing component '${id}'`),
       )
-      expect(() => checkConsistency(dir)).toThrow(/missing component 'codex'/)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  test('the image carries codex-code-mode-host with Codex: without its digests or its Dockerfile step the build is refused', () => {
-    // Codex 0.173 runs every tool call through codex-code-mode-host; the
-    // Dockerfile installs it from codex's version and its own two digests.
-    const dockerfile = readFileSync(
-      join(ROOT, 'guest-agent/rootfs.Dockerfile'),
-      'utf8',
-    )
-    for (const arg of [
-      'CODEX_CODE_MODE_HOST_SHA256_X64',
-      'CODEX_CODE_MODE_HOST_SHA256_ARM64',
-    ]) {
-      expect(dockerfile).toMatch(new RegExp(`^ARG ${arg}$`, 'm'))
-    }
-    expect(dockerfile).toContain(
-      'install -m 755 "/tmp/codex-code-mode-host-${triple}" /usr/local/bin/codex-code-mode-host',
-    )
-    expect(dockerfile).toContain(
-      'rust-v${CODEX_VERSION}/codex-code-mode-host-${triple}.tar.gz',
-    )
-
+  test('the published inventory adds each image’s Ubuntu packages with their versions', () => {
     const inv = loadGuestComponents()
-    // Drop the host's digests: the build args can't be made.
-    const noDigest = structuredClone(inv)
-    const c1 = getComponent(noDigest, 'codex')
-    delete c1.sha256!['code-mode-host-x64']
-    expect(() => dockerBuildArgs(noDigest)).toThrow(
-      /codex' is missing sha256\.code-mode-host-x64/,
-    )
-
-    // Drop the host from the inventory entirely (asset and digest): loading
-    // still works, the build args do not.
-    mkdirSync(tmpRoot, { recursive: true })
-    const dir = mkdtempSync(join(tmpRoot, 'inv-no-host-'))
-    try {
-      mkdirSync(join(dir, 'guest-agent'), { recursive: true })
-      for (const f of ['Cargo.toml', 'rootfs.Dockerfile']) {
-        cpSync(join(ROOT, 'guest-agent', f), join(dir, 'guest-agent', f))
-      }
-      const without = structuredClone(inv)
-      const c2 = getComponent(without, 'codex')
-      for (const k of ['code-mode-host-x64', 'code-mode-host-arm64']) {
-        delete c2.sha256![k]
-        if (c2.upstream.type === 'github-release') delete c2.upstream.assets[k]
-      }
-      writeFileSync(
-        join(dir, 'guest-agent/components.json'),
-        JSON.stringify(without, null, 2),
-      )
-      expect(() => checkConsistency(dir)).toThrow(
-        /missing sha256\.code-mode-host-x64/,
-      )
-
-      // A digest without its asset (or the reverse) is refused at load: the
-      // updater writes one digest per asset, so they can't diverge.
-      const halfway = structuredClone(inv)
-      const c3 = getComponent(halfway, 'codex')
-      if (c3.upstream.type === 'github-release') {
-        delete c3.upstream.assets['code-mode-host-arm64']
-      }
-      writeFileSync(
-        join(dir, 'guest-agent/components.json'),
-        JSON.stringify(halfway, null, 2),
-      )
-      expect(() =>
-        loadGuestComponents(join(dir, 'guest-agent/components.json')),
-      ).toThrow(/codex has sha256 keys .* but upstream assets .*must match/)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
+    const x64 = 'bash\t5.2.21-2ubuntu4\ngit\t1:2.43.0-1ubuntu7.3\n'
+    const arm64 = 'git\t1:2.43.0-1ubuntu7.3\nbash\t5.2.21-2ubuntu4\n'
+    const published = publishedInventory(inv, { x64, arm64 })
+    const ubuntu = getComponent(published, 'ubuntu')
+    expect(ubuntu.installed).toEqual({
+      arm64: [
+        { package: 'bash', version: '5.2.21-2ubuntu4' },
+        { package: 'git', version: '1:2.43.0-1ubuntu7.3' },
+      ],
+      x64: [
+        { package: 'bash', version: '5.2.21-2ubuntu4' },
+        { package: 'git', version: '1:2.43.0-1ubuntu7.3' },
+      ],
+    })
+    // Everything else is the repo's inventory, unchanged.
+    expect({
+      ...published,
+      components: published.components.map(({ installed: _, ...c }) => c),
+    }).toEqual(inv)
+    expect(() => parseDpkgList('')).toThrow(/empty/)
+    expect(() => parseDpkgList('bash 5.2\n')).toThrow(/cannot read/)
   })
 
   test('passes when a component version is bumped in components.json', () => {
-    mkdirSync(tmpRoot, { recursive: true })
-    const dir = mkdtempSync(join(tmpRoot, 'inv-bump-'))
+    const dir = guestCopy('inv-bump-')
     try {
-      mkdirSync(join(dir, 'guest-agent'), { recursive: true })
-      for (const f of ['Cargo.toml', 'rootfs.Dockerfile']) {
-        cpSync(join(ROOT, 'guest-agent', f), join(dir, 'guest-agent', f))
-      }
-      const inv = loadGuestComponents()
-      const bumped = structuredClone(inv)
-      bumped.components.find((c) => c.id === 'claude')!.version = '9.9.9'
-      writeFileSync(
-        join(dir, 'guest-agent/components.json'),
-        JSON.stringify(bumped, null, 2),
-      )
+      const bumped = structuredClone(loadGuestComponents())
+      bumped.components.find((c) => c.id === 'node')!.version = '24.99.0'
+      writeInventory(dir, bumped)
       expect(() => checkConsistency(dir)).not.toThrow()
       const args = dockerBuildArgs(
         loadGuestComponents(join(dir, 'guest-agent/components.json')),
       )
-      expect(args.CLAUDE_CODE_VERSION).toBe('9.9.9')
+      expect(args.NODE_VERSION).toBe('24.99.0')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -278,22 +486,134 @@ describe('guest-agent/components.json inventory', () => {
   })
 
   test('rejects hardcoded ARG defaults in rootfs.Dockerfile', () => {
-    mkdirSync(tmpRoot, { recursive: true })
-    const dir = mkdtempSync(join(tmpRoot, 'inv-drift-'))
+    const dir = guestCopy('inv-drift-')
     try {
-      mkdirSync(join(dir, 'guest-agent'), { recursive: true })
-      for (const f of ['components.json', 'Cargo.toml', 'rootfs.Dockerfile']) {
-        cpSync(join(ROOT, 'guest-agent', f), join(dir, 'guest-agent', f))
-      }
-      const dfPath = join(dir, 'guest-agent/rootfs.Dockerfile')
-      const df = readFileSync(dfPath, 'utf8').replace(
-        'ARG BUN_VERSION',
-        'ARG BUN_VERSION=1.4.3',
+      edit(dir, 'guest-agent/rootfs.Dockerfile', (s) =>
+        s.replace('ARG BUN_VERSION', 'ARG BUN_VERSION=1.4.3'),
       )
-      writeFileSync(dfPath, df)
       expect(() => checkConsistency(dir)).toThrow(/must not hardcode default/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+})
+
+describe('what Bun installs at image build', () => {
+  test('the image must hold exactly its lockfile’s packages for its platform', () => {
+    const tools = toolSpecs(loadGuestComponents())
+    const listing = (arch: 'x64' | 'arm64') =>
+      Object.fromEntries(
+        tools.map((t) => [
+          t.id,
+          expectedInstalled(t.install.packages, arch).map((p) => ({
+            name: p.name,
+            package: p.package,
+            version: p.version,
+          })),
+        ]),
+      )
+    // Today: the wrapper and the one glibc build, per tool and arch.
+    for (const arch of ['x64', 'arm64'] as const) {
+      const l = listing(arch)
+      expect(l.claude!.map((p) => p.name)).toEqual([
+        '@anthropic-ai/claude-code',
+        `@anthropic-ai/claude-code-linux-${arch}`,
+      ])
+      expect(l.codex!.map((p) => p.name)).toEqual([
+        '@openai/codex',
+        `@openai/codex-linux-${arch}`,
+      ])
+      expect(() => checkInstalled(tools, arch, l)).not.toThrow()
+    }
+    // A platform package that 404'd (Bun only warns): the wrapper alone.
+    const missing = listing('x64')
+    missing.codex = missing.codex!.slice(0, 1)
+    expect(() => checkInstalled(tools, 'x64', missing)).toThrow(
+      /\/opt\/tools\/codex: installed \[@openai\/codex @openai\/codex@0\.173\.0\], but its lockfile says/,
+    )
+    // A lockfile without libc fields: the musl build as well.
+    const musl = listing('x64')
+    musl.claude!.push({
+      name: '@anthropic-ai/claude-code-linux-x64-musl',
+      package: '@anthropic-ai/claude-code-linux-x64-musl',
+      version: '2.1.331',
+    })
+    expect(() => checkInstalled(tools, 'x64', musl)).toThrow(
+      /\/opt\/tools\/claude: installed .*linux-x64-musl/,
+    )
+    // Another version than the lockfile's.
+    const other = listing('arm64')
+    other.claude![0]!.version = '2.1.330'
+    expect(() => checkInstalled(tools, 'arm64', other)).toThrow(
+      /claude-code@2\.1\.330\b.*lockfile says/,
+    )
+  })
+
+  test('no install script runs, the way the Dockerfile installs, even for a package someone trusts', async () => {
+    // A stand-in registry serves a package whose postinstall leaves a mark.
+    // (Bun's built-in allow-list, which an absent trustedDependencies field
+    // falls back to, applies only to packages from the npm registry itself,
+    // so --check refuses an absent field instead: see the lockfile tests.)
+    mkdirSync(tmpRoot, { recursive: true })
+    const dir = mkdtempSync(join(tmpRoot, 'install-scripts-'))
+    const mark = join(dir, 'postinstall-ran')
+    const registry = await startRegistry(join(dir, 'registry'), [
+      {
+        name: 'esbuild',
+        version: '0.25.0',
+        json: {
+          scripts: { postinstall: `touch ${mark}` },
+          hasInstallScript: true,
+        },
+      },
+    ])
+    try {
+      const install = (name: string, pkg: object, args: string[]) => {
+        const at = join(dir, name)
+        mkdirSync(at)
+        writeFileSync(join(at, 'package.json'), JSON.stringify(pkg))
+        const env = registryEnv(registry, join(dir, 'cache'))
+        const lock = Bun.spawnSync(['bun', 'install', '--lockfile-only'], {
+          cwd: at,
+          env,
+        })
+        expect(lock.exitCode).toBe(0)
+        const r = Bun.spawnSync(['bun', ...args], { cwd: at, env })
+        expect(r.exitCode).toBe(0)
+        return existsSync(mark)
+      }
+      const deps = { dependencies: { esbuild: '0.25.0' } }
+      const ours = toolInstallCommand([]).split(' ').slice(1)
+      // The harness sees a script run: trusted, without --ignore-scripts.
+      expect(
+        install('trusted', { ...deps, trustedDependencies: ['esbuild'] }, [
+          'install',
+          '--frozen-lockfile',
+        ]),
+      ).toBe(true)
+      rmSync(mark)
+      // Ours: an empty list, and the Dockerfile's own command.
+      expect(install('ours', { ...deps, trustedDependencies: [] }, ours)).toBe(
+        false,
+      )
+      // --ignore-scripts holds even if a package.json trusted one.
+      expect(
+        install(
+          'trusted-but-ignored',
+          { ...deps, trustedDependencies: ['esbuild'] },
+          ours,
+        ),
+      ).toBe(false)
+      // And the empty list alone blocks it.
+      expect(
+        install('empty-list', { ...deps, trustedDependencies: [] }, [
+          'install',
+          '--frozen-lockfile',
+        ]),
+      ).toBe(false)
+    } finally {
+      registry.stop()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 60_000)
 })

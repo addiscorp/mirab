@@ -1,7 +1,9 @@
 # Hourly guest component update check (APS 29 §4 & §6): bun, claude, codex,
 # agy and kimi. Detect-and-propose only: read job fetches upstreams with no
 # write token; write job opens or updates at most one PR on
-# guest-agent/components.json + CHANGELOG.md and never merges or publishes.
+# guest-agent/components.json + CHANGELOG.md (and, for an agent CLI, its
+# guest-agent/tools/<id>/package.json + bun.lock, regenerated with the pinned
+# Bun) and never merges or publishes.
 name: Check guest updates (hourly)
 
 on:
@@ -129,20 +131,22 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token }}
           fetch-depth: 0
-      - name: Read Bun version from inventory
-        id: bun-version
-        run: |
-          v="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; print(next(c['version'] for c in cs if c['id']=='bun'))")"
-          echo "version=${v}" >> "$GITHUB_OUTPUT"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: ${{ steps.bun-version.outputs.version }}
-      - run: bun install --frozen-lockfile --ignore-scripts
       - name: Download update proposal
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: guest-update-proposal-hourly
           path: .cache
+      # The Bun the PR leaves pinned: an agent CLI's lockfile is relocked with
+      # it (scripts/check-updates.ts relockTools refuses any other).
+      - name: Read Bun version (the proposal's, else the inventory's)
+        id: bun-version
+        run: |
+          v="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; ups=json.load(open('.cache/proposal-hourly.json'))['updates']; print(next((u['toVersion'] for u in ups if u['id']=='bun'), next(c['version'] for c in cs if c['id']=='bun')))")"
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.bun-version.outputs.version }}
+      - run: bun install --frozen-lockfile --ignore-scripts
       - name: Open or update lane PR
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}

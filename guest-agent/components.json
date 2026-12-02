@@ -132,22 +132,99 @@
       "name": "Claude Code",
       "kind": "program",
       "version": "2.1.331",
-      "sha256": {
-        "x64": "4c00839cf46beb2b38ec310105f2d538f7f9321fe46c636299b74bcab94626b1",
-        "arm64": "3e5afea76cf6ed53f42076d8b175c4ee3d9ab34cd9b90452da115d21ad0d5d31"
-      },
       "license": "LicenseRef-Anthropic-Commercial",
       "releaseUrl": "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md",
       "repositoryUrl": null,
       "lane": "hourly",
       "upstream": {
-        "type": "claude-manifest",
-        "baseUrl": "https://downloads.claude.ai/claude-code-releases",
-        "channel": "stable",
-        "platforms": {
-          "x64": "linux-x64",
-          "arm64": "linux-arm64"
-        }
+        "type": "npm",
+        "package": "@anthropic-ai/claude-code",
+        "distTag": "stable"
+      },
+      "install": {
+        "manager": "bun",
+        "dir": "guest-agent/tools/claude",
+        "prefix": "/opt/tools/claude",
+        "bin": "claude",
+        "entry": "link",
+        "trustedDependencies": [],
+        "packages": [
+          {
+            "name": "@anthropic-ai/claude-code",
+            "package": "@anthropic-ai/claude-code",
+            "version": "2.1.331",
+            "integrity": "sha512-E6IE7pon8YAtlzIBB0yhhQgopGvsYuSjnCaoP9ATw64T/f3I4ZfwVcj5jWV9yD7XkrSQZCwO7PgS+qMcP817gA==",
+            "hasInstallScript": true
+          },
+          {
+            "name": "@anthropic-ai/claude-code-darwin-arm64",
+            "package": "@anthropic-ai/claude-code-darwin-arm64",
+            "version": "2.1.331",
+            "integrity": "sha512-SVQmG05M7G/Lrbr3qUXDQXaV6+jEHudR9rSdsGjM0/zBjbZJh/mC812DwT3rHCA8rGlPC+HLfTwbvqmNQWNJZw==",
+            "os": "darwin",
+            "cpu": "arm64"
+          },
+          {
+            "name": "@anthropic-ai/claude-code-darwin-x64",
+            "package": "@anthropic-ai/claude-code-darwin-x64",
+            "version": "2.1.331",
+            "integrity": "sha512-9UUbpdtrFXfQWXACwblqvPfKz5ZdtOtbiiwbRY3h1pzrqGcimLbUJUZty/SsHOXaTqSJQzFTuO6iSqZITyFKXQ==",
+            "os": "darwin",
+            "cpu": "x64"
+          },
+          {
+            "name": "@anthropic-ai/claude-code-linux-arm64",
+            "package": "@anthropic-ai/claude-code-linux-arm64",
+            "version": "2.1.331",
+            "integrity": "sha512-zy+OOB7i1J7rCjNoPB2ZBD7EAtT0Eus1wH+toklZGL2XpwHyw+POGUGOpEBBE6xe5EkAYWXzFSTQ3uD8UtWlRg==",
+            "os": "linux",
+            "cpu": "arm64",
+            "libc": "glibc"
+          },
+          {
+            "name": "@anthropic-ai/claude-code-linux-arm64-musl",
+            "package": "@anthropic-ai/claude-code-linux-arm64-musl",
+            "version": "2.1.331",
+            "integrity": "sha512-Af2TZDXhIqwDT1KpPmXXJvyH7BHk1WaBrKp8H7lbzfMMtUWflEuQCKTrsHrqHK4AVipcMiySNkqfSaIsDGsQMQ==",
+            "os": "linux",
+            "cpu": "arm64",
+            "libc": "musl"
+          },
+          {
+            "name": "@anthropic-ai/claude-code-linux-x64",
+            "package": "@anthropic-ai/claude-code-linux-x64",
+            "version": "2.1.331",
+            "integrity": "sha512-IpvZ9c/NopO/sr8ThWLVAUDXVAFT3auLWrhbR6wq1dgkuJfZYdTtoXf6GajE5KL9R58iTt/86OPXrJAsM4+l8g==",
+            "os": "linux",
+            "cpu": "x64",
+            "libc": "glibc"
+          },
+          {
+            "name": "@anthropic-ai/claude-code-linux-x64-musl",
+            "package": "@anthropic-ai/claude-code-linux-x64-musl",
+            "version": "2.1.331",
+            "integrity": "sha512-LZLU4vTmzNeExLi6+om9FminQf/PeAOe6l3YLp2cUoTA+I5/tAUMeoV9xSkDzlerocGry4LifMpT7QPrc+UOHA==",
+            "os": "linux",
+            "cpu": "x64",
+            "libc": "musl"
+          },
+          {
+            "name": "@anthropic-ai/claude-code-win32-arm64",
+            "package": "@anthropic-ai/claude-code-win32-arm64",
+            "version": "2.1.331",
+            "integrity": "sha512-rhk1ZSjovZftD9dQr02X/FiMNh/xHzMSYZMQ1d4xfwCC0Isa4OlUaLjaU83AAFvmaALpg7usjEYYho3PFy0zLg==",
+            "os": "win32",
+            "cpu": "arm64"
+          },
+          {
+            "name": "@anthropic-ai/claude-code-win32-x64",
+            "package": "@anthropic-ai/claude-code-win32-x64",
+            "version": "2.1.331",
+            "integrity": "sha512-bCT94qVLXKzQTofnw8UuAYU95C7rt6oS38Nr1cZfNc/eX+iZhG1oEvAwgmc9nsPf2QhP2Z93uT6bu3cY5Cw7Bw==",
+            "os": "win32",
+            "cpu": "x64"
+          }
+        ]
       }
     },
     {
@@ -155,26 +232,77 @@
       "name": "Codex",
       "kind": "program",
       "version": "0.173.0",
-      "sha256": {
-        "x64": "9f2e6e3cc1979d74c262aab702db9c1140d3c7480594e7bc02955544ccd24619",
-        "arm64": "a85c2cbc13783d191e1828c2474e86099a6d9350dddff42aa5fd88b6d07c39cc",
-        "code-mode-host-x64": "637c7ff464ad1fc2bc5f21cafb4ceef4a638f9d247f762b754d295bb10faa61d",
-        "code-mode-host-arm64": "7cfb7a5aa5d80639a0986cb1b4efc12c73468aaf5cf8dbf381c4c1badb60305b"
-      },
       "license": "Apache-2.0",
       "releaseUrl": "https://github.com/openai/codex/releases",
       "repositoryUrl": "https://github.com/openai/codex",
       "lane": "hourly",
       "upstream": {
-        "type": "github-release",
-        "repo": "openai/codex",
-        "tagPrefix": "rust-v",
-        "assets": {
-          "x64": "codex-x86_64-unknown-linux-musl.tar.gz",
-          "arm64": "codex-aarch64-unknown-linux-musl.tar.gz",
-          "code-mode-host-x64": "codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
-          "code-mode-host-arm64": "codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz"
-        }
+        "type": "npm",
+        "package": "@openai/codex"
+      },
+      "install": {
+        "manager": "bun",
+        "dir": "guest-agent/tools/codex",
+        "prefix": "/opt/tools/codex",
+        "bin": "codex",
+        "entry": "bun",
+        "trustedDependencies": [],
+        "packages": [
+          {
+            "name": "@openai/codex",
+            "package": "@openai/codex",
+            "version": "0.173.0",
+            "integrity": "sha512-DmeLXq5gNEktKqi4k3/VolB8oS5g36gtGbd5Oovuwj7wk5pRbtRb90KOvtUz4+2nZPh2GKC0apNxkVyYz/OD1A=="
+          },
+          {
+            "name": "@openai/codex-darwin-arm64",
+            "package": "@openai/codex",
+            "version": "0.173.0-darwin-arm64",
+            "integrity": "sha512-9Xiqrm1bVDOBQUfJudKTVQZDVZeCtiDUuShI0donyHGffi6aGMZZsf/FnSkvLyg6sL5SoVCBXpQ4dKremESHPw==",
+            "os": "darwin",
+            "cpu": "arm64"
+          },
+          {
+            "name": "@openai/codex-darwin-x64",
+            "package": "@openai/codex",
+            "version": "0.173.0-darwin-x64",
+            "integrity": "sha512-P1FTVNIIQKrl5scKxTnpuUIrZUoCnIV9LdoL2I2vB83SUeebFATu/5M+BrZg8bnvR5IoXuu5KSv4kaDKUkgVXg==",
+            "os": "darwin",
+            "cpu": "x64"
+          },
+          {
+            "name": "@openai/codex-linux-arm64",
+            "package": "@openai/codex",
+            "version": "0.173.0-linux-arm64",
+            "integrity": "sha512-OBxW5N8u2/HvI7NPfcZbT7xivaOZhaM53CYtbzsK/V4iSAKd9YndG72gZNuP9hUFm9bDyj5Zk+uUALxaV/NB7g==",
+            "os": "linux",
+            "cpu": "arm64"
+          },
+          {
+            "name": "@openai/codex-linux-x64",
+            "package": "@openai/codex",
+            "version": "0.173.0-linux-x64",
+            "integrity": "sha512-1iXZmfXdp3fWRIAeqrExaXVubw695SpJS/HEMM7dfwTVkUdbGK1fVLkQIFT68HNwOAUkHZpvjEDargiRzNfBAg==",
+            "os": "linux",
+            "cpu": "x64"
+          },
+          {
+            "name": "@openai/codex-win32-arm64",
+            "package": "@openai/codex",
+            "version": "0.173.0-win32-arm64",
+            "integrity": "sha512-Q/em3nB73EnJJqu2ODtbOtP/D41SYa+H+0GCQt3N6GYN142yKcquyLvqgk4cHJCecZt7Xk14vdoCvJQkf0JRyw==",
+            "os": "win32",
+            "cpu": "arm64"
+          },
+          {
+            "name": "@openai/codex-win32-x64",
+            "package": "@openai/codex",
+            "version": "0.173.0-win32-x64",
+            "integrity": "sha512-17keDGye1/cshxAZrRfFaiJObm6WaEjzXw91Knp/l4G2RMQIsFSch35sG2Sz5YXFAkiFDV37KNrsU5rqkQ/w7g==",
+            "os": "win32",
+            "cpu": "x64"
+          }
+        ]
       }
     }
   ]

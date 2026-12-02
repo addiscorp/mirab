@@ -59,9 +59,59 @@ opens the next section.
   - Claude Code 2.1.310 → 2.1.331 (its `stable` release manifest).
 
   Codex 0.173.0 and the Ubuntu base digest are unchanged.
+- **Guest image: Claude Code and Codex install with their makers' own npm
+  packages, pinned by lockfile** (`guest-agent/tools/<name>/`, aps#29,
+  avacanada/ava#128). The image copied single binaries out of release
+  archives, each pinned by a sha256 of ours; that missed Codex's
+  `codex-code-mode-host`. Now each tool is a package directory
+  (`package.json` with the exact version, `bun.lock` with every package it
+  pulls in, per platform, by the registry's sha512), installed by
+  `bun install --frozen-lockfile --production --ignore-scripts` into
+  `/opt/tools/<name>`. `/usr/local/bin/claude` links to Claude Code's native
+  binary; `/usr/local/bin/codex` runs Codex's JS launcher with the image's
+  Bun, not Node. No install script runs (`"trustedDependencies": []` and
+  `--ignore-scripts`). Neither CLI updates itself:
+  `/etc/claude-code/managed-settings.json` sets `DISABLE_AUTOUPDATER=1`, and
+  `/etc/codex/config.toml` sets `check_for_update_on_startup = false`. Same
+  versions (Claude Code 2.1.331, Codex 0.173.0); the image is about 45 MB
+  larger (Codex's package also carries `rg`, `bwrap` and its voice host).
+- **`guest-agent/components.json` and a release's `<version>/components.json`:
+  the `claude` and `codex` entries** have no `sha256` map any more. Instead:
+  `upstream` is `{ "type": "npm", "package": …, "distTag"?: "stable" }`, and
+  `install` is `{ "manager": "bun", "dir", "prefix", "bin", "entry":
+  "link" | "bun", "trustedDependencies": [], "packages": [{ "name", "package", "version",
+  "integrity", "os"?, "cpu"?, "libc"?, "hasInstallScript"? }] }`, the tool's
+  own package first. Readers of the inventory (the /inside page) read
+  versions and integrity from there.
+- **`scripts/check-updates.ts`: a Claude Code or Codex update** is the new
+  version from the registry (`@anthropic-ai/claude-code`'s `stable` dist-tag,
+  `@openai/codex`'s `latest`). The PR bumps the tool's `package.json`,
+  regenerates its `bun.lock` with `bun install --lockfile-only` (the pinned
+  Bun, against the registry) and lists the new lockfile's packages in the
+  inventory, in one commit, and the PR body names the packages the relock
+  added or removed and any that declare install scripts. Every tool is
+  relocked when the pinned Bun moves, with that Bun (the propose jobs set up
+  the proposal's Bun), and a relock that pulls in anything but the tool and
+  its platform packages is refused. The per-asset digest checks for these tools
+  (Claude Code's release manifest, Codex's GitHub assets) are gone; both stay
+  in the hourly lane.
 
 ### Added
 
+- **A release's `<version>/components.json` lists every Ubuntu package in the
+  guest image, with its version** (`ubuntu.installed.x64` and `.arm64`:
+  `[{ "package", "version" }]`, from `dpkg-query` at image build;
+  `bun scripts/guest-components.ts --publish`).
+- **`guest-agent/tools-check.sh`: each agent CLI makes a real tool call,
+  offline**, in every rootfs build (`scripts/build-vm-guest.sh`) and inside a
+  task VM (vm-linux CI): with Ava's flags, against a stand-in model API on
+  127.0.0.1, a fresh nonce comes back through Claude Code's Bash tool and
+  Codex's exec tool in its code-mode host. Also each CLI's version and its
+  own doctor. No account, no secret.
+- **`bun scripts/guest-components.ts --check-installed`**: every rootfs build
+  fails unless the image installed exactly each lockfile's packages for its
+  platform (a platform package that 404'd, or a musl build next to the glibc
+  one, both used to install without an error).
 - **The release archive pins the VM manifest** (`mirab-<platform>.tar.gz`,
   `lib/release.json` `vm_manifest`; `src/isolation/image.ts`
   `VM_MANIFEST_PINS`). A packaged mirab refuses a
@@ -128,13 +178,9 @@ opens the next section.
   tool call through a second program, `codex-code-mode-host`, which the image
   didn't have: every tool failed ("failed to spawn code-mode host
   /usr/local/bin/codex-code-mode-host: host executable was not found") and
-  the task changed nothing. The image now has it at
-  `/usr/local/bin/codex-code-mode-host` (mode 755), from the same
-  `rust-v0.173.0` release. It is two more assets of the `codex` entry (one
-  version, digests `code-mode-host-x64` and `code-mode-host-arm64`), so a
-  Codex update moves both or neither; `scripts/guest-components.ts` refuses
-  an entry whose digests and upstream assets differ. The compressed image
-  grows by about 25 MB.
+  the task changed nothing. Codex now comes from its own npm package (see
+  Changed), whose platform package carries the host next to `codex`, where
+  Codex looks for it. Every image build checks that Codex starts it.
 - **A host a `task` was refused is no longer an escalation** (`mirab
   control`'s `task`). The station refused it, as it should, and also recorded
   an ask for a person under `<config dir>/asks/`: it showed in `mirab
