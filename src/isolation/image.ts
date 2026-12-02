@@ -54,9 +54,17 @@ export const RELEASES = 'https://mirab-releases.addis.gg'
 export const MIRAB_VERSION: string = pkg.version
 
 /** lib/release.json in a packaged mirab (scripts/package.sh); a checkout or
- *  the npm library has none. */
-const STAMP_PATH = join(import.meta.dir, '..', '..', 'release.json')
+ *  the npm library has none. Undefined where this module runs bundled under
+ *  Node (the spawn worker), which has no `import.meta.dir`. */
+const STAMP_PATH: string | undefined = (() => {
+  try {
+    return join(import.meta.dir, '..', '..', 'release.json')
+  } catch {
+    return undefined
+  }
+})()
 const STAMP: Record<string, unknown> | undefined = (() => {
+  if (!STAMP_PATH) return undefined
   try {
     const stamped = JSON.parse(readFileSync(STAMP_PATH, 'utf8'))
     return stamped && typeof stamped === 'object' && !Array.isArray(stamped)
@@ -96,7 +104,7 @@ export const VM_MANIFEST_PINS: VmManifestPins | undefined = (() => {
  *  with its own identity. Undefined outside a packaged mirab, or where there
  *  is none (Linux). */
 export function bundledVz(): string | undefined {
-  if (!STAMP) return undefined
+  if (!STAMP || !STAMP_PATH) return undefined
   const path = join(STAMP_PATH, '..', '..', 'libexec', 'mirab-vz')
   try {
     accessSync(path, constants.X_OK)
