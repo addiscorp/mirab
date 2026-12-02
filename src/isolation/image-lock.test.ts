@@ -6,11 +6,14 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { readdirSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { gzipSync } from 'node:zlib'
-import { writeVmManifest } from '../../scripts/vm-release'
+import {
+  latestJson,
+  publishGuest,
+  throwawayKey,
+  versionAt,
+} from '../../scripts/fixtures/guest-bucket'
 import {
   ensureVmImage,
-  MIRAB_RELEASE,
   VM_PLATFORMS,
   vmImagePaths,
   type VmPlatform,
@@ -24,7 +27,9 @@ const contents = Object.fromEntries(
     Buffer.from(`${role} bytes for the lock test `.repeat(20_000)),
   ]),
 ) as Record<string, Buffer>
-const rootfsPath = `${MIRAB_RELEASE}/vm/${platform}/${names.rootfs}.gz`
+const key = throwawayKey()
+const version = versionAt(1_796_225_574)
+const rootfsPath = `${version}/${platform}/${names.rootfs}.gz`
 
 let requests: string[] = []
 let bucket = new Map<string, Buffer>()
@@ -70,34 +75,22 @@ afterAll(() => server.stop(true))
 const base = `http://127.0.0.1:${server.port}`
 
 async function publish(dir: string) {
-  await mkdir(join(dir, platform), { recursive: true })
-  for (const [role, name] of Object.entries(names))
-    await writeFile(
-      join(dir, platform, `${name}.gz`),
-      gzipSync(contents[role]!),
-    )
-  await writeVmManifest(dir, { commit: 'abc123' })
-  bucket = new Map([
-    [
-      `${MIRAB_RELEASE}/vm/manifest.json`,
-      await readFile(join(dir, 'manifest.json')),
-    ],
-  ])
-  for (const name of Object.values(names))
-    bucket.set(
-      `${MIRAB_RELEASE}/vm/${platform}/${name}.gz`,
-      await readFile(join(dir, platform, `${name}.gz`)),
-    )
+  bucket = await publishGuest(dir, {
+    version,
+    key,
+    contents: { [platform]: contents },
+  })
+  bucket.set('latest.json', latestJson(version))
 }
 
 const image = resolve(import.meta.dir, 'image.ts')
 /** Each child waits for the same instant, then asks for the image. */
 const child = `
-const [configDir, base, at] = process.argv.slice(-3)
+const [configDir, base, at, publicKey] = process.argv.slice(-4)
 const { ensureVmImage } = await import(${JSON.stringify(image)})
 await Bun.sleep(Math.max(0, Number(at) - Date.now()))
 try {
-  console.log(JSON.stringify({ ok: await ensureVmImage({ configDir, base, platform: 'linux-x64' }) }))
+  console.log(JSON.stringify({ ok: await ensureVmImage({ configDir, base, platform: 'linux-x64', publicKey, bundledVz: null, stampDamaged: null }) }))
 } catch (e) {
   console.log(JSON.stringify({ error: e.message }))
 }
@@ -106,10 +99,21 @@ try {
 async function together(configDir: string, n: number) {
   const at = Date.now() + 2_000
   const procs = Array.from({ length: n }, () =>
-    Bun.spawn([process.execPath, '-e', child, configDir, base, String(at)], {
-      stdout: 'pipe',
-      stderr: 'pipe',
-    }),
+    Bun.spawn(
+      [
+        process.execPath,
+        '-e',
+        child,
+        configDir,
+        base,
+        String(at),
+        key.publicPem,
+      ],
+      {
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    ),
   )
   return Promise.all(
     procs.map(async (p) => {
@@ -174,7 +178,13 @@ describe('the stall timeout', () => {
       const config = join(root, 'config')
       const started = Date.now()
       await expect(
-        ensureVmImage({ configDir: config, base, platform, idleMs: 300 }),
+        ensureVmImage({
+          configDir: config,
+          base,
+          platform,
+          idleMs: 300,
+          publicKey: key.publicPem,
+        }),
       ).rejects.toThrow(/stalled: no bytes for 300 ms/)
       expect(Date.now() - started).toBeLessThan(5_000)
       expect(readdirSync(vmImagePaths(config).dir)).toEqual([])
@@ -196,7 +206,13 @@ describe('the stall timeout', () => {
       // Each 64-byte piece comes 50 ms apart, well inside the 300 ms limit,
       // but the whole body takes far longer than it.
       expect(
-        await ensureVmImage({ configDir: config, base, platform, idleMs: 300 }),
+        await ensureVmImage({
+          configDir: config,
+          base,
+          platform,
+          idleMs: 300,
+          publicKey: key.publicPem,
+        }),
       ).toBe('downloaded')
       expect(Date.now() - started).toBeGreaterThan(
         Math.min(3_000, (size / 64) * 50 * 0.8),

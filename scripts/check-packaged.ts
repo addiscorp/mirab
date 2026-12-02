@@ -6,9 +6,9 @@
 //   <root>/libexec/bun scripts/check-packaged.ts <root>/lib <release> [--vz]
 //
 // It imports <lib>/src/isolation/image.ts (the shipped code, not this
-// checkout's) and checks that it is the release it was packaged as, that it
-// pins that release's VM manifest, that its stamp is not damaged, and with
-// --vz (a Mac) that it uses the mirab-vz shipped next to it.
+// checkout's) and checks that it is the release it was packaged as, that its
+// stamp names the mirab-guest key its source holds and is not damaged, and
+// with --vz (a Mac) that it uses the mirab-vz shipped next to it.
 import { realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
@@ -23,9 +23,14 @@ export async function checkPackaged(
     problems.push(`MIRAB_RELEASE is ${image.MIRAB_RELEASE}, not ${release}`)
   if (image.VM_STAMP_DAMAGED)
     problems.push(`its stamp is damaged: ${image.VM_STAMP_DAMAGED}`)
-  const pin = image.VM_MANIFEST_PINS?.[release]
-  if (typeof pin !== 'string' || !/^[0-9a-f]{64}$/.test(pin))
-    problems.push(`it pins no VM manifest for ${release}`)
+  const guest = await import(
+    join(resolve(lib), 'src', 'isolation', 'guest-image.ts')
+  )
+  const key = guest.keyFingerprint(guest.GUEST_PUBLIC_KEY)
+  if (image.GUEST_KEY_STAMPED !== key)
+    problems.push(
+      `its stamp names guest key ${image.GUEST_KEY_STAMPED ?? 'none'}, not its source's ${key}`,
+    )
   if (vz) {
     const want = realpathSync(join(resolve(lib), '..', 'libexec', 'mirab-vz'))
     const got = image.bundledVz()
@@ -45,6 +50,6 @@ if (import.meta.main) {
   for (const p of problems) console.error(`check-packaged: ${p}`)
   if (problems.length) process.exit(1)
   console.log(
-    `${lib}: mirab ${release} pins its VM manifest${rest.includes('--vz') ? ' and uses its own mirab-vz' : ''}`,
+    `${lib}: mirab ${release} stamps its mirab-guest key${rest.includes('--vz') ? ' and uses its own mirab-vz' : ''}`,
   )
 }

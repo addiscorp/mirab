@@ -65,6 +65,8 @@ export interface ControlOptions {
   vm?: {
     base?: string
     version?: string
+    /** The mirab-guest key the stand-in bucket signs with. */
+    publicKey?: string
     /** null: a machine with no published image. */
     platform?: VmPlatform | null
     backendReady?: (host: HostConfig) => boolean
@@ -238,6 +240,9 @@ export async function serveControl(o: ControlOptions): Promise<void> {
           want: true,
           base: o.vm?.base,
           version: o.vm?.version,
+          publicKey: o.vm?.publicKey,
+          // prepare rolls forward: a newer `latest` replaces the installed image.
+          update: true,
           platform,
           backendReady: o.vm?.backendReady,
           signal: gone.signal,

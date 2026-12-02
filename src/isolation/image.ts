@@ -1,22 +1,22 @@
-// The published microVM guest image: built by the release workflow for each
-// VM platform, published next to mirab's own release, and fetched here on
-// first VM use into <config dir>/vm/, so `mirab spawn --vm` works without
-// building anything.
+// The published microVM guest image, mirab-guest: a rolling release built by
+// guest.yml for each VM platform (src/isolation/guest-image.ts has its
+// versions, layout and signature), fetched here on first VM use into
+// <config dir>/vm/, so `mirab spawn --vm` works without building anything.
 //
-// Layout of one release on mirab-releases.addis.gg (R2 mirab-releases; directories are
-// the release's full version with no "v", scripts/vm-release.ts writes vm/):
-//   <release>/vm/manifest.json            VmManifest (sha256 of every file)
-//   <release>/vm/<platform>/<name>.gz     one gzip per role
-// Every file is checked against the manifest's sha256 (compressed and
-// unpacked) before it replaces anything; the manifest itself must name this
-// release and this CLI's guest protocol. At boot the guest agent handshake
+// mirab resolves mirab-guest/latest.json (or a version it was told to use),
+// fetches that version's manifest and signature, and verifies the signature
+// with the key in its own source before trusting any field. The manifest must
+// name that version and a guest protocol and minimum mirab this copy meets;
+// then every file is checked against its sha256 (compressed and unpacked)
+// before it replaces anything. At boot the guest agent handshake
 // (session.ts checkGuestProtocol) checks the protocol once more.
 //
-// The manifest's own sha256 is pinned in a packaged mirab (lib/release.json
-// `vm_manifest`, VM_MANIFEST_PINS), so whoever controls the bucket can't
-// swap the image under a mirab whose archive was pinned. On macOS a packaged
-// mirab carries its own mirab-vz (libexec/, bundledVz) and never downloads
-// the manifest's.
+// An installed, compatible image is used offline. `prepare` (update: true)
+// looks for a newer `latest`: it never installs one older than the installed
+// image unless that version is named, and keeps the installed image, saying
+// why, when `latest` can't be reached or this mirab can't run it. On macOS a
+// packaged mirab carries its own mirab-vz (libexec/, bundledVz) and never
+// downloads the manifest's.
 import { createHash, randomBytes } from 'node:crypto'
 import {
   accessSync,
@@ -47,16 +47,25 @@ import { pipeline } from 'node:stream/promises'
 import { createGunzip } from 'node:zlib'
 import { z } from 'zod'
 import pkg from '../../package.json'
+import {
+  GUEST_PUBLIC_KEY,
+  guestLatestSchema,
+  guestManifestSchema,
+  guestVersionEpoch,
+  guestVersionSchema,
+  incompatibility,
+  keyFingerprint,
+  verifyGuestSignature,
+  type GuestFileEntry,
+  type GuestManifest,
+} from './guest-image'
 import { GUEST_PROTOCOL } from './session'
 
-/** Where mirab's releases and guest images live. */
+/** Where mirab's releases live. */
 export const RELEASES = 'https://mirab-releases.addis.gg'
+/** Where mirab-guest lives: the same bucket, its own prefix (APS 12). */
+export const GUEST_RELEASES = `${RELEASES}/mirab-guest`
 export const MIRAB_VERSION: string = pkg.version
-
-/** The sha256 of each `<release>/vm/manifest.json` this copy of mirab
- *  accepts, by release: the canary's and the stable one its promotion writes
- *  (scripts/vm-release.ts `pins`). */
-export type VmManifestPins = Readonly<Record<string, string>>
 
 /** What a mirab's `lib/` says about how it was released. */
 export interface ReleaseStamp {
@@ -64,10 +73,11 @@ export interface ReleaseStamp {
   packaged: boolean
   /** The release it was packaged as; undefined unpackaged or damaged. */
   release?: string
-  /** `vm_manifest`: undefined for no pins (unpackaged, or a stamp written
-   *  without a vm dir); `{}`, refusing every manifest, when the stamp is damaged. */
-  pins?: VmManifestPins
-  /** Why the stamp can't be trusted: it exists but can't be read or parsed. */
+  /** `guest_key`: the fingerprint of the mirab-guest key it was packaged
+   *  with (GUEST_PUBLIC_KEY's, or the stamp is damaged). */
+  guestKey?: string
+  /** Why the stamp can't be trusted: it exists but can't be read or parsed,
+   *  or names a guest key this source doesn't hold. Every image is refused. */
   damaged?: string
   /** `<lib>/../libexec/mirab-vz` when packaged and executable. */
   bundledVz?: string
@@ -75,16 +85,21 @@ export interface ReleaseStamp {
 
 const stampSchema = z.object({
   version: z.string().min(1),
-  vm_manifest: z
-    .record(z.string(), z.string().regex(/^[0-9a-f]{64}$/))
+  guest_key: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
     .optional(),
 })
 
 /** Read `<lib>/release.json`, the stamp scripts/package.sh writes. Only a
  *  missing file means "not packaged" (a checkout, the npm library). A stamp
- *  that exists but is empty, cut short, unreadable or malformed fails
- *  closed: it pins nothing, so every VM manifest is refused, and says why. */
-export function readStamp(lib: string | undefined): ReleaseStamp {
+ *  that exists but is empty, cut short, unreadable or malformed, or that
+ *  names another guest key than this source's, fails closed: every VM image
+ *  is refused, and it says why. */
+export function readStamp(
+  lib: string | undefined,
+  publicKey = GUEST_PUBLIC_KEY,
+): ReleaseStamp {
   if (!lib) return { packaged: false }
   const path = join(lib, 'release.json')
   let text: string
@@ -104,17 +119,22 @@ export function readStamp(lib: string | undefined): ReleaseStamp {
       `${path} is malformed: ${(e as Error).message.split('\n')[0]}`,
     )
   }
+  const key = keyFingerprint(publicKey)
+  if (parsed.guest_key && parsed.guest_key !== key)
+    return damaged(
+      lib,
+      `${path} names guest key ${parsed.guest_key}, but this mirab's source holds ${key}`,
+    )
   return {
     packaged: true,
     release: parsed.version,
-    pins: parsed.vm_manifest,
+    ...(parsed.guest_key ? { guestKey: parsed.guest_key } : {}),
     bundledVz: executable(join(lib, '..', 'libexec', 'mirab-vz')),
   }
 }
 
 const damaged = (lib: string, why: string): ReleaseStamp => ({
   packaged: true,
-  pins: {},
   damaged: why,
   bundledVz: executable(join(lib, '..', 'libexec', 'mirab-vz')),
 })
@@ -145,12 +165,9 @@ const STAMP: ReleaseStamp = readStamp(
  *  checkout there is none, and the package version stands in. */
 export const MIRAB_RELEASE: string = STAMP.release ?? pkg.version
 
-/** What the release stamped into lib/release.json (`vm_manifest`), so the
- *  archive Ava pins by sha256 also vouches for the VM manifest it fetches.
- *  Undefined for a build with no stamp (a checkout, the npm library, a local
- *  scripts/package.sh run): those trust the manifest as fetched. A damaged
- *  stamp pins nothing, so every manifest is refused (VM_STAMP_DAMAGED). */
-export const VM_MANIFEST_PINS: VmManifestPins | undefined = STAMP.pins
+/** The guest key this copy's stamp names (lib/release.json `guest_key`):
+ *  GUEST_PUBLIC_KEY's fingerprint in a packaged mirab, undefined elsewhere. */
+export const GUEST_KEY_STAMPED: string | undefined = STAMP.guestKey
 
 /** Why this copy's lib/release.json can't be trusted, if it can't. */
 export const VM_STAMP_DAMAGED: string | undefined = STAMP.damaged
@@ -186,7 +203,7 @@ export function vmImagePaths(configDir: string) {
   }
 }
 
-/** The VM platforms a release publishes, and the file each role is built as. */
+/** The VM platforms mirab-guest publishes, and the file each role is built as. */
 export const VM_PLATFORMS = {
   'linux-x64': { kernel: 'vmlinux', rootfs: 'rootfs.ext4' },
   'darwin-x64': { kernel: 'bzImage', rootfs: 'rootfs.ext4', vz: 'mirab-vz' },
@@ -208,48 +225,28 @@ export const vmPlatform = (
     ? (`${platform}-${arch}` as VmPlatform)
     : undefined
 
+export type VmFileEntry = GuestFileEntry
+export type VmManifest = GuestManifest
+
 const hex = z.string().regex(/^[0-9a-f]{64}$/)
 const size = z.number().int().nonnegative()
-const entry = z.object({
-  /** Relative to the manifest: `<platform>/<name>.gz`. */
-  file: z
-    .string()
-    .regex(/^(linux-x64|darwin-x64|darwin-arm64)\/[A-Za-z0-9._-]+\.gz$/),
-  sha256: hex,
-  size,
-  unpacked: z.object({ sha256: hex, size }),
-})
-export type VmFileEntry = z.infer<typeof entry>
-export const vmManifestSchema = z.object({
-  version: z.string(),
-  protocol: z.number().int(),
-  commit: z.string(),
-  platforms: z.object({
-    'linux-x64': z.object({ kernel: entry, rootfs: entry }).optional(),
-    'darwin-x64': z
-      .object({ kernel: entry, rootfs: entry, vz: entry })
-      .optional(),
-    'darwin-arm64': z
-      .object({
-        kernel: entry,
-        rootfs: entry,
-        vz: entry,
-        agent: entry.optional(),
-      })
-      .optional(),
-  }),
-})
-export type VmManifest = z.infer<typeof vmManifestSchema>
 
-/** <config dir>/vm/image.json for a published image (`bun run vm:image` writes its own shape). */
+/** <config dir>/vm/image.json for a published image (`bun run vm:image` writes
+ *  its own shape). A record from before mirab-guest (a mirab release's own
+ *  image) doesn't parse, so that image counts as not installed. */
 const recordSchema = z.object({
   source: z.literal('release'),
-  version: z.string(),
+  name: z.literal('mirab-guest'),
+  version: guestVersionSchema,
   platform: z.string(),
   protocol: z.number().int(),
+  min_mirab: z.string(),
   commit: z.string(),
-  /** sha256 of the manifest it was installed from (none before pins). */
-  manifest: hex.optional(),
+  /** sha256 of the signed manifest it was installed from. */
+  manifest: hex,
+  /** Fingerprint of the key that manifest verified with: after a key
+   *  rotation, an image installed under the old key is fetched again. */
+  key: hex,
   files: z.record(z.string(), z.object({ sha256: hex, size })),
 })
 type ImageRecord = z.infer<typeof recordSchema>
@@ -280,9 +277,8 @@ function readRecord(configDir: string): ImageRecord | 'local' | undefined {
 
 const rolesOf = (platform: VmPlatform) =>
   Object.keys(VM_PLATFORMS[platform]) as VmRole[]
-/** Roles a release may lack: releases before macOS guests have no agent,
- *  and their image still runs Linux VMs (`mirab image pull macos` says why it
- *  can't go on). */
+/** Roles an image may lack: one without the macOS guest agent still runs
+ *  Linux VMs (`mirab image pull macos` says why it can't go on). */
 const OPTIONAL_ROLES: VmRole[] = ['agent']
 /** The roles fetched from the bucket: all but the vz helper when mirab ships
  *  its own. */
@@ -291,47 +287,66 @@ const fetchedRoles = (platform: VmPlatform, bundled: string | undefined) =>
 const requiredRoles = (platform: VmPlatform, bundled: string | undefined) =>
   fetchedRoles(platform, bundled).filter((r) => !OPTIONAL_ROLES.includes(r))
 
-/** Where the pins and the bundled helper come from; tests name their own. */
+/** What an image is checked with; tests name their own. */
 export interface ReleaseTrust {
-  /** Default: this copy's stamp (VM_MANIFEST_PINS); null: unpinned. */
-  pins?: VmManifestPins | null
+  /** The mirab-guest public key (PEM). Default: GUEST_PUBLIC_KEY. */
+  publicKey?: string
   /** Default: the mirab-vz shipped with mirab (bundledVz); null: none. */
   bundledVz?: string | null
+  /** Default: why this copy's stamp is damaged (VM_STAMP_DAMAGED); null:
+   *  not damaged. A damaged stamp refuses every image. */
+  stampDamaged?: string | null
 }
 const trustOf = (o: ReleaseTrust) => ({
-  pins: o.pins === undefined ? VM_MANIFEST_PINS : (o.pins ?? undefined),
+  publicKey: o.publicKey ?? GUEST_PUBLIC_KEY,
   bundled: o.bundledVz === undefined ? bundledVz() : (o.bundledVz ?? undefined),
+  damaged:
+    o.stampDamaged === undefined
+      ? VM_STAMP_DAMAGED
+      : (o.stampDamaged ?? undefined),
 })
 
-/** The published image for this CLI version and platform is installed and intact (cheap: sizes).
- *  A pinned mirab also wants it installed from the manifest it pins. */
-export function releaseImageInstalled(
+/** The installed published image, when this mirab can run it and its files
+ *  are all there (cheap: sizes); `version` asks for that one only. */
+function installedImage(
   configDir: string,
-  version = MIRAB_RELEASE,
-  platform = vmPlatform(),
-  trust: ReleaseTrust = {},
-): boolean {
+  platform: VmPlatform | undefined,
+  trust: ReturnType<typeof trustOf>,
+  version?: string,
+): ImageRecord | undefined {
   const record = readRecord(configDir)
-  if (!platform || !record || record === 'local') return false
-  if (
-    record.version !== version ||
-    record.platform !== platform ||
-    record.protocol !== GUEST_PROTOCOL
-  )
-    return false
-  const { pins, bundled } = trustOf(trust)
-  // A pinned mirab trusts only an image from the manifest it pins: none for
-  // a release it has no pin for, and none from before pins (no `manifest`).
-  if (pins && (!pins[version] || record.manifest !== pins[version]))
-    return false
+  if (!platform || !record || record === 'local') return undefined
+  // A damaged stamp trusts no image, installed or not.
+  if (trust.damaged) return undefined
+  if (record.platform !== platform) return undefined
+  if (record.key !== keyFingerprint(trust.publicKey)) return undefined
+  if (version && record.version !== version) return undefined
+  if (incompatibility(record, GUEST_PROTOCOL)) return undefined
   const paths = vmImagePaths(configDir)
-  return requiredRoles(platform, bundled).every((role) => {
+  const intact = requiredRoles(platform, trust.bundled).every((role) => {
     try {
       return statSync(paths[role]).size === record.files[role]?.size
     } catch {
       return false
     }
   })
+  return intact ? record : undefined
+}
+
+/** The mirab-guest version installed in <config dir>/vm, if any. */
+export function installedGuestVersion(configDir: string): string | undefined {
+  const record = readRecord(configDir)
+  return record && record !== 'local' ? record.version : undefined
+}
+
+/** A published image this mirab can run is installed and intact (cheap:
+ *  sizes); `version` asks for that mirab-guest version only. */
+export function releaseImageInstalled(
+  configDir: string,
+  platform = vmPlatform(),
+  o: { version?: string } & ReleaseTrust = {},
+): boolean {
+  return !!installedImage(configDir, platform, trustOf(o), o.version)
 }
 
 /** `bun run vm:image` (or another hand build) owns <config dir>/vm: never overwrite it. */
@@ -340,10 +355,15 @@ export const localImageInstalled = (configDir: string) =>
 
 export interface EnsureOptions extends ReleaseTrust {
   configDir: string
+  /** A mirab-guest version to use (`v2026-12-02-1796225574`), installed even
+   *  when older than the one in place (a rollback). Default: `latest`. */
   version?: string
+  /** Look for a newer `latest` even with a usable image installed (`prepare`
+   *  does; a VM start doesn't, and runs offline). */
+  update?: boolean
   /** Default: this machine's; null: a machine with no published image. */
   platform?: VmPlatform | null
-  /** The release root (cli/ on the bucket); tests point it at a fake. */
+  /** The mirab-guest root (GUEST_RELEASES); tests point it at a fake. */
   base?: string
   log?: (line: string) => void
   /** Bytes as they arrive, for a progress bar: at most once per whole
@@ -382,26 +402,35 @@ interface Flight {
 const flights = new Map<string, Flight>()
 
 /**
- * Make sure <config dir>/vm holds the published guest image for this mirab
- * version and platform: nothing to do when it is already there (offline is
- * fine), otherwise download, verify and install it. Throws VmImageError with
- * the reason and the fallback when it cannot.
+ * Make sure <config dir>/vm holds a mirab-guest image this mirab can run:
+ * nothing to do when one is installed (offline is fine) unless `update` or a
+ * `version` other than the installed one asks for more; otherwise resolve
+ * the version, verify its signed manifest, download, verify and install it.
+ * Throws VmImageError with the reason and the fallback when it cannot.
  *
  * Callers at the same time share one download: in this process through
  * `flights`, across processes through a lock file in <config dir>/vm, whose
  * holder downloads while the others wait and then find the image installed.
  */
 export async function ensureVmImage(o: EnsureOptions): Promise<EnsureResult> {
-  const version = o.version ?? MIRAB_RELEASE,
-    platform = o.platform === undefined ? vmPlatform() : o.platform
+  const platform = o.platform === undefined ? vmPlatform() : o.platform
   // A hand-built image is used wherever it is, published platform or not.
   if (localImageInstalled(o.configDir)) return 'local'
   if (!platform)
     throw new VmImageError(
       `no VM image is published for ${process.platform}-${process.arch} (published: ${Object.keys(VM_PLATFORMS).join(', ')})`,
     )
+  if (o.version !== undefined && guestVersionEpoch(o.version) === undefined)
+    throw new VmImageError(
+      `${o.version} is not a mirab-guest version (v<YYYY-MM-DD in MST>-<unix epoch seconds>)`,
+    )
   const trust = trustOf(o)
-  if (releaseImageInstalled(o.configDir, version, platform, o)) {
+  if (trust.damaged)
+    throw new VmImageError(
+      `refusing every VM image: this mirab's release stamp is damaged (${trust.damaged}); reinstall mirab`,
+    )
+  const installed = installedImage(o.configDir, platform, trust, o.version)
+  if (installed && (o.version || !o.update)) {
     await sweepStages(vmImagePaths(o.configDir).dir)
     return 'installed'
   }
@@ -409,9 +438,9 @@ export async function ensureVmImage(o: EnsureOptions): Promise<EnsureResult> {
 
   const key = JSON.stringify([
     resolve(o.configDir),
-    version,
+    o.version ?? 'latest',
     platform,
-    trust.pins?.[version] ?? null,
+    keyFingerprint(trust.publicKey),
     trust.bundled ?? null,
   ])
   let flight = flights.get(key)
@@ -424,10 +453,11 @@ export async function ensureVmImage(o: EnsureOptions): Promise<EnsureResult> {
       done: download(
         {
           configDir: o.configDir,
-          version,
+          version: o.version,
+          update: !!o.update,
           platform,
           ...trust,
-          base: o.base ?? RELEASES,
+          base: o.base ?? GUEST_RELEASES,
           idleMs: o.idleMs ?? 60_000,
           log: (line) => {
             for (const c of callers) c.log?.(line)
@@ -658,33 +688,39 @@ function lockReleased(dir: string, signal: AbortSignal): Promise<void> {
   })
 }
 
+interface DownloadOptions {
+  configDir: string
+  /** Named, or undefined for `latest`. */
+  version: string | undefined
+  /** Look past an installed image for a newer `latest`. */
+  update: boolean
+  platform: VmPlatform
+  publicKey: string
+  bundled: string | undefined
+  damaged: string | undefined
+  base: string
+  idleMs: number
+  log: (line: string) => void
+  progress: (p: VmImageProgress) => void
+}
+
 async function download(
-  o: {
-    configDir: string
-    version: string
-    platform: VmPlatform
-    pins: VmManifestPins | undefined
-    bundled: string | undefined
-    base: string
-    idleMs: number
-    log: (line: string) => void
-    progress: (p: VmImageProgress) => void
-  },
+  o: DownloadOptions,
   signal: AbortSignal,
 ): Promise<EnsureResult> {
-  const { version, platform } = o
   const paths = vmImagePaths(o.configDir)
   await mkdir(paths.dir, { recursive: true, mode: 0o700 })
   const lock = await takeLock(paths.dir, signal)
   try {
     // Another process may have installed it while this one waited.
-    const trust = {
-      pins: o.pins ?? null,
-      bundledVz: o.bundled ?? null,
-    }
-    if (releaseImageInstalled(o.configDir, version, platform, trust))
-      return 'installed'
     if (localImageInstalled(o.configDir)) return 'local'
+    const now = installedImage(
+      o.configDir,
+      o.platform,
+      { publicKey: o.publicKey, bundled: o.bundled, damaged: o.damaged },
+      o.version,
+    )
+    if (now && (o.version || !o.update)) return 'installed'
     await sweepStages(paths.dir)
 
     // Every fetch and every body stops on `signal`, or when no byte has come
@@ -742,64 +778,111 @@ function idle(ms: number, outer: AbortSignal, onBytes: () => void) {
   }
 }
 
-async function fetchAndInstall(
-  o: {
-    version: string
-    platform: VmPlatform
-    pins: VmManifestPins | undefined
-    bundled: string | undefined
-    base: string
-    log: (line: string) => void
-    progress: (p: VmImageProgress) => void
-  },
-  paths: ReturnType<typeof vmImagePaths>,
+/** GET `url` as bytes; undefined on a 404. Network trouble is `offline`. */
+async function getBytes(
+  url: string,
   watchdog: ReturnType<typeof idle>,
-): Promise<EnsureResult> {
-  const { version, platform, pins, bundled, base, log } = o
-  const url = `${base}/${version}/vm/manifest.json`
-  const pin = pins?.[version]
-  // A pinned mirab fetches no manifest it has no pin for.
-  if (pins && !pin)
-    throw new VmImageError(
-      Object.keys(pins).length === 0 && VM_STAMP_DAMAGED
-        ? `refusing the VM image for mirab ${version}: this mirab's release stamp is damaged (${VM_STAMP_DAMAGED}), so it pins no VM manifest; reinstall mirab`
-        : `refusing the VM image for mirab ${version}: this mirab pins the VM manifest of ${Object.keys(pins).join(', ') || 'no release'} only`,
-    )
-  const offline = (why: string) =>
-    new VmImageError(
-      `could not fetch the VM image for mirab ${version} (${platform}) from ${url}: ${why}; ${VM_IMAGE_FALLBACK_HINT}`,
-    )
+  offline: (why: string) => VmImageError,
+): Promise<Buffer | undefined> {
   let res: Response
   try {
     res = await fetch(url, { signal: watchdog.signal })
   } catch (e) {
     throw offline((e as Error).message)
   }
-  if (!res.ok)
-    throw offline(
-      res.status === 404
-        ? `HTTP 404, no image was published for this version`
-        : `HTTP ${res.status}`,
-    )
-  let raw: Buffer
+  if (res.status === 404) {
+    await res.body?.cancel().catch(() => {})
+    return undefined
+  }
+  if (!res.ok) throw offline(`HTTP ${res.status}`)
   try {
-    raw = Buffer.from(await res.arrayBuffer())
+    return Buffer.from(await res.arrayBuffer())
   } catch (e) {
     throw offline((e as Error).message)
   }
-  const manifestSha = createHash('sha256').update(raw).digest('hex')
-  if (pin) {
-    if (manifestSha !== pin)
-      throw new VmImageError(
-        `refusing the VM image manifest ${url}: its sha256 ${manifestSha} is not the one this mirab release pins (${pin}); the bucket does not hold the image this mirab was released with`,
-      )
-  } else
-    log(
-      `the VM image manifest for mirab ${version} is not pinned (this mirab is not a packaged release): trusting ${url} as fetched`,
+}
+
+async function fetchAndInstall(
+  o: DownloadOptions,
+  paths: ReturnType<typeof vmImagePaths>,
+  watchdog: ReturnType<typeof idle>,
+): Promise<EnsureResult> {
+  const { platform, publicKey, bundled, base, log } = o
+  if (o.damaged)
+    throw new VmImageError(
+      `refusing every VM image: this mirab's release stamp is damaged (${o.damaged}); reinstall mirab`,
     )
+  const installed = installedImage(o.configDir, platform, {
+    publicKey,
+    bundled,
+    damaged: o.damaged,
+  })
+  const keep = (why: string): EnsureResult => {
+    log(`${why}; keeping the installed mirab-guest ${installed!.version}`)
+    return 'installed'
+  }
+  const offline = (url: string) => (why: string) =>
+    new VmImageError(
+      `could not fetch the VM image (mirab-guest ${o.version ?? 'latest'}, ${platform}) from ${url}: ${why}; ${VM_IMAGE_FALLBACK_HINT}`,
+    )
+
+  // Which version: the one named, or the one `latest` points at.
+  let version = o.version
+  if (!version) {
+    const url = `${base}/latest.json`
+    let latest: string
+    try {
+      const raw = await getBytes(url, watchdog, offline(url))
+      if (!raw) throw offline(url)('HTTP 404, no mirab-guest is published')
+      const parsed = guestLatestSchema.safeParse(
+        (() => {
+          try {
+            return JSON.parse(raw.toString('utf8'))
+          } catch {
+            return undefined
+          }
+        })(),
+      )
+      if (!parsed.success)
+        throw new VmImageError(
+          `${url} is malformed: it names no mirab-guest version`,
+        )
+      latest = parsed.data.version
+    } catch (e) {
+      if (installed && e instanceof VmImageError && !watchdog.signal.aborted)
+        return keep(`could not check for a newer VM image (${e.message})`)
+      throw e
+    }
+    if (installed) {
+      if (latest === installed.version) return 'installed'
+      // `latest` older than what is installed: never on its own say-so.
+      if (guestVersionEpoch(latest)! < guestVersionEpoch(installed.version)!)
+        return keep(
+          `refusing to downgrade the VM image: latest is mirab-guest ${latest}, older than the installed ${installed.version} (name that version to roll back on purpose)`,
+        )
+    }
+    version = latest
+  }
+
+  // The manifest and its signature; the signature is checked before a single
+  // field of the manifest is read.
+  const url = `${base}/${version}/manifest.json`
+  const raw = await getBytes(url, watchdog, offline(url))
+  if (!raw)
+    throw offline(url)(`HTTP 404, mirab-guest ${version} is not published`)
+  const sigText = await getBytes(`${url}.sig`, watchdog, offline(`${url}.sig`))
+  if (!sigText)
+    throw new VmImageError(
+      `refusing the VM image manifest ${url}: it has no signature (${url}.sig)`,
+    )
+  if (!(await verifyGuestSignature(raw, sigText.toString('utf8'), publicKey)))
+    throw new VmImageError(
+      `refusing the VM image manifest ${url}: its signature does not verify with this mirab's mirab-guest key (${keyFingerprint(publicKey)}); the manifest was changed, or signed by another key`,
+    )
+  const manifestSha = createHash('sha256').update(raw).digest('hex')
   let manifest: VmManifest
   try {
-    manifest = vmManifestSchema.parse(JSON.parse(raw.toString('utf8')))
+    manifest = guestManifestSchema.parse(JSON.parse(raw.toString('utf8')))
   } catch (e) {
     throw new VmImageError(
       `the VM image manifest ${url} is malformed: ${(e as Error).message}`,
@@ -807,12 +890,16 @@ async function fetchAndInstall(
   }
   if (manifest.version !== version)
     throw new VmImageError(
-      `refusing the VM image manifest ${url}: it is for mirab ${manifest.version}, this is mirab ${version}`,
+      `refusing the VM image manifest ${url}: it is for mirab-guest ${manifest.version}, not ${version}`,
     )
-  if (manifest.protocol !== GUEST_PROTOCOL)
+  const why = incompatibility(manifest, GUEST_PROTOCOL)
+  if (why) {
+    if (installed && !o.version)
+      return keep(`this mirab can't run mirab-guest ${version}: ${why}`)
     throw new VmImageError(
-      `refusing the VM image manifest ${url}: its guest agent speaks protocol ${manifest.protocol}, this mirab speaks ${GUEST_PROTOCOL}`,
+      `refusing the VM image manifest ${url}: ${why}; update mirab${o.version ? '' : ', or name a mirab-guest version it can run'}`,
     )
+  }
   const files = manifest.platforms[platform] as
     Partial<Record<VmRole, VmFileEntry>> | undefined
   if (!files || requiredRoles(platform, bundled).some((r) => !files[r]))
@@ -820,21 +907,21 @@ async function fetchAndInstall(
       `the VM image manifest ${url} has no complete ${platform} image`,
     )
 
-  // The manifest may list a vz helper for older clients; a mirab that ships
-  // its own never downloads it.
+  // The manifest lists a vz helper for a mirab that ships none (a checkout,
+  // the npm library); a mirab that ships its own never downloads it.
   const roles = fetchedRoles(platform, bundled).filter((r) => files[r])
   if (bundled) log(`using the mirab-vz shipped with mirab: ${bundled}`)
   const stage = await mkdtemp(join(paths.dir, `${STAGE}${process.pid}-`))
   try {
     const total = roles.reduce((n, r) => n + files[r]!.size, 0)
     log(
-      `downloading the VM image for mirab ${version} (${platform}, ${mb(total)}) into ${paths.dir}`,
+      `downloading the VM image mirab-guest ${version} (${platform}, ${mb(total)}) into ${paths.dir}`,
     )
     let before = 0
     for (const role of roles) {
       const offset = before
       await downloadFile(
-        `${base}/${version}/vm/${files[role]!.file}`,
+        `${base}/${version}/${files[role]!.file}`,
         files[role]!,
         join(stage, role),
         role,
@@ -854,11 +941,14 @@ async function fetchAndInstall(
     }
     const record: ImageRecord = {
       source: 'release',
+      name: 'mirab-guest',
       version,
       platform,
       protocol: manifest.protocol,
+      min_mirab: manifest.min_mirab,
       commit: manifest.commit,
       manifest: manifestSha,
+      key: keyFingerprint(publicKey),
       files: Object.fromEntries(roles.map((r) => [r, files[r]!.unpacked])),
     }
     // The record is written whole in the stage, then: the old record goes
@@ -883,7 +973,7 @@ async function fetchAndInstall(
     }
     await rename(staged, paths.record)
     await syncDir(paths.dir)
-    log(`VM image for mirab ${version} verified and installed`)
+    log(`VM image mirab-guest ${version} verified and installed`)
     return 'downloaded'
   } finally {
     await rm(stage, { recursive: true, force: true })

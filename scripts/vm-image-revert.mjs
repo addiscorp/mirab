@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process'
 
 const image = 'src/isolation/image.ts'
 const index = 'src/isolation/index.ts'
+const guest = 'src/isolation/guest-image.ts'
 const mutations = [
   [
     'packed sha256',
@@ -26,32 +27,107 @@ const mutations = [
     'different unpacked bytes',
   ],
   [
+    'signature checked',
+    image,
+    [
+      [
+        "if (!(await verifyGuestSignature(raw, sigText.toString('utf8'), publicKey)))",
+        'if (false)',
+      ],
+    ],
+    'changed after it was signed',
+  ],
+  [
+    'signature checked (another key)',
+    image,
+    [
+      [
+        "if (!(await verifyGuestSignature(raw, sigText.toString('utf8'), publicKey)))",
+        'if (false)',
+      ],
+    ],
+    'signed by another key',
+  ],
+  [
+    'signature present',
+    image,
+    [['  if (!sigText)\n', '  if (false)\n']],
+    'missing or malformed signature',
+  ],
+  [
+    'signature format',
+    guest,
+    [['if (!sig) return false', 'if (!sig) return true']],
+    'missing or malformed signature',
+  ],
+  [
     'version',
     image,
     [['if (manifest.version !== version)', 'if (false)']],
-    'another mirab version',
+    'served as another version',
   ],
   [
     'protocol',
-    image,
-    [['if (manifest.protocol !== GUEST_PROTOCOL)', 'if (false)']],
+    guest,
+    [['if (image.protocol !== protocol)', 'if (false)']],
     'another guest protocol',
+  ],
+  [
+    'min mirab',
+    guest,
+    [['if (compareSemver(mirab, image.min_mirab) < 0)', 'if (false)']],
+    'another guest protocol',
+  ],
+  [
+    'downgrade',
+    image,
+    [
+      [
+        'if (guestVersionEpoch(latest)! < guestVersionEpoch(installed.version)!)',
+        'if (false)',
+      ],
+    ],
+    'older version is refused',
+  ],
+  [
+    'version format',
+    guest,
+    [['return mstDate(epoch) === m[1] ? epoch : undefined', 'return epoch']],
+    'MST date',
+  ],
+  [
+    'key rotation',
+    image,
+    [
+      [
+        'if (record.key !== keyFingerprint(trust.publicKey)) return undefined',
+        '',
+      ],
+    ],
+    'trusted only under the key',
+  ],
+  [
+    'damaged stamp',
+    image,
+    [['  if (trust.damaged) return undefined\n', '']],
+    'damaged stamp refuses every VM image',
   ],
   [
     'offline cache',
     image,
     [
-      [
-        "if (releaseImageInstalled(o.configDir, version, platform)) return 'installed'",
-        '',
-      ],
+      ['if (installed && (o.version || !o.update)) {', 'if (false) {'],
+      ["if (now && (o.version || !o.update)) return 'installed'", ''],
     ],
-    'works offline when cached',
+    'later uses stay offline',
   ],
   [
     'hand-built image',
     image,
-    [["if (localImageInstalled(o.configDir)) return 'local'", '']],
+    [
+      ["  if (localImageInstalled(o.configDir)) return 'local'\n", ''],
+      ["  if (localImageInstalled(o.configDir)) return 'local'\n", ''],
+    ],
     'hand-built image',
   ],
   [

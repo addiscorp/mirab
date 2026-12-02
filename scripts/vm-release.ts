@@ -1,7 +1,9 @@
-// The published microVM guest images (src/isolation/image.ts reads them), all
-// from the one recipe (guest-agent/rootfs.Dockerfile via
-// scripts/build-vm-guest.sh). The release workflow builds each architecture on
-// its own runner, gzips the files, and the publish job writes the manifest:
+// mirab-guest, the published microVM guest image (src/isolation/guest-image.ts
+// has its versions, layout and signature; src/isolation/image.ts reads it),
+// all from the one recipe (guest-agent/rootfs.Dockerfile via
+// scripts/build-vm-guest.sh). guest.yml builds each architecture on its own
+// runner, gzips the files, and its publish job writes, signs and uploads the
+// manifest:
 //
 //   bun scripts/vm-release.ts build x64 <out>     linux-x64 (vmlinux) and darwin-x64
 //                                                 (bzImage): one kernel, one rootfs
@@ -9,53 +11,42 @@
 //   scripts/build-vz-helper.sh                    mirab-vz for each Mac (macOS)
 //   cargo build (guest-agent/, on Apple silicon)  mirab-guest-agent for macOS guests (darwin-arm64)
 //   gzip -n <out>/<platform>/*                    what is uploaded
-//   bun scripts/vm-release.ts manifest <vm dir>   <vm dir>/manifest.json from <vm dir>/<platform>/*.gz
-//   bun scripts/vm-release.ts promote <vm dir> <X.Y.Z>
-//                                                 promote.yml: checks a copy of a canary's vm/
-//                                                 and names the stable release in its manifest
-//   bun scripts/vm-release.ts pins <manifest.json> <release>
-//                                                 scripts/package.sh: the sha256 of the canary's
-//                                                 manifest and of the stable one its promotion
-//                                                 will write, for lib/release.json `vm_manifest`
-//   bun scripts/vm-release.ts bundle-vz <vm dir> <platform> <to>
-//                                                 scripts/package.sh: the manifest's mirab-vz,
-//                                                 unpacked and checked, into a macOS archive
-//   bun scripts/vm-release.ts check-pins <release dir> <version> [--require]
-//                                                 release.yml / promote.yml: every archive in
-//                                                 <release dir> pins <release dir>/vm/manifest.json
-//
-// The manifest is written before the archives are packaged (release.yml's
-// vm-manifest job), so each archive pins it. Promotion rewrites only the
-// `version` field; promotedVmManifest and vmManifestJson are the one way that
-// happens, so the stable manifest's bytes are known, and pinned, at canary
-// time. Nothing is rebuilt to promote (APS 9).
+//   bun scripts/vm-release.ts version             a new version, v<MST date>-<epoch>, for now
+//   bun scripts/vm-release.ts manifest <dir> <version>
+//                                                 <dir>/manifest.json from <dir>/<platform>/*.gz
+//   bun scripts/vm-release.ts sign <manifest.json> [--public-key <pem>]
+//                                                 <manifest.json>.sig, with the PEM private key
+//                                                 in MIRAB_GUEST_SIGNING_KEY; then checks it
+//                                                 with mirab's own verifier and key
+//   bun scripts/vm-release.ts verify <manifest.json> [--public-key <pem>]
+//                                                 that check alone
+//   bun scripts/vm-release.ts check-latest <latest.json> <version>
+//                                                 guest.yml: `latest` only moves forward
 //
 // `bun run vm:image` (scripts/build-vm-image.ts) builds the guest with the
 // same recipe for a local install.
-import { createHash } from 'node:crypto'
+import { createHash, createPrivateKey, sign } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { createReadStream, createWriteStream, existsSync } from 'node:fs'
-import {
-  chmod,
-  mkdir,
-  readdir,
-  readFile,
-  rename,
-  stat,
-  writeFile,
-} from 'node:fs/promises'
+import { createReadStream, existsSync } from 'node:fs'
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip } from 'node:zlib'
-import pkg from '../package.json'
 import {
-  VM_PLATFORMS,
-  vmManifestSchema,
-  type VmFileEntry,
-  type VmManifest,
-  type VmPlatform,
-} from '../src/isolation/image'
+  GUEST_MIN_MIRAB,
+  GUEST_PUBLIC_KEY,
+  guestLatestSchema,
+  guestManifestJson,
+  guestManifestSchema,
+  guestVersion,
+  guestVersionEpoch,
+  keyFingerprint,
+  verifyGuestSignature,
+  type GuestFileEntry,
+  type GuestManifest,
+} from '../src/isolation/guest-image'
+import { VM_PLATFORMS, type VmPlatform } from '../src/isolation/image'
 import { GUEST_PROTOCOL } from '../src/isolation/session'
 
 const ROOT = resolve(import.meta.dir, '..')
@@ -117,126 +108,54 @@ async function build(arch: 'x64' | 'arm64', out: string) {
   }
 }
 
-/** A manifest's bytes, as every manifest is written: the canary's, and the
- *  stable one its promotion writes. Its sha256 is what an archive pins. */
-export const vmManifestJson = (m: VmManifest) =>
-  JSON.stringify(m, null, 2) + '\n'
-
-/** The stable release's manifest: the canary's, naming `version`. */
-export const promotedVmManifest = (canary: VmManifest, version: string) =>
-  vmManifestSchema.parse({ ...canary, version })
-
-const sha256 = (bytes: string | Buffer) =>
-  createHash('sha256').update(bytes).digest('hex')
-
-/** The base version a canary promotes to (`0.2.3-canary-abc1234` → `0.2.3`). */
-export const stableOf = (release: string) =>
-  release.replace(/-canary-[0-9a-f]+$/, '')
-
-/** What lib/release.json pins (`vm_manifest`): the sha256 of `bytes`, the
- *  manifest of `release`, and, for a canary, of the stable manifest its
- *  promotion will write. Refuses a manifest for another release, or one not
- *  written by vmManifestJson (its promoted bytes could not be foretold). */
-export function vmManifestPins(
-  bytes: Buffer,
-  release: string,
-): Record<string, string> {
-  const manifest = vmManifestSchema.parse(JSON.parse(bytes.toString('utf8')))
-  if (manifest.version !== release)
+/** The signature file for `manifest` (its exact bytes): base64 of the raw
+ *  64-byte Ed25519 signature, one line (src/isolation/guest-image.ts
+ *  parseSignature). `privateKeyPem` is PKCS#8, as `openssl genpkey
+ *  -algorithm ed25519` writes it. */
+export function signGuestManifest(
+  manifest: Buffer,
+  privateKeyPem: string,
+): string {
+  const key = createPrivateKey(privateKeyPem)
+  if (key.asymmetricKeyType !== 'ed25519')
     throw new Error(
-      `the VM manifest is for ${manifest.version}, not ${release}`,
+      `the signing key is ${key.asymmetricKeyType}, not an Ed25519 key`,
     )
-  if (vmManifestJson(manifest) !== bytes.toString('utf8'))
-    throw new Error('the VM manifest is not as vm-release.ts writes it')
-  const pins: Record<string, string> = { [release]: sha256(bytes) }
-  const stable = stableOf(release)
-  if (stable !== release)
-    pins[stable] = sha256(vmManifestJson(promotedVmManifest(manifest, stable)))
-  return pins
+  return sign(null, manifest, key).toString('base64') + '\n'
 }
 
-/** The manifest's mirab-vz for `platform`, unpacked to `to` (mode 755) and
- *  checked against the manifest first: the archive carries the bytes the
- *  manifest names. */
-export async function bundleVz(dir: string, platform: VmPlatform, to: string) {
-  const manifest = vmManifestSchema.parse(
-    JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8')),
-  )
-  const want = (
-    manifest.platforms[platform] as Record<string, VmFileEntry> | undefined
-  )?.vz
-  if (!want)
-    throw new Error(`the VM manifest lists no mirab-vz for ${platform}`)
-  const got = await digest(join(dir, want.file))
-  if (
-    got.sha256 !== want.sha256 ||
-    got.size !== want.size ||
-    got.unpacked.sha256 !== want.unpacked.sha256 ||
-    got.unpacked.size !== want.unpacked.size
-  )
-    throw new Error(`${want.file} is not the file the VM manifest names`)
-  const part = `${to}.part`
-  await pipeline(
-    createReadStream(join(dir, want.file)),
-    createGunzip(),
-    createWriteStream(part, { mode: 0o755 }),
-  )
-  await chmod(part, 0o755)
-  await rename(part, to)
+/** `<manifest.json>.sig` verifies with `publicKeyPem` (mirab's own check),
+ *  and the manifest parses: what guest.yml checks before uploading. */
+export async function checkSignedManifest(
+  path: string,
+  publicKeyPem: string = GUEST_PUBLIC_KEY,
+): Promise<GuestManifest> {
+  const bytes = await readFile(path)
+  const sig = await readFile(`${path}.sig`, 'utf8')
+  if (!(await verifyGuestSignature(bytes, sig, publicKeyPem)))
+    throw new Error(
+      `${path}.sig does not verify with the mirab-guest key ${keyFingerprint(publicKeyPem)}`,
+    )
+  return guestManifestSchema.parse(JSON.parse(bytes.toString('utf8')))
 }
 
-/** The lib/release.json inside one archive. */
-function stampIn(archive: string) {
-  const name = archive
-    .split('/')
-    .pop()!
-    .replace(/\.tar\.gz$/, '')
-  const r = spawnSync('tar', ['-xzOf', archive, `${name}/lib/release.json`], {
-    encoding: 'utf8',
-    maxBuffer: 1 << 20,
-  })
-  if (r.status !== 0)
-    throw new Error(`${archive} has no ${name}/lib/release.json: ${r.stderr}`)
-  return JSON.parse(r.stdout) as { vm_manifest?: Record<string, string> }
+/** `latest` only moves forward: `next` must be newer than what `current`
+ *  (the published latest.json, if any) names. */
+export function checkLatestMoves(
+  current: string | undefined,
+  next: string,
+): void {
+  const n = guestVersionEpoch(next)
+  if (n === undefined) throw new Error(`${next} is not a mirab-guest version`)
+  if (current === undefined) return
+  const was = guestLatestSchema.parse(JSON.parse(current)).version
+  if (n <= guestVersionEpoch(was)!)
+    throw new Error(
+      `latest is ${was}; ${next} is not newer, and latest never moves back`,
+    )
 }
 
-/** Every mirab-<platform>.tar.gz in `dir` pins `<dir>/vm/manifest.json` for
- *  `version`. A release whose archives all carry no pins (packaged before
- *  pins) passes unless `require`; one where only some pin, or one whose pins
- *  leave out `version` or name another sha256, never does. */
-export async function checkArchivePins(
-  dir: string,
-  version: string,
-  require: boolean,
-): Promise<string[]> {
-  const sha = sha256(await readFile(join(dir, 'vm', 'manifest.json')))
-  const archives = (await readdir(dir)).filter((n) =>
-    /^mirab-.+\.tar\.gz$/.test(n),
-  )
-  if (archives.length === 0) throw new Error(`no mirab archives in ${dir}`)
-  const stamps = archives
-    .sort()
-    .map((name) => ({ name, pins: stampIn(join(dir, name)).vm_manifest }))
-  // One release is packaged once: all its archives pin, or none do.
-  const unpinned = stamps.filter((s) => !s.pins).map((s) => s.name)
-  if (unpinned.length > 0 && (require || unpinned.length < stamps.length))
-    throw new Error(`${unpinned.join(', ')} pins no VM manifest`)
-  const lines: string[] = []
-  for (const { name, pins } of stamps) {
-    if (!pins) {
-      lines.push(`${name}: pins no VM manifest (packaged before pins)`)
-      continue
-    }
-    if (pins[version] !== sha)
-      throw new Error(
-        `${name} pins ${pins[version] ?? 'nothing'} for ${version}'s VM manifest, which is ${sha}`,
-      )
-    lines.push(`${name}: pins ${version}'s VM manifest ${sha}`)
-  }
-  return lines
-}
-
-async function digest(path: string): Promise<VmFileEntry> {
+async function digest(path: string): Promise<GuestFileEntry> {
   const packed = createHash('sha256'),
     unpacked = createHash('sha256')
   let unpackedSize = 0
@@ -265,12 +184,20 @@ async function digest(path: string): Promise<VmFileEntry> {
   }
 }
 
-/** `<dir>/manifest.json` for every complete platform under `<dir>`; refuses a partial one. */
+/** `<dir>/manifest.json` for every complete platform under `<dir>`, naming
+ *  `version`, this tree's guest protocol and GUEST_MIN_MIRAB; refuses a
+ *  partial platform. */
 export async function writeVmManifest(
   dir: string,
-  o: { version?: string; commit?: string; require?: VmPlatform[] } = {},
-): Promise<VmManifest> {
-  const platforms: Record<string, Record<string, VmFileEntry>> = {}
+  o: {
+    version: string
+    commit?: string
+    protocol?: number
+    minMirab?: string
+    require?: VmPlatform[]
+  },
+): Promise<GuestManifest> {
+  const platforms: Record<string, Record<string, GuestFileEntry>> = {}
   for (const [platform, roles] of Object.entries(VM_PLATFORMS)) {
     if (!existsSync(join(dir, platform))) {
       if (o.require?.includes(platform as VmPlatform))
@@ -285,9 +212,11 @@ export async function writeVmManifest(
       platforms[platform][role] = { ...(await digest(join(dir, file))), file }
     }
   }
-  const manifest = vmManifestSchema.parse({
-    version: o.version ?? pkg.version,
-    protocol: GUEST_PROTOCOL,
+  const manifest = guestManifestSchema.parse({
+    name: 'mirab-guest',
+    version: o.version,
+    protocol: o.protocol ?? GUEST_PROTOCOL,
+    min_mirab: o.minMirab ?? GUEST_MIN_MIRAB,
     commit:
       o.commit ??
       spawnSync('git', ['rev-parse', 'HEAD'], {
@@ -296,49 +225,28 @@ export async function writeVmManifest(
       }).stdout.trim(),
     platforms,
   })
-  await writeFile(join(dir, 'manifest.json'), vmManifestJson(manifest))
+  await writeFile(join(dir, 'manifest.json'), guestManifestJson(manifest))
   return manifest
-}
-
-/** A promotion (promote.yml): `<dir>` is a copy of the canary's vm/. Every
- *  file the canary's manifest lists must still be the bytes it recorded;
- *  then the manifest names the stable release, so a mirab or consumer at that
- *  version (latest.json) accepts it. Nothing is rebuilt. */
-export async function promoteVmManifest(
-  dir: string,
-  version: string,
-): Promise<VmManifest> {
-  const path = join(dir, 'manifest.json')
-  const canary = vmManifestSchema.parse(
-    JSON.parse(await readFile(path, 'utf8')),
-  )
-  for (const files of Object.values(canary.platforms))
-    for (const e of Object.values(files ?? {}) as (VmFileEntry | undefined)[]) {
-      if (!e) continue
-      const got = await digest(join(dir, e.file))
-      if (
-        got.sha256 !== e.sha256 ||
-        got.size !== e.size ||
-        got.unpacked.sha256 !== e.unpacked.sha256 ||
-        got.unpacked.size !== e.unpacked.size
-      )
-        throw new Error(`${e.file} is not the file the canary recorded`)
-    }
-  const stable = promotedVmManifest(canary, version)
-  await writeFile(path, vmManifestJson(stable))
-  return stable
 }
 
 if (import.meta.main) {
   const [command, a, b] = process.argv.slice(2)
+  const flag = (name: string) => {
+    const i = process.argv.indexOf(name)
+    return i < 0 ? undefined : process.argv[i + 1]
+  }
+  const publicKey = async () => {
+    const path = flag('--public-key')
+    return path ? readFile(path, 'utf8') : GUEST_PUBLIC_KEY
+  }
   try {
     if (command === 'build' && b && (a === 'x64' || a === 'arm64'))
       await build(a, resolve(b))
-    else if (command === 'manifest' && a)
+    else if (command === 'version') console.log(guestVersion())
+    else if (command === 'manifest' && a && b)
       console.log(
         JSON.stringify(
           await writeVmManifest(resolve(a), {
-            // The release this manifest belongs to (its directory's name).
             version: b,
             require: Object.keys(VM_PLATFORMS) as VmPlatform[],
           }),
@@ -346,29 +254,32 @@ if (import.meta.main) {
           2,
         ),
       )
-    else if (command === 'promote' && a && b)
-      console.log(
-        JSON.stringify(await promoteVmManifest(resolve(a), b), null, 2),
+    else if (command === 'sign' && a) {
+      // The key comes from the environment (guest.yml's release secret),
+      // never a file or an argument.
+      const pem = process.env.MIRAB_GUEST_SIGNING_KEY
+      if (!pem)
+        throw new Error(
+          'MIRAB_GUEST_SIGNING_KEY (the PEM private key) is not set; Needs Sami: MIRAB_GUEST_SIGNING_KEY on addiscorp/mirab, environment release',
+        )
+      await writeFile(
+        `${resolve(a)}.sig`,
+        signGuestManifest(await readFile(resolve(a)), pem),
       )
-    else if (command === 'pins' && a && b)
-      console.log(JSON.stringify(vmManifestPins(await readFile(a), b)))
-    else if (
-      command === 'bundle-vz' &&
-      a &&
-      (b === 'darwin-x64' || b === 'darwin-arm64') &&
-      process.argv[5]
-    )
-      await bundleVz(resolve(a), b, resolve(process.argv[5]))
-    else if (command === 'check-pins' && a && b)
-      for (const line of await checkArchivePins(
-        resolve(a),
-        b,
-        process.argv.slice(5).includes('--require'),
-      ))
-        console.log(line)
+      const m = await checkSignedManifest(resolve(a), await publicKey())
+      console.log(
+        `signed mirab-guest ${m.version}; it verifies with ${keyFingerprint(await publicKey())}`,
+      )
+    } else if (command === 'verify' && a) {
+      const m = await checkSignedManifest(resolve(a), await publicKey())
+      console.log(
+        `mirab-guest ${m.version}: the signature verifies with ${keyFingerprint(await publicKey())}`,
+      )
+    } else if (command === 'check-latest' && a && b)
+      checkLatestMoves(existsSync(a) ? await readFile(a, 'utf8') : undefined, b)
     else
       throw new Error(
-        'usage: vm-release.ts build <x64|arm64> <out> | manifest <vm dir> [release] | promote <vm dir> <stable version> | pins <manifest.json> <release> | bundle-vz <vm dir> <darwin-x64|darwin-arm64> <to> | check-pins <release dir> <version> [--require]',
+        'usage: vm-release.ts build <x64|arm64> <out> | version | manifest <dir> <version> | sign <manifest.json> [--public-key <pem>] | verify <manifest.json> [--public-key <pem>] | check-latest <latest.json> <version>',
       )
   } catch (e) {
     console.error(`vm-release: ${(e as Error).message}`)

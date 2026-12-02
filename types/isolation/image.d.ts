@@ -1,40 +1,37 @@
-import { z } from 'zod';
-/** Where mirab's releases and guest images live. */
+import { type GuestFileEntry, type GuestManifest } from './guest-image';
+/** Where mirab's releases live. */
 export declare const RELEASES = "https://mirab-releases.addis.gg";
+/** Where mirab-guest lives: the same bucket, its own prefix (APS 12). */
+export declare const GUEST_RELEASES = "https://mirab-releases.addis.gg/mirab-guest";
 export declare const MIRAB_VERSION: string;
-/** The sha256 of each `<release>/vm/manifest.json` this copy of mirab
- *  accepts, by release: the canary's and the stable one its promotion writes
- *  (scripts/vm-release.ts `pins`). */
-export type VmManifestPins = Readonly<Record<string, string>>;
 /** What a mirab's `lib/` says about how it was released. */
 export interface ReleaseStamp {
     /** lib/release.json exists: this is a packaged mirab (scripts/package.sh). */
     packaged: boolean;
     /** The release it was packaged as; undefined unpackaged or damaged. */
     release?: string;
-    /** `vm_manifest`: undefined for no pins (unpackaged, or a stamp written
-     *  without a vm dir); `{}`, refusing every manifest, when the stamp is damaged. */
-    pins?: VmManifestPins;
-    /** Why the stamp can't be trusted: it exists but can't be read or parsed. */
+    /** `guest_key`: the fingerprint of the mirab-guest key it was packaged
+     *  with (GUEST_PUBLIC_KEY's, or the stamp is damaged). */
+    guestKey?: string;
+    /** Why the stamp can't be trusted: it exists but can't be read or parsed,
+     *  or names a guest key this source doesn't hold. Every image is refused. */
     damaged?: string;
     /** `<lib>/../libexec/mirab-vz` when packaged and executable. */
     bundledVz?: string;
 }
 /** Read `<lib>/release.json`, the stamp scripts/package.sh writes. Only a
  *  missing file means "not packaged" (a checkout, the npm library). A stamp
- *  that exists but is empty, cut short, unreadable or malformed fails
- *  closed: it pins nothing, so every VM manifest is refused, and says why. */
-export declare function readStamp(lib: string | undefined): ReleaseStamp;
+ *  that exists but is empty, cut short, unreadable or malformed, or that
+ *  names another guest key than this source's, fails closed: every VM image
+ *  is refused, and it says why. */
+export declare function readStamp(lib: string | undefined, publicKey?: string): ReleaseStamp;
 /** The release this copy of mirab was installed from (`0.1.0-canary-abc1234`):
  *  the release workflow stamps release.json into what it ships. From a
  *  checkout there is none, and the package version stands in. */
 export declare const MIRAB_RELEASE: string;
-/** What the release stamped into lib/release.json (`vm_manifest`), so the
- *  archive Ava pins by sha256 also vouches for the VM manifest it fetches.
- *  Undefined for a build with no stamp (a checkout, the npm library, a local
- *  scripts/package.sh run): those trust the manifest as fetched. A damaged
- *  stamp pins nothing, so every manifest is refused (VM_STAMP_DAMAGED). */
-export declare const VM_MANIFEST_PINS: VmManifestPins | undefined;
+/** The guest key this copy's stamp names (lib/release.json `guest_key`):
+ *  GUEST_PUBLIC_KEY's fingerprint in a packaged mirab, undefined elsewhere. */
+export declare const GUEST_KEY_STAMPED: string | undefined;
 /** Why this copy's lib/release.json can't be trusted, if it can't. */
 export declare const VM_STAMP_DAMAGED: string | undefined;
 /** The mirab-vz shipped in a packaged mirab for macOS (scripts/package.sh:
@@ -58,7 +55,7 @@ export declare function vmImagePaths(configDir: string): {
     agent: string;
     record: string;
 };
-/** The VM platforms a release publishes, and the file each role is built as. */
+/** The VM platforms mirab-guest publishes, and the file each role is built as. */
 export declare const VM_PLATFORMS: {
     readonly 'linux-x64': {
         readonly kernel: 'vmlinux';
@@ -79,133 +76,42 @@ export declare const VM_PLATFORMS: {
 export type VmPlatform = keyof typeof VM_PLATFORMS;
 export type VmRole = 'kernel' | 'rootfs' | 'vz' | 'agent';
 export declare const vmPlatform: (platform?: string, arch?: string) => VmPlatform | undefined;
-declare const entry: z.ZodObject<{
-    file: z.ZodString;
-    sha256: z.ZodString;
-    size: z.ZodNumber;
-    unpacked: z.ZodObject<{
-        sha256: z.ZodString;
-        size: z.ZodNumber;
-    }, z.core.$strip>;
-}, z.core.$strip>;
-export type VmFileEntry = z.infer<typeof entry>;
-export declare const vmManifestSchema: z.ZodObject<{
-    version: z.ZodString;
-    protocol: z.ZodNumber;
-    commit: z.ZodString;
-    platforms: z.ZodObject<{
-        'linux-x64': z.ZodOptional<z.ZodObject<{
-            kernel: z.ZodObject<{
-                file: z.ZodString;
-                sha256: z.ZodString;
-                size: z.ZodNumber;
-                unpacked: z.ZodObject<{
-                    sha256: z.ZodString;
-                    size: z.ZodNumber;
-                }, z.core.$strip>;
-            }, z.core.$strip>;
-            rootfs: z.ZodObject<{
-                file: z.ZodString;
-                sha256: z.ZodString;
-                size: z.ZodNumber;
-                unpacked: z.ZodObject<{
-                    sha256: z.ZodString;
-                    size: z.ZodNumber;
-                }, z.core.$strip>;
-            }, z.core.$strip>;
-        }, z.core.$strip>>;
-        'darwin-x64': z.ZodOptional<z.ZodObject<{
-            kernel: z.ZodObject<{
-                file: z.ZodString;
-                sha256: z.ZodString;
-                size: z.ZodNumber;
-                unpacked: z.ZodObject<{
-                    sha256: z.ZodString;
-                    size: z.ZodNumber;
-                }, z.core.$strip>;
-            }, z.core.$strip>;
-            rootfs: z.ZodObject<{
-                file: z.ZodString;
-                sha256: z.ZodString;
-                size: z.ZodNumber;
-                unpacked: z.ZodObject<{
-                    sha256: z.ZodString;
-                    size: z.ZodNumber;
-                }, z.core.$strip>;
-            }, z.core.$strip>;
-            vz: z.ZodObject<{
-                file: z.ZodString;
-                sha256: z.ZodString;
-                size: z.ZodNumber;
-                unpacked: z.ZodObject<{
-                    sha256: z.ZodString;
-                    size: z.ZodNumber;
-                }, z.core.$strip>;
-            }, z.core.$strip>;
-        }, z.core.$strip>>;
-        'darwin-arm64': z.ZodOptional<z.ZodObject<{
-            kernel: z.ZodObject<{
-                file: z.ZodString;
-                sha256: z.ZodString;
-                size: z.ZodNumber;
-                unpacked: z.ZodObject<{
-                    sha256: z.ZodString;
-                    size: z.ZodNumber;
-                }, z.core.$strip>;
-            }, z.core.$strip>;
-            rootfs: z.ZodObject<{
-                file: z.ZodString;
-                sha256: z.ZodString;
-                size: z.ZodNumber;
-                unpacked: z.ZodObject<{
-                    sha256: z.ZodString;
-                    size: z.ZodNumber;
-                }, z.core.$strip>;
-            }, z.core.$strip>;
-            vz: z.ZodObject<{
-                file: z.ZodString;
-                sha256: z.ZodString;
-                size: z.ZodNumber;
-                unpacked: z.ZodObject<{
-                    sha256: z.ZodString;
-                    size: z.ZodNumber;
-                }, z.core.$strip>;
-            }, z.core.$strip>;
-            agent: z.ZodOptional<z.ZodObject<{
-                file: z.ZodString;
-                sha256: z.ZodString;
-                size: z.ZodNumber;
-                unpacked: z.ZodObject<{
-                    sha256: z.ZodString;
-                    size: z.ZodNumber;
-                }, z.core.$strip>;
-            }, z.core.$strip>>;
-        }, z.core.$strip>>;
-    }, z.core.$strip>;
-}, z.core.$strip>;
-export type VmManifest = z.infer<typeof vmManifestSchema>;
+export type VmFileEntry = GuestFileEntry;
+export type VmManifest = GuestManifest;
 export declare class VmImageError extends Error {
 }
 /** What the next tier hint says when no image could be fetched. */
 export declare const VM_IMAGE_FALLBACK_HINT = "connect and retry, build the image yourself (docs/VM.md), or use --isolation container|host";
-/** Where the pins and the bundled helper come from; tests name their own. */
+/** What an image is checked with; tests name their own. */
 export interface ReleaseTrust {
-    /** Default: this copy's stamp (VM_MANIFEST_PINS); null: unpinned. */
-    pins?: VmManifestPins | null;
+    /** The mirab-guest public key (PEM). Default: GUEST_PUBLIC_KEY. */
+    publicKey?: string;
     /** Default: the mirab-vz shipped with mirab (bundledVz); null: none. */
     bundledVz?: string | null;
+    /** Default: why this copy's stamp is damaged (VM_STAMP_DAMAGED); null:
+     *  not damaged. A damaged stamp refuses every image. */
+    stampDamaged?: string | null;
 }
-/** The published image for this CLI version and platform is installed and intact (cheap: sizes).
- *  A pinned mirab also wants it installed from the manifest it pins. */
-export declare function releaseImageInstalled(configDir: string, version?: string, platform?: "darwin-arm64" | "darwin-x64" | "linux-x64" | undefined, trust?: ReleaseTrust): boolean;
+/** The mirab-guest version installed in <config dir>/vm, if any. */
+export declare function installedGuestVersion(configDir: string): string | undefined;
+/** A published image this mirab can run is installed and intact (cheap:
+ *  sizes); `version` asks for that mirab-guest version only. */
+export declare function releaseImageInstalled(configDir: string, platform?: "darwin-arm64" | "darwin-x64" | "linux-x64" | undefined, o?: {
+    version?: string;
+} & ReleaseTrust): boolean;
 /** `bun run vm:image` (or another hand build) owns <config dir>/vm: never overwrite it. */
 export declare const localImageInstalled: (configDir: string) => boolean;
 export interface EnsureOptions extends ReleaseTrust {
     configDir: string;
+    /** A mirab-guest version to use (`v2026-12-02-1796225574`), installed even
+     *  when older than the one in place (a rollback). Default: `latest`. */
     version?: string;
+    /** Look for a newer `latest` even with a usable image installed (`prepare`
+     *  does; a VM start doesn't, and runs offline). */
+    update?: boolean;
     /** Default: this machine's; null: a machine with no published image. */
     platform?: VmPlatform | null;
-    /** The release root (cli/ on the bucket); tests point it at a fake. */
+    /** The mirab-guest root (GUEST_RELEASES); tests point it at a fake. */
     base?: string;
     log?: (line: string) => void;
     /** Bytes as they arrive, for a progress bar: at most once per whole
@@ -229,10 +135,11 @@ export interface VmImageProgress {
 }
 type EnsureResult = 'installed' | 'downloaded' | 'local';
 /**
- * Make sure <config dir>/vm holds the published guest image for this mirab
- * version and platform: nothing to do when it is already there (offline is
- * fine), otherwise download, verify and install it. Throws VmImageError with
- * the reason and the fallback when it cannot.
+ * Make sure <config dir>/vm holds a mirab-guest image this mirab can run:
+ * nothing to do when one is installed (offline is fine) unless `update` or a
+ * `version` other than the installed one asks for more; otherwise resolve
+ * the version, verify its signed manifest, download, verify and install it.
+ * Throws VmImageError with the reason and the fallback when it cannot.
  *
  * Callers at the same time share one download: in this process through
  * `flights`, across processes through a lock file in <config dir>/vm, whose

@@ -48,6 +48,17 @@ opens the next section.
    }
   ```
 
+- **`mirab/runner`: `runnerHostVm(configDir, log, version, signal)`'s
+  `version` names a mirab-guest version** (`v2026-12-02-1796225574`), not a
+  mirab release: the guest image is no longer per mirab release (mirab-guest,
+  under Added). Leave it out to use the installed image, else the latest;
+  name one to pin or roll back. A mirab version there (`0.2.3`) is refused
+  with "is not a mirab-guest version":
+  ```diff
+  -runnerHostVm(configDir, log, '0.2.3-canary-abc1234')
+  +runnerHostVm(configDir, log) // or a mirab-guest version
+  ```
+
 ### Changed
 
 - **Guest update checker (`scripts/check-updates.ts`)**: changed `USER_AGENT` from `mirab-updater (+https://mirab.addis.gg/inside)` to `mirab-updater (+https://github.com/addiscorp/mirab)` (APS 29).
@@ -112,38 +123,46 @@ opens the next section.
   fails unless the image installed exactly each lockfile's packages for its
   platform (a platform package that 404'd, or a musl build next to the glibc
   one, both used to install without an error).
-- **The release archive pins the VM manifest** (`mirab-<platform>.tar.gz`,
-  `lib/release.json` `vm_manifest`; `src/isolation/image.ts`
-  `VM_MANIFEST_PINS`). A packaged mirab refuses a
-  `<release>/vm/manifest.json` whose sha256 isn't the one its archive pins,
-  or a release it has no pin for, with a `VmImageError` (`prepare` answers
-  `image_unavailable`) before any file is downloaded, so pinning the archive
-  by sha256 now pins the guest image and helper it fetches too. Both the
-  canary's manifest and the stable one its promotion writes are pinned.
-  `vm/image.json` records the manifest's sha256 (`manifest`); a pinned
-  mirab takes no installed image but one from the manifest it pins. A
-  checkout, the npm library and an unpinned `scripts/package.sh` build
-  (no `lib/release.json`, or one without `vm_manifest`) trust the manifest as
-  before and log that it is not pinned; a `lib/release.json` that exists but
-  is empty, cut short, unreadable or malformed refuses every VM image
-  (`readStamp`, `VM_STAMP_DAMAGED`). Release side: a `vm-manifest` job
-  writes the manifest before packaging; `publish` refuses a manifest that
-  differs from the packaged one or an archive that pins nothing, and
-  `promote` writes the stable manifest with the canary commit's own code and
-  checks the archives pinned it (`scripts/vm-release.ts pins | bundle-vz |
-  check-pins`). `publish` refuses to replace a version's published VM
-  manifest with other bytes. The release smoke imports the shipped
-  `image.ts` with the archive's Bun (`scripts/check-packaged.ts`).
+- **The guest image is mirab-guest, a signed rolling release**
+  (`src/isolation/guest-image.ts`, `src/isolation/image.ts`,
+  `.github/workflows/guest.yml`; addiscorp/aps#29 as amended by Sami on
+  2 Dec). Every image build (a merge to main that changes the guest, the
+  daily run after the 02:00 MST update check, or by hand) publishes
+  `mirab-guest/<version>/` on mirab-releases.addis.gg and moves
+  `mirab-guest/latest.json`; versions are `v<YYYY-MM-DD in MST>-<unix epoch
+  seconds>` (`v2026-12-02-1796225574`), immutable, and stay published. There
+  is no canary or stable for the image; mirab keeps semver, canary then
+  stable. Each `manifest.json` names its guest protocol and `min_mirab`, and
+  is signed with Ed25519 (`manifest.json.sig`, base64 of the raw signature,
+  key `MIRAB_GUEST_SIGNING_KEY`); mirab verifies the signature with the key
+  in its source (`GUEST_PUBLIC_KEY`) before reading the manifest, then every
+  file's sha256 as before. A missing, malformed or wrong-key signature, a
+  manifest changed after signing, or one naming another version is refused
+  with a `VmImageError` and nothing installed. VM starts use the installed
+  image offline; `prepare` installs a newer `latest` this mirab can run, and
+  keeps the installed image (saying why in `prepare_log`) when `latest` is
+  out of reach, older than the installed one (a downgrade is taken only when
+  that version is named), or needs a newer mirab or another protocol.
+  `lib/release.json` stamps `guest_key`, the key's fingerprint; a stamp that
+  is damaged or names another key refuses every image, installed or not
+  (`readStamp`, `VM_STAMP_DAMAGED`). `vm/image.json` records the version and
+  the key; an image installed under another key, or by a mirab release
+  before mirab-guest, is fetched again. `release.yml` no longer builds,
+  writes or pins any image (its `images` and `vm-manifest` jobs moved to
+  `guest.yml`); `scripts/vm-release.ts` is now `build | version | manifest |
+  sign | verify | check-latest`. A canary from before keeps its `vm/`, and
+  `promote.yml` still promotes it with that canary's own scripts.
 - **`mirab-vz` ships in the macOS archives** (`mirab-darwin-x64.tar.gz`,
   `mirab-darwin-arm64.tar.gz`: `mirab-darwin-<arch>/libexec/mirab-vz`),
-  the manifest's helper, checked against it when packaged. An app embedding
+  the helper release.yml's `vz` job built for that Mac, checked by its
+  staged sha256 and by the smoke job (entitlement, and mirab uses it). An app embedding
   mirab signs it with its own identity (with `vz/mirab-vz.entitlements`).
   A packaged mirab uses it (`vm.vz`'s default; `bundledVz`, `defaultVz`
   exports of `src/isolation/image.ts`) and no longer downloads the
-  manifest's, which the manifest keeps listing for older mirabs. `mirab
+  image's, which mirab-guest keeps for a mirab that ships none. `mirab
   image pull macos` runs the bundled helper without checking it against
-  `vm/image.json`. `scripts/package.sh` takes the release's vm dir as a
-  fourth argument.
+  `vm/image.json`. `scripts/package.sh` takes a dir holding
+  `<platform>/mirab-vz.gz` as a fourth argument.
 
 - **`mirab control`: `task` and `task_stop`**, a contained task: one command
   run to its end in a VM of its own, for a program that hands work to a
@@ -162,8 +181,8 @@ opens the next section.
 - **`task`: `secret_files` and `secret_env`**, for a program that must hold its own sign-in (a subscription CLI signed in as the person who runs it). The files are written into the VM at launch (absolute guest paths outside `/workspace`, so they never sync back; mode 0600 or less; at most 8 secrets of 64 KiB each), and the variables are given to the program. Both go with the VM. Neither appears in any event, log or audit line, and their bytes are replaced with `[secret]` in every line the program prints and in a failure's note. The station's proxy variables are still set last, so a secret can't move the program off the station.
 - **`task`'s time limit is held on the host too:** 5 s after `timeout_ms` the host ends the VM itself, whatever the guest says (a process that leaves its group, or a stopped guest agent, can't keep a VM alive past its limit). A secret file's path must already be normalised (`//workspace/x`, `/./workspace/x` and a trailing `/` are refused).
 - **The `mirab` crate: `Client::task`, `TaskSpec`, `Task`, `TaskStopper`**, `SecretFile` and `SecretValue` (whose `Debug` never shows the value), and the `TaskRequest`, `TaskEndReason` and `TaskParamsRoute` types.
-- **`mirab control`: `prepare`** fetches and sha256-verifies this mirab's published VM image into `<config dir>/vm` if it isn't installed, so a client can do the first download (about 400 MB with Claude Code and Codex in the image) before its first `task` rather than inside the task's start. Call it again after every mirab update: a new version boots its own image, and `availability` says `image_missing` until it is fetched. It answers as `availability` does, or with reason `image_unavailable` (offline, not published, a file that isn't the manifest's or is longer than it says, no bytes for 60 s; `detail` says which, and nothing is installed). While it downloads it sends `prepare_progress` (`file`, `done`, `total`, `image_done`, `image_total`, compressed bytes; `done` never passes `total`) and `prepare_log` events, which belong to no session. Installed already, it answers at once with no network; on a platform with no published image it answers as `availability` does. Every caller shares one download: `prepare`, a `task`'s or `start`'s VM, and `mirab spawn --vm`, in one process and, through a lock file in `<config dir>/vm`, across processes. A client that leaves (stdin closed, SIGTERM) stops a download only it wanted (one a `prepare`, `task`, `start` or `manifest` of that connection began), and its partial files are removed; partial files a killed process left are removed by the next download. A slow download that keeps sending is never cut off or taken over; one that sends nothing for 60 s fails. Every file is fsynced before the record that vouches for it. The protocol number stays 1. The `mirab` crate: `Client::prepare`, `Client::prepare_events`, `PrepareResult`, `PrepareResultReason`; `Event` gains `PrepareProgress` and `PrepareLog`.
-- **Guest image component inventory and update checker (`guest-agent/components.json`, `scripts/guest-components.ts`, `scripts/check-updates.ts`)**: single machine-readable inventory of the microVM guest image (Ubuntu 24.04 pinned by OCI image digest, Linux kernel, `mirab-guest-agent`, Bun across guest and host packages, Node.js, and Claude Code on its `stable` channel). `guest-agent/rootfs.Dockerfile`, `scripts/build-vm-guest.sh`, `scripts/build-vm-image.ts`, `scripts/package.sh` (replacing `scripts/bun.json`), and the release/promote workflows all read from it; releases publish `<version>/components.json` immutably to `mirab-releases.addis.gg`. Split read/write detect-and-propose workflows (`check-updates-hourly.yml`, `check-updates-daily.yml`) check upstream releases with strict release-version validation, conditional requests, and per-fetch timeouts.
+- **`mirab control`: `prepare`** fetches, signature-checks and sha256-verifies the published VM image into `<config dir>/vm` if it isn't installed, so a client can do the first download (about 400 MB with Claude Code and Codex in the image) before its first `task` rather than inside the task's start. Call it again whenever you want the newest guest image (mirab-guest, below): it installs a newer `latest` this mirab can run. It answers as `availability` does, or with reason `image_unavailable` (offline, not published, a file that isn't the manifest's or is longer than it says, no bytes for 60 s; `detail` says which, and nothing is installed). While it downloads it sends `prepare_progress` (`file`, `done`, `total`, `image_done`, `image_total`, compressed bytes; `done` never passes `total`) and `prepare_log` events, which belong to no session. Installed already, it answers at once with no network; on a platform with no published image it answers as `availability` does. Every caller shares one download: `prepare`, a `task`'s or `start`'s VM, and `mirab spawn --vm`, in one process and, through a lock file in `<config dir>/vm`, across processes. A client that leaves (stdin closed, SIGTERM) stops a download only it wanted (one a `prepare`, `task`, `start` or `manifest` of that connection began), and its partial files are removed; partial files a killed process left are removed by the next download. A slow download that keeps sending is never cut off or taken over; one that sends nothing for 60 s fails. Every file is fsynced before the record that vouches for it. The protocol number stays 1. The `mirab` crate: `Client::prepare`, `Client::prepare_events`, `PrepareResult`, `PrepareResultReason`; `Event` gains `PrepareProgress` and `PrepareLog`.
+- **Guest image component inventory and update checker (`guest-agent/components.json`, `scripts/guest-components.ts`, `scripts/check-updates.ts`)**: single machine-readable inventory of the microVM guest image (Ubuntu 24.04 pinned by OCI image digest, Linux kernel, `mirab-guest-agent`, Bun across guest and host packages, Node.js, and Claude Code on its `stable` channel). `guest-agent/rootfs.Dockerfile`, `scripts/build-vm-guest.sh`, `scripts/build-vm-image.ts`, `scripts/package.sh` (replacing `scripts/bun.json`), and the release/promote workflows all read from it; each mirab-guest version publishes `mirab-guest/<version>/components.json` immutably to `mirab-releases.addis.gg`. Split read/write detect-and-propose workflows (`check-updates-hourly.yml`, `check-updates-daily.yml`) check upstream releases with strict release-version validation, conditional requests, and per-fetch timeouts.
 - **Codex in the guest image** (`guest-agent/rootfs.Dockerfile`, #107): `codex`
   0.173.0 at `/usr/local/bin/codex` next to Claude Code, for a `task` that
   runs it on the person's own ChatGPT sign-in (`secret_files`). The static
@@ -214,7 +233,11 @@ opens the next section.
   `mirab-darwin-<arch>/libexec/mirab-vz` with its own identity and the
   `com.apple.security.virtualization` entitlement, as it signs
   `libexec/bun`, and pins the archive by its sha256 as before: that pin now
-  covers the VM image too.
+  covers the mirab-guest key too, so every guest image it runs is one
+  guest.yml signed.
+- **After updating mirab**, call `prepare` once: an image an earlier 0.2.3
+  canary installed (`vm/image.json` naming a mirab version) is replaced by
+  the latest mirab-guest.
 
 ## 0.2.2
 

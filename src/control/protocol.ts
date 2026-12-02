@@ -184,16 +184,19 @@ export const operations = {
       detail: z.string().optional(),
     }),
   },
-  /** Fetches and verifies this mirab's published VM image into the config
-   *  directory if it isn't there (`prepare_progress` and `prepare_log`
-   *  events while it downloads), then answers as `availability` does.
-   *  Installed already: answers at once, with no network. */
+  /** Fetches and verifies the latest mirab-guest image into the config
+   *  directory when it is newer than the installed one, or none is installed
+   *  (`prepare_progress` and `prepare_log` events while it downloads), then
+   *  answers as `availability` does. With an image installed, it keeps that
+   *  one when `latest` can't be reached, is older, or needs a newer mirab
+   *  (a `prepare_log` line says why). */
   prepare: {
     params: Empty,
     result: z.object({
       ...availabilityFields,
       /** `image_unavailable`: the image couldn't be fetched or was refused
-       *  (offline, not published, a sha256 that isn't the manifest's);
+       *  (offline, not published, a manifest whose signature doesn't verify,
+       *  a sha256 that isn't the manifest's);
        *  `detail` says which. Nothing was installed. */
       reason: z
         .enum([

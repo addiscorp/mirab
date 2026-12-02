@@ -44,7 +44,6 @@ import {
   defaultVz,
   ensureVmImage,
   localImageInstalled,
-  MIRAB_RELEASE,
   releaseImageInstalled,
   vmImagePaths,
   vmPlatform,
@@ -207,9 +206,14 @@ export async function prepareVm(
     want: boolean
     log?: (line: string) => void
     base?: string
-    /** The mirab release whose image to use (default: this copy's own). A
-     *  package that embeds mirab from git names the canary of that commit. */
+    /** The mirab-guest version to use (`v2026-12-02-1796225574`), even one
+     *  older than the installed image. Default: the installed one, else
+     *  `latest`. */
     version?: string
+    /** Look for a newer `latest` even with an image installed (`prepare`). */
+    update?: boolean
+    /** The mirab-guest key; tests name their own (default GUEST_PUBLIC_KEY). */
+    publicKey?: string
     /** Default: this machine's; null: one with no published image. */
     platform?: VmPlatform | null
     /** The backend's own prerequisites (Firecracker, /dev/kvm) are present. */
@@ -233,6 +237,8 @@ export async function prepareVm(
       log: o.log,
       base: o.base,
       version: o.version,
+      update: o.update,
+      publicKey: o.publicKey,
       platform,
       progress: o.progress,
       signal: o.signal,
@@ -267,7 +273,9 @@ export type VmStatus =
 export async function vmStatus(
   configDir: string,
   o: {
+    /** A mirab-guest version the image must be (default: any it can run). */
     version?: string
+    publicKey?: string
     /** Default: this machine's; null: one with no published image. */
     platform?: VmPlatform | null
     backendReady?: (host: HostConfig) => boolean
@@ -283,12 +291,16 @@ export async function vmStatus(
   const host = await loadHostConfig(configDir)
   let vm = host.vm
   if (!ownImage(configDir, vm)) {
-    const version = o.version ?? MIRAB_RELEASE,
+    const version = o.version,
       platform = o.platform === undefined ? vmPlatform() : o.platform,
       dir = vmImagePaths(configDir).dir
     if (
       !localImageInstalled(configDir) &&
-      (!platform || !releaseImageInstalled(configDir, version, platform))
+      (!platform ||
+        !releaseImageInstalled(configDir, platform, {
+          version,
+          publicKey: o.publicKey,
+        }))
     ) {
       if (!platform)
         return no(
@@ -304,7 +316,9 @@ export async function vmStatus(
         )
       return no(
         'image_missing',
-        `the VM image for mirab ${version} (${platform}) is not in ${dir} yet; prepare fetches and verifies it`,
+        version
+          ? `the VM image mirab-guest ${version} (${platform}) is not in ${dir} yet; prepare fetches and verifies it`
+          : `no VM image this mirab can run (${platform}) is in ${dir} yet; prepare fetches and verifies the latest mirab-guest`,
       )
     }
     vm ??= hostConfigSchema(configDir).parse({ vm: {} }).vm!
@@ -552,6 +566,8 @@ export function assertCanIsolate(
 export async function requireVm(
   configDir: string,
   log?: (line: string) => void,
+  /** A mirab-guest version to use (default: the installed image, else the
+   *  latest). */
   version?: string,
   /** The caller no longer wants the VM: a download only it wanted stops. */
   signal?: AbortSignal,
