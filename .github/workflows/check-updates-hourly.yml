@@ -1,9 +1,22 @@
-# Hourly guest component update check (APS 29 §4 & §6): bun, claude, codex,
-# agy and kimi. Detect-and-propose only: read job fetches upstreams with no
-# write token; write job opens or updates at most one PR on
-# guest-agent/components.json + CHANGELOG.md (and, for an agent CLI, its
-# guest-agent/tools/<id>/package.json + bun.lock, regenerated with the pinned
-# Bun) and never merges or publishes.
+# Hourly guest component update check (APS 29 §4 & §6), at minute 0 of every
+# hour: the components in guest-agent/components.json's hourly lane (today bun,
+# claude and codex; agy and kimi join it when they are in the inventory).
+# Detect-and-propose only, in three jobs, and no GitHub artifact or Actions
+# cache between them (outputs only, each re-checked by sha256):
+# - check (Bun pinned on main, read token): fetches upstreams, filters what
+#   this lane may carry (other lane, rejected, main), and plans the exact
+#   inventory propose will commit (scripts/check-updates.ts laneTarget);
+# - relock (Bun pinned on main, no token): relocks the tools that plan moves
+#   with the Bun the plan pins, which may be a new, unreviewed release; that
+#   Bun runs only in a container seeing nothing but a scratch dir and the
+#   registry (containerRelock), fetched from GitHub and checked against the
+#   sha256 in the plan;
+# - propose (Bun pinned on main, the mirab-updater App's token): commits
+#   exactly that plan with those lockfiles (checked again, checkToolLock), or
+#   stops when the lane changed in between; opens or updates at most one PR
+#   and never merges or publishes.
+# Every setup-bun has no-cache: nothing restored from the Actions cache runs
+# here. Each check is a plain GET per source (no ETag cache to restore).
 name: Check guest updates (hourly)
 
 on:
@@ -13,9 +26,9 @@ on:
         description: 'Expected GitHub App bot login for updater commits (defaults to vars.MIRAB_UPDATER_BOT_LOGIN or mirab-updater[bot])'
         required: false
         type: string
-  # enabled once Sami confirms APS 29 §6
-  # schedule:
-  #   - cron: '0 * * * *'
+  # APS 29 §6, approved by Sami 2 Dec; the mirab-updater App opens the PRs.
+  schedule:
+    - cron: '0 * * * *'
 
 permissions: {}
 
@@ -35,6 +48,10 @@ jobs:
     outputs:
       has_updates: ${{ steps.check.outputs.has_updates }}
       needs_refresh: ${{ steps.check.outputs.needs_refresh }}
+      proposal: ${{ steps.check.outputs.proposal }}
+      proposal_sha256: ${{ steps.check.outputs.proposal_sha256 }}
+      plan: ${{ steps.check.outputs.plan }}
+      plan_sha256: ${{ steps.check.outputs.plan_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -47,15 +64,9 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ steps.bun-version.outputs.version }}
+          no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts
-      - name: Restore conditional-request cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: .cache/update-check-hourly.json
-          key: mirab-updater-hourly-${{ github.run_id }}
-          restore-keys: |
-            mirab-updater-hourly-
-      - name: Check upstream sources
+      - name: Check upstream sources, and plan the lane
         id: check
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -64,45 +75,82 @@ jobs:
           set -uo pipefail
           bun scripts/check-updates.ts \
             --lane hourly \
-            --cache .cache/update-check-hourly.json \
-            --write-proposal .cache/proposal-hourly.json \
-            --check-pr-state .cache/plan-hourly.json \
-            --save-cache-if-noop
+            --write-proposal .cache/proposal.json \
+            --check-pr-state .cache/plan.json
           rc=$?
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os
-          plan_path = '.cache/plan-hourly.json'
-          prop_path = '.cache/proposal-hourly.json'
-          if os.path.exists(plan_path):
-              plan = json.load(open(plan_path))
-              hu = 'true' if plan.get('hasUpdates') else 'false'
-              nr = 'true' if plan.get('needsRefresh') else 'false'
-          else:
-              hu = 'true' if os.path.exists(prop_path) and len(json.load(open(prop_path)).get('updates', [])) > 0 else 'false'
-              nr = 'false'
-          print(f'has_updates={hu}')
-          print(f'needs_refresh={nr}')
+          import base64, hashlib, json, os
+          def out(name, path):
+              raw = open(path, 'rb').read() if os.path.exists(path) else b''
+              print(f'{name}={base64.b64encode(raw).decode()}')
+              print(f'{name}_sha256={hashlib.sha256(raw).hexdigest()}')
+          plan = json.load(open('.cache/plan.json')) if os.path.exists('.cache/plan.json') else {}
+          print('has_updates=' + ('true' if plan.get('hasUpdates') else 'false'))
+          print('needs_refresh=' + ('true' if plan.get('needsRefresh') else 'false'))
+          out('proposal', '.cache/proposal.json')
+          out('plan', '.cache/plan.json')
           PY
           exit "$rc"
-      - name: Upload update proposal
-        if: (success() || failure()) && (steps.check.outputs.has_updates == 'true' || steps.check.outputs.needs_refresh == 'true')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+
+  relock:
+    name: Relock hourly guest tools (no token; the plan's Bun in a container)
+    needs: [check]
+    if: ${{ !cancelled() && (needs.check.result == 'success' || needs.check.result == 'failure') && (needs.check.outputs.has_updates == 'true' || needs.check.outputs.needs_refresh == 'true') }}
+    # Always a GitHub-hosted VM, whatever HOST_RUNNERS says: an unreviewed Bun
+    # runs here in a container on docker's default network, which reaches
+    # what the runner's network reaches. A throwaway VM has nothing to reach,
+    # and anything left behind dies with it (mirab is public; APS 11 as
+    # amended allows hosted runners for it).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      locks: ${{ steps.locks.outputs.locks }}
+      locks_sha256: ${{ steps.locks.outputs.locks_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          name: guest-update-proposal-hourly
-          path: .cache/proposal-hourly.json
-          retention-days: 1
-          if-no-files-found: error
-      - name: Save conditional-request cache (up-to-date run only)
-        if: success() && steps.check.outputs.has_updates == 'false' && steps.check.outputs.needs_refresh == 'false'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read Bun version from inventory (main's)
+        id: bun-version
+        run: |
+          v="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; print(next(c['version'] for c in cs if c['id']=='bun'))")"
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          path: .cache/update-check-hourly.json
-          key: mirab-updater-hourly-${{ github.run_id }}
+          bun-version: ${{ steps.bun-version.outputs.version }}
+          no-cache: true
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: The check job's plan
+        env:
+          PLAN: ${{ needs.check.outputs.plan }}
+          PLAN_SHA256: ${{ needs.check.outputs.plan_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p .cache
+          printf '%s' "$PLAN" | base64 -d > .cache/plan.json
+          echo "${PLAN_SHA256}  .cache/plan.json" | sha256sum -c -
+      - name: Relock (the plan's Bun runs only in a container)
+        run: bun scripts/check-updates.ts --prepare-locks .cache/plan.json --out .cache/locks.json
+      - name: Remove any relock container left behind
+        if: always()
+        run: docker ps -aq --filter label=gg.addis.mirab.relock | xargs -r docker rm -f
+      - name: Lockfiles for propose
+        id: locks
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import base64, hashlib
+          raw = open('.cache/locks.json', 'rb').read()
+          print(f'locks={base64.b64encode(raw).decode()}')
+          print(f'locks_sha256={hashlib.sha256(raw).hexdigest()}')
+          PY
 
   propose:
     name: Propose hourly guest update PR
-    needs: [check]
-    if: ${{ !cancelled() && (needs.check.result == 'success' || needs.check.result == 'failure') && (needs.check.outputs.has_updates == 'true' || needs.check.outputs.needs_refresh == 'true') }}
+    needs: [check, relock]
+    if: ${{ !cancelled() && (needs.check.result == 'success' || needs.check.result == 'failure') && (needs.check.outputs.has_updates == 'true' || needs.check.outputs.needs_refresh == 'true') && needs.relock.result == 'success' }}
     # Serialize PR creation/updates across hourly and daily lanes (09:00 UTC overlap).
     concurrency:
       group: check-updates-propose
@@ -131,22 +179,33 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token }}
           fetch-depth: 0
-      - name: Download update proposal
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: guest-update-proposal-hourly
-          path: .cache
-      # The Bun the PR leaves pinned: an agent CLI's lockfile is relocked with
-      # it (scripts/check-updates.ts relockTools refuses any other).
-      - name: Read Bun version (the proposal's, else the inventory's)
+      # The Bun pinned on main, the one reviewed: this job holds the App token,
+      # so it runs no proposed release and nothing from the Actions cache.
+      - name: Read Bun version from inventory (main's)
         id: bun-version
         run: |
-          v="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; ups=json.load(open('.cache/proposal-hourly.json'))['updates']; print(next((u['toVersion'] for u in ups if u['id']=='bun'), next(c['version'] for c in cs if c['id']=='bun')))")"
+          v="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; print(next(c['version'] for c in cs if c['id']=='bun'))")"
           echo "version=${v}" >> "$GITHUB_OUTPUT"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ steps.bun-version.outputs.version }}
+          no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Proposal, plan and lockfiles from the jobs before (sha256-checked)
+        env:
+          PROPOSAL: ${{ needs.check.outputs.proposal }}
+          PROPOSAL_SHA256: ${{ needs.check.outputs.proposal_sha256 }}
+          PLAN: ${{ needs.check.outputs.plan }}
+          PLAN_SHA256: ${{ needs.check.outputs.plan_sha256 }}
+          LOCKS: ${{ needs.relock.outputs.locks }}
+          LOCKS_SHA256: ${{ needs.relock.outputs.locks_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p .cache
+          printf '%s' "$PROPOSAL" | base64 -d > .cache/proposal.json
+          printf '%s' "$PLAN" | base64 -d > .cache/plan.json
+          printf '%s' "$LOCKS" | base64 -d > .cache/locks.json
+          printf '%s  %s\n' "$PROPOSAL_SHA256" .cache/proposal.json "$PLAN_SHA256" .cache/plan.json "$LOCKS_SHA256" .cache/locks.json | sha256sum -c -
       - name: Open or update lane PR
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -161,12 +220,7 @@ jobs:
           git config user.name "${UPDATER_BOT_LOGIN}"
           git config user.email "${git_email}"
           bun scripts/check-updates.ts \
-            --apply-proposal .cache/proposal-hourly.json \
-            --cache .cache/update-check-hourly.json \
+            --apply-proposal .cache/proposal.json \
+            --plan .cache/plan.json \
+            --locks .cache/locks.json \
             --updater-bot "${UPDATER_BOT_LOGIN}"
-      - name: Save conditional-request cache (after push on clean run only)
-        if: success() && needs.check.result == 'success'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: .cache/update-check-hourly.json
-          key: mirab-updater-hourly-${{ github.run_id }}
