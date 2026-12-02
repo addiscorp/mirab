@@ -155,4 +155,6 @@ export declare function statusLines(host: HostConfig, requested?: Request, p?: P
 /** Called once before a session starts: one that cannot isolate does not start. */
 export declare function assertCanIsolate(host: HostConfig, flag?: Level, p?: Probes, vmUnavailable?: string): Resolved;
 /** The VM this machine runs (the published image, fetched on first use), or why not. */
-export declare function requireVm(configDir: string, log?: (line: string) => void, version?: string): Promise<VmConfig>;
+export declare function requireVm(configDir: string, log?: (line: string) => void, version?: string, 
+/** The caller no longer wants the VM: a download only it wanted stops. */
+signal?: AbortSignal): Promise<VmConfig>;

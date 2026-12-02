@@ -557,12 +557,15 @@ export async function requireVm(
   configDir: string,
   log?: (line: string) => void,
   version?: string,
+  /** The caller no longer wants the VM: a download only it wanted stops. */
+  signal?: AbortSignal,
 ): Promise<VmConfig> {
   // Fetched on first use; later runs find it installed.
   const { host, vmUnavailable } = await prepareVm(configDir, {
     want: true,
     log,
     version,
+    signal,
   })
   if (vmUnavailable) throw new Error(vmUnavailable)
   if (!host.vm || !vmAvailable(host.vm))

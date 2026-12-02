@@ -425,7 +425,7 @@ describe('mirab control', () => {
       const config = join(root, 'config')
       const paths = vmImagePaths(config)
       await mkdir(paths.dir, { recursive: true })
-      await writeFile(join(paths.dir, '.lock'), `${holder.pid}\n`)
+      await writeFile(join(paths.dir, '.lock'), `${holder.pid} other\n`)
       bucketRequests = []
       let settled = false
       const waiting = ensureVmImage({ configDir: config, base, platform })
@@ -501,20 +501,22 @@ describe('mirab control', () => {
     }
   })
 
-  test('stages a killed download left behind, and a dead holder’s lock, are removed by the next prepare', async () => {
+  test('stages a killed download left behind, and a dead holder’s lock, are removed by the next prepare; a live process’s stage is not', async () => {
     await mkdir(resolve('.tmp'), { recursive: true })
     const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
     try {
       await publish(join(root, 'bucket'))
       const config = join(root, 'config')
       const paths = vmImagePaths(config)
-      await mkdir(join(paths.dir, '.download-AbC123'), { recursive: true })
-      await writeFile(
-        join(paths.dir, '.download-AbC123', 'rootfs'),
-        'half an image',
-      )
+      // A process killed mid-download: its stage (named for its pid) and its lock.
       const dead = Bun.spawnSync(['true']).pid
-      await writeFile(join(paths.dir, '.lock'), `${dead}\n`)
+      const stage = `.download-${dead}-AbC123`
+      await mkdir(join(paths.dir, stage), { recursive: true })
+      await writeFile(join(paths.dir, stage, 'rootfs'), 'half an image')
+      await writeFile(join(paths.dir, '.lock'), `${dead} gone\n`)
+      // A live process's stage is never touched.
+      const live = `.download-${process.pid}-LiVe00`
+      await mkdir(join(paths.dir, live))
       const out = await talk(
         [hello, { id: 2, op: 'prepare' }],
         config,
@@ -522,10 +524,12 @@ describe('mirab control', () => {
       )
       expect(resultOf(out, 2)).toMatchObject({ available: true })
       expect(readdirSync(paths.dir).sort()).toEqual(
-        ['image.json', 'rootfs.ext4', 'vmlinux'].sort(),
+        ['image.json', live, 'rootfs.ext4', 'vmlinux'].sort(),
       )
-      // Installed already: a stage left since is swept with no download.
-      await mkdir(join(paths.dir, '.download-XyZ789'))
+      await rm(join(paths.dir, live), { recursive: true })
+      // Installed already: a dead process's stage left since is swept with
+      // no download.
+      await mkdir(join(paths.dir, `.download-${dead}-XyZ789`))
       bucketRequests = []
       const again = await talk(
         [hello, { id: 2, op: 'prepare' }],
@@ -533,7 +537,9 @@ describe('mirab control', () => {
         machine(offline),
       )
       expect(resultOf(again, 2)).toMatchObject({ available: true })
-      expect(existsSync(join(paths.dir, '.download-XyZ789'))).toBe(false)
+      expect(existsSync(join(paths.dir, `.download-${dead}-XyZ789`))).toBe(
+        false,
+      )
     } finally {
       await rm(root, { recursive: true, force: true })
     }

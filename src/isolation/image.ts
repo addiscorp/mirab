@@ -11,9 +11,10 @@
 // unpacked) before it replaces anything; the manifest itself must name this
 // release and this CLI's guest protocol. At boot the guest agent handshake
 // (session.ts checkGuestProtocol) checks the protocol once more.
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
   createWriteStream,
+  existsSync,
   readFileSync,
   statSync,
   watch,
@@ -21,6 +22,7 @@ import {
 } from 'node:fs'
 import {
   chmod,
+  link,
   mkdir,
   mkdtemp,
   open,
@@ -29,6 +31,7 @@ import {
   rename,
   rm,
   utimes,
+  writeFile,
 } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { Readable, Transform } from 'node:stream'
@@ -262,7 +265,7 @@ export async function ensureVmImage(o: EnsureOptions): Promise<EnsureResult> {
       `no VM image is published for ${process.platform}-${process.arch} (published: ${Object.keys(VM_PLATFORMS).join(', ')})`,
     )
   if (releaseImageInstalled(o.configDir, version, platform)) {
-    await sweepStages(vmImagePaths(o.configDir).dir, false)
+    await sweepStages(vmImagePaths(o.configDir).dir)
     return 'installed'
   }
   if (o.signal?.aborted) throw cancelled()
@@ -342,48 +345,89 @@ const pidAlive = (pid: number) => {
   }
 }
 
-/** The pid holding <dir>/.lock, when it is held by a live process. */
-function lockHolder(dir: string): number | undefined {
-  const path = join(dir, LOCK)
-  try {
-    const pid = Number.parseInt(readFileSync(path, 'utf8'), 10)
-    const fresh = Date.now() - statSync(path).mtimeMs < LOCK_STALE_MS
-    return pid > 0 && fresh && pidAlive(pid) ? pid : undefined
-  } catch {
-    return undefined
-  }
+/** A stage is `.download-<pid>-XXXXXX`: whose it is, or undefined for a
+ *  stage named before stages carried their pid. */
+const stageOwner = (name: string) => {
+  const m = /^\.download-(\d+)-/.exec(name)
+  return m ? Number(m[1]) : undefined
 }
 
-/** Remove download stages no download is using: every one, when this process
- *  holds the lock (`held`) or no live process does. An interrupted download
- *  (a kill, a power cut) leaves its stage, up to an unpacked rootfs. */
-async function sweepStages(dir: string, held: boolean) {
+/** Remove download stages no live process is writing: a stage whose pid is
+ *  gone (a kill, a power cut), or an unnamed one older than an hour. Never
+ *  another live process's stage, so two downloads can't break each other. */
+async function sweepStages(dir: string) {
   let names: string[]
   try {
     names = await readdir(dir)
   } catch {
     return
   }
-  const stages = names.filter((n) => n.startsWith(STAGE))
-  if (!stages.length || (!held && lockHolder(dir) !== undefined)) return
   await Promise.all(
-    stages.map((n) => rm(join(dir, n), { recursive: true, force: true })),
+    names
+      .filter((n) => n.startsWith(STAGE))
+      .map(async (n) => {
+        const pid = stageOwner(n)
+        const path = join(dir, n)
+        if (pid !== undefined) {
+          if (pidAlive(pid)) return
+        } else {
+          try {
+            if (Date.now() - statSync(path).mtimeMs < 3_600_000) return
+          } catch {
+            return
+          }
+        }
+        await rm(path, { recursive: true, force: true })
+      }),
   )
 }
 
-/** Take <dir>/.lock (created exclusively, holding our pid), waiting while
- *  another live process holds it. Returns its release. */
+/** What a lock file says: `<pid> <token>`. */
+const lockOf = (text: string) => {
+  const [pid, token] = text.trim().split(' ')
+  const n = Number(pid)
+  return Number.isInteger(n) && n > 0 && token ? { pid: n, token } : undefined
+}
+
+/** The lock at `path` is held: a live pid that touched it recently. */
+function lockLive(path: string): boolean {
+  try {
+    const held = lockOf(readFileSync(path, 'utf8'))
+    const fresh = Date.now() - statSync(path).mtimeMs < LOCK_STALE_MS
+    return !!held && fresh && pidAlive(held.pid)
+  } catch {
+    return false
+  }
+}
+
+/** Take <dir>/.lock, waiting while another live process holds it. Returns
+ *  its touch and its release.
+ *
+ *  The lock never exists without its owner in it: the pid and a token are
+ *  written to a file of our own, which is then hard-linked to `.lock` (EEXIST
+ *  when someone holds it). A dead holder's lock is removed by breakStale. */
 async function takeLock(dir: string, signal: AbortSignal) {
   const path = join(dir, LOCK)
+  const token = randomBytes(8).toString('hex')
+  const mine = `${process.pid} ${token}\n`
   for (;;) {
     if (signal.aborted) throw signal.reason
+    const own = join(dir, `${LOCK}.${process.pid}.${token}`)
+    await writeFile(own, mine, { mode: 0o600 })
+    let won = false
     try {
-      const fh = await open(path, 'wx', 0o600)
-      await fh.writeFile(`${process.pid}\n`)
-      await fh.close()
+      await link(own, path)
+      won = true
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
+    } finally {
+      await rm(own, { force: true })
+    }
+    if (won) {
       let touched = Date.now()
       return {
-        /** The holder is still at it (keeps the lock from looking stale). */
+        /** The holder is still at it (keeps the lock from looking stale);
+         *  at most once every 10 s. */
         touch: () => {
           if (Date.now() - touched < 10_000) return
           touched = Date.now()
@@ -392,22 +436,56 @@ async function takeLock(dir: string, signal: AbortSignal) {
         },
         release: async () => {
           try {
-            if (
-              Number.parseInt(await readFile(path, 'utf8'), 10) === process.pid
-            )
+            if ((await readFile(path, 'utf8')) === mine)
               await rm(path, { force: true })
           } catch {}
         },
       }
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
     }
-    if (lockHolder(dir) === undefined) {
-      // Its holder is gone: take it over.
-      await rm(path, { force: true })
+    if (!lockLive(path)) {
+      // Its holder is gone: take its lock away (one waiter at a time), and
+      // only then try again.
+      await breakStale(dir)
       continue
     }
     await lockReleased(dir, signal)
+  }
+}
+
+/** Remove <dir>/.lock when its holder is gone. Waiters do this one at a time,
+ *  under `.lock.break` (taken the same way as the lock), and only after
+ *  reading the lock again under it: so a waiter that judged an old lock stale
+ *  can never remove a fresh one another waiter took in between. The break
+ *  lock is held for two file operations; one older than 10 s is a breaker
+ *  that died, and is removed. */
+async function breakStale(dir: string) {
+  const path = join(dir, LOCK)
+  const brk = join(dir, `${LOCK}.break`)
+  const own = join(
+    dir,
+    `${LOCK}.break.${process.pid}.${randomBytes(6).toString('hex')}`,
+  )
+  await writeFile(own, `${process.pid}\n`, { mode: 0o600 })
+  try {
+    await link(own, brk)
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
+    try {
+      if (Date.now() - statSync(brk).mtimeMs > 10_000)
+        await rm(brk, { force: true })
+    } catch {}
+    // Another waiter is breaking it: give it a moment.
+    await new Promise((r) => setTimeout(r, 20))
+    return
+  } finally {
+    await rm(own, { force: true })
+  }
+  try {
+    // Only a lock that is there and stale: a missing one may be about to be
+    // taken by the waiter that broke it last, and must not be removed then.
+    if (existsSync(path) && !lockLive(path)) await rm(path, { force: true })
+  } finally {
+    await rm(brk, { force: true })
   }
 }
 
@@ -423,7 +501,7 @@ function lockReleased(dir: string, signal: AbortSignal): Promise<void> {
       else done()
     }
     const check = () => {
-      if (lockHolder(dir) === undefined) finish()
+      if (!lockLive(join(dir, LOCK))) finish()
     }
     const aborted = () => finish(signal.reason)
     let watcher: FSWatcher | undefined
@@ -457,13 +535,15 @@ async function download(
     if (releaseImageInstalled(o.configDir, version, platform))
       return 'installed'
     if (localImageInstalled(o.configDir)) return 'local'
-    await sweepStages(paths.dir, true)
+    await sweepStages(paths.dir)
 
     // Every fetch and every body stops on `signal`, or when no byte has come
     // for idleMs.
-    const watchdog = idle(o.idleMs, signal)
+    // Every chunk also tells other processes this holder is alive, however
+    // slow the link (`touch` limits itself to once every 10 s).
+    const watchdog = idle(o.idleMs, signal, lock.touch)
     try {
-      return await fetchAndInstall(o, paths, watchdog, lock.touch)
+      return await fetchAndInstall(o, paths, watchdog)
     } catch (e) {
       throw watchdog.why() ?? e
     } finally {
@@ -475,7 +555,7 @@ async function download(
 }
 
 /** An AbortSignal that fires with `outer`, or after `ms` without a `kick`. */
-function idle(ms: number, outer: AbortSignal) {
+function idle(ms: number, outer: AbortSignal, onBytes: () => void) {
   const c = new AbortController()
   let reason: VmImageError | undefined
   const fire = (why: VmImageError) => {
@@ -488,12 +568,13 @@ function idle(ms: number, outer: AbortSignal) {
   else outer.addEventListener('abort', onOuter, { once: true })
   let timer = setTimeout(() => {}, 0)
   const kick = () => {
+    onBytes()
     clearTimeout(timer)
     timer = setTimeout(
       () =>
         fire(
           new VmImageError(
-            `the VM image download stalled: no bytes for ${Math.round(ms / 1000)} s; ${VM_IMAGE_FALLBACK_HINT}`,
+            `the VM image download stalled: no bytes for ${ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`}; ${VM_IMAGE_FALLBACK_HINT}`,
           ),
         ),
       ms,
@@ -521,7 +602,6 @@ async function fetchAndInstall(
   },
   paths: ReturnType<typeof vmImagePaths>,
   watchdog: ReturnType<typeof idle>,
-  touch: () => void,
 ): Promise<EnsureResult> {
   const { version, platform, base, log } = o
   const url = `${base}/${version}/vm/manifest.json`
@@ -565,7 +645,7 @@ async function fetchAndInstall(
     )
 
   const roles = rolesOf(platform).filter((r) => files[r])
-  const stage = await mkdtemp(join(paths.dir, STAGE))
+  const stage = await mkdtemp(join(paths.dir, `${STAGE}${process.pid}-`))
   try {
     const total = roles.reduce((n, r) => n + files[r]!.size, 0)
     log(
@@ -582,7 +662,6 @@ async function fetchAndInstall(
         log,
         watchdog,
         (done) => {
-          touch()
           o.progress({
             role,
             done,
@@ -722,6 +801,13 @@ async function downloadFile(
   } catch (e) {
     if (e instanceof VmImageError) throw e
     throw new VmImageError(`${url}: ${(e as Error).message}`)
+  }
+  // On disk before the record that vouches for it (which compares sizes only).
+  const fh = await open(to, 'r+')
+  try {
+    await fh.sync()
+  } finally {
+    await fh.close()
   }
   const got = packed.digest()
   if (got !== want.sha256 || packed.bytes() !== want.size)

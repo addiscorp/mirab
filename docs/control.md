@@ -75,9 +75,10 @@ one.
   `prepare` while one runs joins it and gets its events from that point on;
   events carry no request id, so one progress bar is enough.
 - **Leaving cancels it.** When the client closes stdin (it quit, or was sent
-  SIGTERM), a download only it wanted stops and its partial files are
-  removed. A download that sends no bytes for 60 s fails with
-  `image_unavailable`. Partial files a killed process left are removed by the
+  SIGTERM), a download only it wanted stops (begun by its `prepare`, or by
+  the VM start of its `task`, `start` or `manifest`) and its partial files
+  are removed. A download that sends no bytes for 60 s fails with
+  `image_unavailable`; a slow one that keeps sending is never cut off. Partial files a killed process left are removed by the
   next download.
 - **`image_unavailable` with "HTTP 404, no image was published for this
   version"** is final for this mirab version (a checkout, or a canary whose

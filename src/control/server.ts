@@ -282,6 +282,7 @@ export async function serveControl(o: ControlOptions): Promise<void> {
         project: root,
         configDir: o.configDir,
         log: o.log,
+        signal: gone.signal,
       })
       const pending = pendingReach(o.configDir, root)
       return { manifest, ...(pending ? { pending } : {}) }
@@ -296,6 +297,7 @@ export async function serveControl(o: ControlOptions): Promise<void> {
         cols: 120,
         rows: 40,
         auditLog: join(o.configDir, 'egress.log'),
+        signal: gone.signal,
         log: (line) => emit({ event: 'log', session: id, line }),
         upstream: o.upstream,
         opened: o.opened,
@@ -442,6 +444,7 @@ export async function serveControl(o: ControlOptions): Promise<void> {
         upstream: o.upstream,
         opened: o.opened,
         boot: o.boot,
+        signal: gone.signal,
       })
       tasks.set(task.id, task)
       void task.done.then((end) => {

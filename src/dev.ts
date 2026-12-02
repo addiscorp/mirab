@@ -123,8 +123,10 @@ export async function agentManifest(o: {
   project: string
   configDir: string
   log?: (line: string) => void
+  /** The caller left: an image download for this VM stops. */
+  signal?: AbortSignal
 }): Promise<{ manifest: Manifest; vm: VmConfig }> {
-  const vm = await requireVm(o.configDir, o.log)
+  const vm = await requireVm(o.configDir, o.log, undefined, o.signal)
   const vmDir = await mkdtemp(
     join(await privateSessionsDirectory(), 'manifest-'),
   )
@@ -171,6 +173,8 @@ export async function startDev(o: {
   upstream?: string
   /** Where the hosts the station opens are; tests point them at a stand-in. */
   opened?: (host: string) => Promise<Upstream>
+  /** The caller left: an image download for this VM stops. */
+  signal?: AbortSignal
 }): Promise<Dev> {
   const project = resolve(o.project)
   const anthropic = anthropicKeyRoute(
@@ -182,7 +186,7 @@ export async function startDev(o: {
     throw new Error(
       'station.json has no models.anthropic.key: the harar secret with the API key',
     )
-  const vm = await requireVm(o.configDir, o.log)
+  const vm = await requireVm(o.configDir, o.log, undefined, o.signal)
   const loop = await guestLoop()
   let vmDir = ''
   const boot = async (rootfs: string) => {
