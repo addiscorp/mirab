@@ -28,6 +28,7 @@ jobs:
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run typecheck
       - run: bun run format:check
+      - run: bun scripts/guest-components.ts --check
       # Packages that depend on mirab (woreda) check against these declarations,
       # not mirab's source; they must match it.
       - name: Type declarations are current (bun run types)

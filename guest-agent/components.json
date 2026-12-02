@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "components": [
+    {
+      "id": "ubuntu",
+      "name": "Ubuntu",
+      "kind": "base-os",
+      "version": "24.04",
+      "release": "24.04 LTS (Noble Numbat)",
+      "image": "ubuntu:24.04",
+      "packages": [
+        "ca-certificates",
+        "git",
+        "iproute2",
+        "unzip",
+        "curl",
+        "python3",
+        "busybox-static",
+        "bash",
+        "less",
+        "openssh-client",
+        "procps",
+        "ripgrep",
+        "xz-utils"
+      ],
+      "indexSnapshot": {
+        "date": "2026-12-02T07:20:41Z",
+        "sha256": {
+          "x64": "234b05f992e84a9641087ea8fe86ae0c76f41d2861a974386be3e33345733445",
+          "arm64": "4ab7f3c03f1812490d4a866e9316fe740ace93b001e294ea96413ae9f254f50b"
+        }
+      },
+      "license": "NOASSERTION",
+      "licenseNote": "Ubuntu 24.04 LTS base distribution; individual packages carry their own open-source licences.",
+      "releaseUrl": "https://releases.ubuntu.com/24.04/",
+      "repositoryUrl": "https://launchpad.net/ubuntu/noble",
+      "lane": "daily",
+      "upstream": {
+        "type": "apt-index",
+        "url": "https://archive.ubuntu.com/ubuntu/dists/noble-updates/InRelease",
+        "entries": {
+          "x64": "main/binary-amd64/Packages.xz",
+          "arm64": "main/binary-arm64/Packages.xz"
+        }
+      }
+    },
+    {
+      "id": "linux",
+      "name": "Linux kernel",
+      "kind": "kernel",
+      "version": "6.12.112",
+      "sha256": {
+        "source": "164dc9d1f6c93c61a15e1f071c48379b467f2b17c469cce7223471968208ed03"
+      },
+      "license": "GPL-2.0-only",
+      "releaseUrl": "https://www.kernel.org/",
+      "repositoryUrl": "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git",
+      "lane": "daily",
+      "upstream": {
+        "type": "kernel-org",
+        "url": "https://www.kernel.org/releases.json",
+        "series": "6.12",
+        "checksumUrl": "https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc",
+        "assetTemplate": "linux-{version}.tar.xz"
+      }
+    },
+    {
+      "id": "mirab-guest-agent",
+      "name": "mirab-guest-agent",
+      "kind": "guest-agent",
+      "version": "0.2.3",
+      "license": "MIT",
+      "releaseUrl": "https://github.com/addiscorp/mirab/releases",
+      "repositoryUrl": "https://github.com/addiscorp/mirab",
+      "lane": "daily",
+      "upstream": {
+        "type": "local",
+        "manifest": "guest-agent/Cargo.toml"
+      }
+    },
+    {
+      "id": "bun",
+      "name": "Bun",
+      "kind": "runtime",
+      "version": "1.4.3",
+      "sha256": {
+        "x64": "3e730528d89775f03f87f05c06787c4df4099d0a37f3f252e7b829cb23816e18",
+        "arm64": "efa9813da5ed72423bf847f916e8d2c47c0d776add972354026a75e10da9aa21"
+      },
+      "license": "MIT",
+      "releaseUrl": "https://github.com/oven-sh/bun/releases",
+      "repositoryUrl": "https://github.com/oven-sh/bun",
+      "lane": "hourly",
+      "upstream": {
+        "type": "github-release",
+        "repo": "oven-sh/bun",
+        "tagPrefix": "bun-v",
+        "assets": {
+          "x64": "bun-linux-x64.zip",
+          "arm64": "bun-linux-aarch64.zip"
+        },
+        "checksumAsset": "SHASUMS256.txt"
+      }
+    },
+    {
+      "id": "node",
+      "name": "Node.js",
+      "kind": "runtime",
+      "version": "24.21.0",
+      "sha256": {
+        "x64": "fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6",
+        "arm64": "6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2"
+      },
+      "license": "MIT",
+      "releaseUrl": "https://nodejs.org/en/download",
+      "repositoryUrl": "https://github.com/nodejs/node",
+      "lane": "daily",
+      "upstream": {
+        "type": "nodejs-dist",
+        "url": "https://nodejs.org/dist/index.json",
+        "major": 24,
+        "checksumUrlTemplate": "https://nodejs.org/dist/v{version}/SHASUMS256.txt",
+        "assets": {
+          "x64": "node-v{version}-linux-x64.tar.xz",
+          "arm64": "node-v{version}-linux-arm64.tar.xz"
+        }
+      }
+    },
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "kind": "program",
+      "version": "2.1.310",
+      "sha256": {
+        "x64": "b73676430af12f97316a798b8371f81d640f90a58bdcb8f3ce56a835bb47df56",
+        "arm64": "9c64d9a7442436b65fcd7cc02c1aa0051bb5a7041e7788576ed3b5f29c447d54"
+      },
+      "license": "LicenseRef-Anthropic-Commercial",
+      "releaseUrl": "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md",
+      "repositoryUrl": null,
+      "lane": "hourly",
+      "upstream": {
+        "type": "claude-manifest",
+        "baseUrl": "https://downloads.claude.ai/claude-code-releases",
+        "platforms": {
+          "x64": "linux-x64",
+          "arm64": "linux-arm64"
+        }
+      }
+    }
+  ]
+}

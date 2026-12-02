@@ -1,0 +1,53 @@
+# Daily guest component update check (APS 29 §4 & §6): base OS package index,
+# kernel, Node and other daily components (09:00 UTC = 02:00 MST).
+# Detect-and-propose only: opens or updates at most one PR on
+# guest-agent/components.json and never merges or publishes.
+name: Check guest updates (daily)
+
+on:
+  workflow_dispatch: {}
+  # enabled once Sami confirms APS 29 §6
+  # schedule:
+  #   - cron: '0 9 * * *'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: check-updates-daily
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check daily guest components
+    # Public repo: ordinary CI runner (APS 11 as amended in AGENTS.md).
+    runs-on: ${{ vars.HOST_RUNNERS == 'true' && 'host-linux-x64' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Restore conditional-request cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/update-check-daily.json
+          key: mirab-updater-daily-${{ github.run_id }}
+          restore-keys: |
+            mirab-updater-daily-
+      - name: Check upstream sources and propose PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          bun scripts/check-updates.ts --lane daily --cache .cache/update-check-daily.json --open-pr
+      - name: Save conditional-request cache
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/update-check-daily.json
+          key: mirab-updater-daily-${{ github.run_id }}

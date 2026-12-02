@@ -127,6 +127,11 @@ jobs:
               f.write("\n")
           PY
           aws s3 sync "stable/${V}/" "s3://${R2_BUCKET_RELEASES}/${V}/" --endpoint-url="${R2_ENDPOINT}"
+          if [ -f "stable/${V}/components.json" ]; then
+            aws s3 cp "stable/${V}/components.json" "s3://${R2_BUCKET_RELEASES}/${V}/components.json" \
+              --endpoint-url="${R2_ENDPOINT}" --content-type "application/json; charset=utf-8" \
+              --cache-control "public, max-age=31536000, immutable"
+          fi
       - name: Read it back from mirab-releases.addis.gg
         run: |
           set -euo pipefail
@@ -134,6 +139,10 @@ jobs:
           base="https://mirab-releases.addis.gg/${V}"
           curl -fsSL "$base/release.json" -o served.json
           cmp served.json "stable/${V}/release.json"
+          if [ -f "stable/${V}/components.json" ]; then
+            curl -fsSL "$base/components.json" -o served-components.json
+            cmp served-components.json "stable/${V}/components.json"
+          fi
           for platform in linux-x64 darwin-x64 darwin-arm64; do
             want="$(python3 -c "import json; print(json.load(open('served.json'))['binaries']['${platform}']['sha256'])")"
             got="$(curl -fsSL "$base/mirab-${platform}.tar.gz" | sha256sum | cut -d' ' -f1)"

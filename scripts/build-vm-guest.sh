@@ -14,10 +14,10 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=$(mkdir -p "$1" && cd "$1" && pwd)
 size=${2:-3G}
-# The guest kernel is part of each mirab release: one version, pinned by the
-# SHA-256 kernel.org publishes (sha256sums.asc), changed only with mirab.
-kernel=6.12.112
-kernel_sha256=164dc9d1f6c93c61a15e1f071c48379b467f2b17c469cce7223471968208ed03
+# Every pinned version and sha256 comes from guest-agent/components.json via
+# scripts/guest-components.ts (APS 29), so the Dockerfile and build script
+# cannot drift.
+eval "$(bun "$here/scripts/guest-components.ts" --shell)"
 tag="mirab-guest-$$"
 src=''
 cleanup() {
@@ -54,12 +54,26 @@ if [ ! -s "$out/mirab-guest-agent" ]; then
 fi
 file "$out/mirab-guest-agent"
 
+build_rootfs_image() {
+  ctx=$1
+  build_args=$(bun "$here/scripts/guest-components.ts" --docker-args)
+  set --
+  old_ifs=$IFS
+  IFS='
+'
+  for arg in $build_args; do
+    [ -n "$arg" ] && set -- "$@" --build-arg "$arg"
+  done
+  IFS=$old_ifs
+  docker build -q "$@" -t mirab-vm-rootfs "$ctx" >/dev/null
+}
+
 if [ ! -s "$out/rootfs.ext4" ]; then
   ctx="$out/rootfs-context"
   mkdir -p "$ctx"
   cp "$here/guest-agent/rootfs.Dockerfile" "$ctx/Dockerfile"
   cp "$here/guest-agent/init-mirab.sh" "$out/mirab-guest-agent" "$ctx/"
-  docker build -q -t mirab-vm-rootfs "$ctx" >/dev/null
+  build_rootfs_image "$ctx"
   cid=$(docker create mirab-vm-rootfs)
   # The filesystem goes in on stdin and the image comes out on stdout as a
   # sparse tar (GNU tar -S), so the mostly empty image stays sparse on the host.
