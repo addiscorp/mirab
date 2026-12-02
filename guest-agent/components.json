@@ -45,9 +45,9 @@
       "id": "linux",
       "name": "Linux kernel",
       "kind": "kernel",
-      "version": "6.12.112",
+      "version": "6.12.120",
       "sha256": {
-        "source": "164dc9d1f6c93c61a15e1f071c48379b467f2b17c469cce7223471968208ed03"
+        "source": "00cef364529fbbb19aa0b69b28292af615d60d395caff411c76c753e3292ac24"
       },
       "license": "GPL-2.0-only",
       "releaseUrl": "https://www.kernel.org/",
@@ -79,12 +79,12 @@
       "id": "bun",
       "name": "Bun",
       "kind": "runtime",
-      "version": "1.4.3",
+      "version": "1.4.5",
       "sha256": {
-        "x64": "3e730528d89775f03f87f05c06787c4df4099d0a37f3f252e7b829cb23816e18",
-        "arm64": "efa9813da5ed72423bf847f916e8d2c47c0d776add972354026a75e10da9aa21",
-        "darwin-x64": "62660e6438eb872278877acca77e1152d5d031324df368d4a81b428211489d2d",
-        "darwin-arm64": "80afd4c069b46a6fa8f3ec520bebc750a7843e4a8d5b9583d29ad436c00a3403"
+        "x64": "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb",
+        "arm64": "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84",
+        "darwin-x64": "a4972e778cce4b6a194d7d289f326aa61576d71d80b7a53e9da2f3739566e5fd",
+        "darwin-arm64": "b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10"
       },
       "license": "MIT",
       "releaseUrl": "https://github.com/oven-sh/bun/releases",
@@ -107,10 +107,10 @@
       "id": "node",
       "name": "Node.js",
       "kind": "runtime",
-      "version": "24.21.0",
+      "version": "24.23.0",
       "sha256": {
-        "x64": "fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6",
-        "arm64": "6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2"
+        "x64": "2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369",
+        "arm64": "2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b"
       },
       "license": "MIT",
       "releaseUrl": "https://nodejs.org/en/download",
@@ -131,10 +131,10 @@
       "id": "claude",
       "name": "Claude Code",
       "kind": "program",
-      "version": "2.1.310",
+      "version": "2.1.331",
       "sha256": {
-        "x64": "b73676430af12f97316a798b8371f81d640f90a58bdcb8f3ce56a835bb47df56",
-        "arm64": "9c64d9a7442436b65fcd7cc02c1aa0051bb5a7041e7788576ed3b5f29c447d54"
+        "x64": "4c00839cf46beb2b38ec310105f2d538f7f9321fe46c636299b74bcab94626b1",
+        "arm64": "3e5afea76cf6ed53f42076d8b175c4ee3d9ab34cd9b90452da115d21ad0d5d31"
       },
       "license": "LicenseRef-Anthropic-Commercial",
       "releaseUrl": "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md",
