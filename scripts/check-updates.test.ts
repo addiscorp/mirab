@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
@@ -28,6 +29,17 @@ import {
   compareVersions,
   DEFAULT_UPDATER_BOT_LOGIN,
   evaluatePrState,
+  containerCreateArgs,
+  containerRelock,
+  regularFileFromTar,
+  relockImage,
+  RELOCK_LABEL,
+  evaluatePrState as evaluatePlan,
+  fetchPinnedBunIfNeeded,
+  prepareLocks,
+  preparedRelock,
+  proposeExitCode,
+  recordingRelock,
   filterUpdatesCoveredByOtherLane,
   findLanePr,
   formatPrBody,
@@ -45,12 +57,15 @@ import {
   updateChangelog,
   USER_AGENT,
   type CheckSummary,
+  type ComponentUpdate,
   type HttpCache,
 } from './check-updates'
 import {
   checkConsistency,
+  checkToolLock,
   getComponent,
   loadGuestComponents,
+  parseBunLock,
 } from './guest-components'
 
 const ROOT = join(import.meta.dir, '..')
@@ -2604,6 +2619,8 @@ describe('workflow propose job condition and proposal schema validation', () => 
       .replaceAll('success()', String(implicitSuccess))
       .replaceAll('failure()', String(ctx.checkResult === 'failure'))
       .replaceAll('needs.check.result', JSON.stringify(ctx.checkResult))
+      // The relock job, when it ran: propose runs only after it succeeded.
+      .replaceAll('needs.relock.result', JSON.stringify('success'))
       .replaceAll(
         'needs.check.outputs.has_updates',
         JSON.stringify(ctx.hasUpdates ? 'true' : 'false'),
@@ -2619,10 +2636,15 @@ describe('workflow propose job condition and proposal schema validation', () => 
     '.github/workflows/check-updates-hourly.yml',
     '.github/workflows/check-updates-daily.yml',
   ]) {
-    test(`${file}: propose runs on updates or refresh (even on partial failure), skips when neither, configures updater bot login, and keeps schedule commented out`, () => {
+    test(`${file}: propose runs on updates or refresh (even on partial failure), skips when neither, configures updater bot login, and runs on its schedule`, () => {
       const text = readFileSync(join(ROOT, file), 'utf8')
-      // Schedule stays commented out until Sami's GitHub App is configured.
-      expect(text).not.toMatch(/^\s+schedule:/m)
+      // APS 29 §6 (Sami, 2 Dec): hourly at minute 0, daily at 09:00 UTC.
+      const wf = Bun.YAML.parse(text) as {
+        on: { schedule?: { cron: string }[] }
+      }
+      expect(wf.on.schedule).toEqual([
+        { cron: file.includes('hourly') ? '0 * * * *' : '0 9 * * *' },
+      ])
       // Configurable updater bot login defaulting to mirab-updater[bot].
       expect(text).toContain('updater_bot_login:')
       expect(text).toContain('vars.MIRAB_UPDATER_BOT_LOGIN')
@@ -2636,9 +2658,19 @@ describe('workflow propose job condition and proposal schema validation', () => 
       // so the 09:00 UTC overlap cannot race gh pr list / gh pr create.
       expect(proposeSection).toContain('group: check-updates-propose')
       expect(proposeSection).toContain('cancel-in-progress: false')
+      // relock and propose run on the same condition (propose also needs
+      // relock to have succeeded).
+      const relockSection = text.slice(
+        text.indexOf('\n  relock:'),
+        text.indexOf('\n  propose:'),
+      )
+      const relockIf = /^\s+if:\s*(.+)$/m.exec(relockSection)![1]!
       const m = /^\s+if:\s*(.+)$/m.exec(proposeSection)
       expect(m).not.toBeNull()
       const rawIf = m![1]!
+      expect(rawIf.replace(" && needs.relock.result == 'success'", '')).toBe(
+        relockIf,
+      )
 
       // Must explicitly use !cancelled() (a status check function) so GitHub
       // does not prepend implicit success() and skip propose when one source fails.
@@ -2701,6 +2733,107 @@ describe('workflow propose job condition and proposal schema validation', () => 
       ).toBe(false)
     })
   }
+
+  type Step = {
+    name?: string
+    uses?: string
+    run?: string
+    env?: Record<string, string>
+    if?: string
+    with?: Record<string, unknown>
+  }
+  type Job = {
+    needs?: string[]
+    if?: string
+    permissions?: Record<string, string>
+    steps: Step[]
+  }
+  for (const file of [
+    '.github/workflows/check-updates-hourly.yml',
+    '.github/workflows/check-updates-daily.yml',
+  ]) {
+    test(`${file}: no artifact or Actions cache crosses jobs; the plan's Bun runs only in the relock job's container; propose runs main's Bun on sha256-checked outputs`, () => {
+      const wf = Bun.YAML.parse(readFileSync(join(ROOT, file), 'utf8')) as {
+        jobs: Record<string, Job>
+      }
+      const { check, relock, propose } = wf.jobs
+      const text = (j: unknown) => JSON.stringify(j)
+      const bunVersionRun = (j: Job) =>
+        j.steps.find((s) => s.name?.startsWith('Read Bun version'))!.run!
+
+      for (const job of Object.values(wf.jobs)) {
+        // No GitHub artifacts (our rule) and no Actions cache: nothing a job
+        // can plant reaches another.
+        for (const s of job.steps)
+          expect(s.uses ?? '').not.toMatch(
+            /actions\/(upload-artifact|download-artifact|cache)/,
+          )
+        // Every Bun is main's, set up with no cache.
+        for (const s of job.steps.filter((s) =>
+          s.uses?.startsWith('oven-sh/setup-bun@'),
+        ))
+          expect(s.with?.['no-cache']).toBe(true)
+        expect(bunVersionRun(job)).not.toContain('proposal')
+      }
+      // The check job hands the proposal and the plan on as outputs.
+      expect(text(check)).toContain('--check-pr-state .cache/plan.json')
+      // Relock: no secret, no token, read-only; the plan's Bun is run by
+      // --prepare-locks in its container (the default sandbox).
+      expect(text(relock)).not.toContain('secrets.')
+      expect(relock!.permissions).toEqual({ contents: 'read' })
+      // Always a throwaway hosted VM, never a host runner, and any relock
+      // container left behind is removed whatever happened.
+      expect((relock as unknown as { 'runs-on': string })['runs-on']).toBe(
+        'ubuntu-24.04',
+      )
+      const sweep = relock!.steps.find((s) =>
+        s.run?.includes('label=gg.addis.mirab.relock'),
+      )!
+      expect(sweep.if).toBe('always()')
+      expect(sweep.run).toContain('docker rm -f')
+      expect(
+        relock!.steps.find((s) => s.uses?.startsWith('actions/checkout@'))!
+          .with?.['persist-credentials'],
+      ).toBe(false)
+      const prep = relock!.steps.find((s) =>
+        s.run?.includes('--prepare-locks'),
+      )!.run!
+      expect(prep).not.toContain('--sandbox')
+      expect(prep).not.toContain('--registry')
+      expect(text(relock)).toContain('sha256sum -c')
+      // Propose: after relock, every input re-checked by sha256 against the
+      // job that declared it, and the plan and lockfiles passed on.
+      expect(propose!.needs).toEqual(['check', 'relock'])
+      expect(propose!.if).toContain("needs.relock.result == 'success'")
+      const inputs = propose!.steps.find((s) =>
+        s.name?.startsWith('Proposal, plan and lockfiles'),
+      )!
+      for (const name of ['PROPOSAL', 'PLAN', 'LOCKS'])
+        expect(inputs.env?.[`${name}_SHA256`]).toMatch(/outputs\.\w+_sha256/)
+      expect(inputs.run).toContain('sha256sum -c')
+      const apply = propose!.steps.find((s) =>
+        s.run?.includes('--apply-proposal'),
+      )!.run!
+      expect(apply).toContain('--plan .cache/plan.json')
+      expect(apply).toContain('--locks .cache/locks.json')
+    })
+  }
+
+  test('release.yml and promote.yml run no Bun from the Actions cache in jobs that hold keys', () => {
+    for (const file of [
+      '.github/workflows/release.yml',
+      '.github/workflows/promote.yml',
+    ]) {
+      const wf = Bun.YAML.parse(readFileSync(join(ROOT, file), 'utf8')) as {
+        jobs: Record<string, Job>
+      }
+      const bun = Object.values(wf.jobs).flatMap((j) =>
+        j.steps.filter((s) => s.uses?.startsWith('oven-sh/setup-bun@')),
+      )
+      expect(bun.length).toBeGreaterThan(0)
+      for (const s of bun) expect(s.with?.['no-cache']).toBe(true)
+    }
+  })
 
   test('parseCheckSummary validates proposal-*.json strictly in the write job', () => {
     const valid: CheckSummary = {
@@ -2964,6 +3097,8 @@ describe('agent CLIs update by version and a regenerated lockfile', () => {
     rmSync(work, { recursive: true, force: true })
   })
 
+  /** The stand-in registry, where its lockfiles resolve from. */
+  const regs = () => [registry.url]
   /** Bun relocking against the stand-in registry, with its own cache. */
   const relock = (dir: string) => {
     const env = process.env
@@ -3115,7 +3250,7 @@ describe('agent CLIs update by version and a regenerated lockfile', () => {
         repo,
         join(repo, 'guest-agent/components.json'),
         summary,
-        { relock },
+        { relock, registries: regs() },
       )
       expect(res.action).toBe('created')
 
@@ -3154,7 +3289,7 @@ describe('agent CLIs update by version and a regenerated lockfile', () => {
           ]),
       ])
       // The branch is a tree the inventory check accepts as is.
-      expect(() => checkConsistency(repo)).not.toThrow()
+      expect(() => checkConsistency(repo, regs())).not.toThrow()
       const gh = readFileSync(ghLog, 'utf8')
       expect(gh).toContain('registry integrity, regenerated bun.lock')
       expect(gh).toContain('### Lockfiles regenerated')
@@ -3173,7 +3308,15 @@ describe('agent CLIs update by version and a regenerated lockfile', () => {
     const c = getComponent(next, 'codex')
     c.version = '0.176.0'
     c.install!.packages[0]!.version = '0.176.0'
-    const out = relockTools(ROOT, base, next, fromRoot, relock)
+    const out = relockTools(
+      ROOT,
+      base,
+      next,
+      fromRoot,
+      relock,
+      undefined,
+      regs(),
+    )
     expect(out.changes).toEqual([
       {
         id: 'codex',
@@ -3205,16 +3348,24 @@ describe('agent CLIs update by version and a regenerated lockfile', () => {
     const c = getComponent(next, 'codex')
     c.version = '0.175.0'
     c.install!.packages[0]!.version = '0.175.0'
-    expect(() => relockTools(ROOT, base, next, fromRoot, relock)).toThrow(
-      /@openai\/codex now has dependencies \(left-pad\)/,
-    )
+    expect(() =>
+      relockTools(ROOT, base, next, fromRoot, relock, undefined, regs()),
+    ).toThrow(/@openai\/codex now has dependencies \(left-pad\)/)
   })
 
   test('a Bun update relocks every tool with that Bun, and refuses another Bun', () => {
     const next = withRunningBun()
     const base = structuredClone(next)
     getComponent(base, 'bun').version = '1.0.0'
-    const out = relockTools(ROOT, base, next, fromRoot, relock)
+    const out = relockTools(
+      ROOT,
+      base,
+      next,
+      fromRoot,
+      relock,
+      undefined,
+      regs(),
+    )
     expect(out.files.map((f) => f.dir).sort()).toEqual([
       'guest-agent/tools/claude',
       'guest-agent/tools/codex',
@@ -3230,7 +3381,15 @@ describe('agent CLIs update by version and a regenerated lockfile', () => {
     const bumped = structuredClone(next)
     getComponent(bumped, 'bun').version = '9.9.9'
     expect(() =>
-      relockTools(ROOT, next, bumped, fromRoot, relock, process.versions.bun),
+      relockTools(
+        ROOT,
+        next,
+        bumped,
+        fromRoot,
+        relock,
+        process.versions.bun,
+        regs(),
+      ),
     ).toThrow(/needs the pinned Bun 9\.9\.9, but this is Bun/)
   })
 
@@ -3252,4 +3411,712 @@ describe('agent CLIs update by version and a regenerated lockfile', () => {
     expect(out.files).toEqual([])
     expect(out.inventory).toEqual(inv)
   })
+
+  const codexTo = (v: string) => ({
+    id: 'codex',
+    name: 'Codex',
+    fromVersion: '0.173.0',
+    toVersion: v,
+    digestSource: 'lockfile' as const,
+    digestNotes: [],
+  })
+
+  test('the relock job makes the lockfile; the propose job commits exactly it and runs no Bun', () => {
+    const base = withRunningBun()
+    const next = applyUpdates(base, [codexTo(NEXT)])
+    // Relock job: the target's Bun (here, the one running the tests).
+    const prepared = prepareLocks(ROOT, base, next, fromRoot, relock, regs())
+    expect(prepared.bun).toBe(process.versions.bun)
+    const locks = Object.values(prepared.locks)
+    expect(locks).toHaveLength(1)
+
+    // Propose job: the lockfile comes from the relock job, byte for byte...
+    const out = relockTools(
+      ROOT,
+      base,
+      next,
+      fromRoot,
+      preparedRelock(prepared),
+      prepared.bun,
+      regs(),
+    )
+    expect(out.files.map((f) => f.lock)).toEqual(locks)
+    // ...and is the one a relock with that Bun makes.
+    expect(out.files).toEqual(
+      relockTools(ROOT, base, next, fromRoot, relock, undefined, regs()).files,
+    )
+    const key = Object.keys(prepared.locks)[0]!
+    const lock = prepared.locks[key]!
+    const refused = (forgedLock: string, why: RegExp) =>
+      expect(() =>
+        relockTools(
+          ROOT,
+          base,
+          next,
+          fromRoot,
+          preparedRelock({ ...prepared, locks: { [key]: forgedLock } }),
+          prepared.bun,
+          regs(),
+        ),
+      ).toThrow(why)
+    // Another package in it.
+    refused(
+      lock.replace(
+        '"packages": {',
+        '"packages": {\n    "left-pad": ["left-pad@1.3.0", "", {}, "sha512-x"],',
+      ),
+      /left-pad/,
+    )
+    // Made for another package.json (the old version), filed under this one.
+    refused(
+      lock.replace(`"@openai/codex": "${NEXT}"`, '"@openai/codex": "0.173.0"'),
+      /was made for .*0\.173\.0.*, not package\.json's/,
+    )
+    // An entry resolving to a tarball URL, or from another registry.
+    const entry = new RegExp(`\\["@openai/codex@${NEXT}", "[^"]*"`)
+    expect(lock).toMatch(entry)
+    refused(
+      lock.replace(
+        entry,
+        '["@openai/codex@https://evil.example/codex.tgz", ""',
+      ),
+      /@openai\/codex resolves to .*evil\.example.*only registry packages/,
+    )
+    refused(
+      lock.replace(entry, `["@openai/codex@${NEXT}", "https://evil.example/"`),
+      /from "https:\/\/evil\.example\/"/,
+    )
+    // The tool resolving to another version or name than package.json pins.
+    refused(
+      lock.replace(entry, '["@openai/codex@0.173.0", ""'),
+      /resolves @openai\/codex to "@openai\/codex@0\.173\.0", not @openai\/codex@0\.174\.0/,
+    )
+    refused(
+      lock.replace(entry, `["evil-pkg@${NEXT}", ""`),
+      /resolves @openai\/codex to "evil-pkg@0\.174\.0"/,
+    )
+    // Anything but one workspace, its name and dependencies, and packages.
+    const asJson = (l: string) => parseBunLock(l) as Record<string, unknown>
+    const edited = (f: (j: Record<string, any>) => void) => {
+      const j = asJson(lock)
+      f(j)
+      return JSON.stringify(j, null, 2)
+    }
+    refused(
+      edited((j) => (j.workspaces['packages/x'] = { name: 'x' })),
+      /exactly one workspace/,
+    )
+    refused(
+      edited((j) => (j.overrides = { '@openai/codex': '9.9.9' })),
+      /has overrides/,
+    )
+    refused(
+      edited((j) => (j.patchedDependencies = { x: 'p.patch' })),
+      /has patchedDependencies/,
+    )
+    refused(
+      edited((j) => (j.trustedDependencies = ['@openai/codex'])),
+      /trusts @openai\/codex/,
+    )
+    refused(
+      edited((j) => (j.workspaces[''].overrides = {})),
+      /workspace has overrides/,
+    )
+    // A package.json the relock job made no lockfile for is refused.
+    expect(() =>
+      relockTools(
+        ROOT,
+        base,
+        next,
+        fromRoot,
+        preparedRelock({ bun: prepared.bun, locks: {} }),
+        prepared.bun,
+      ),
+    ).toThrow(/made no lockfile/)
+    // So is a lockfile from a Bun other than the one the PR pins.
+    expect(() =>
+      relockTools(
+        ROOT,
+        base,
+        next,
+        fromRoot,
+        preparedRelock({ ...prepared, bun: '1.0.0' }),
+        '1.0.0',
+      ),
+    ).toThrow(/needs the pinned Bun/)
+  })
+
+  test('one relock per package.json per run (APS 29 §6)', () => {
+    const locks: Record<string, string> = {}
+    let calls = 0
+    const once = recordingRelock((dir) => {
+      calls++
+      writeFileSync(join(dir, 'bun.lock'), `lock ${calls}`)
+    }, locks)
+    const a = mkdtempSync(join(tmpRoot, 'memo-'))
+    const b = mkdtempSync(join(tmpRoot, 'memo-'))
+    for (const d of [a, b]) writeFileSync(join(d, 'package.json'), '{"x":1}')
+    once(a)
+    once(b)
+    expect(calls).toBe(1)
+    expect(readFileSync(join(b, 'bun.lock'), 'utf8')).toBe('lock 1')
+    rmSync(a, { recursive: true, force: true })
+    rmSync(b, { recursive: true, force: true })
+  })
+
+  test('the proposed Bun runs in a container that sees nothing of the runner but what is copied in', () => {
+    const argv = containerCreateArgs('img@sha256:ab', 1001, 118)
+    expect(argv[0]).toBe('create')
+    // No mount of any kind: package.json and the Bun go in by docker cp.
+    for (const flag of ['-v', '--volume', '--mount', '--volumes-from'])
+      expect(argv).not.toContain(flag)
+    // The only environment: HOME. Nothing from the runner.
+    const env = argv.flatMap((a, i) => (argv[i - 1] === '-e' ? [a] : []))
+    expect(env).toEqual(['HOME=/tmp'])
+    for (const bad of ['--env-file', '--privileged', '--pid', '--ipc'])
+      expect(argv).not.toContain(bad)
+    expect(argv.join(' ')).not.toMatch(/--network[= ]host|--net[= ]host/)
+    for (const flag of [
+      ['--cap-drop', 'ALL'],
+      ['--security-opt', 'no-new-privileges'],
+      ['--user', '1001:118'],
+    ])
+      expect(argv[argv.indexOf(flag[0]!) + 1]).toBe(flag[1])
+    expect(argv.slice(-7)).toEqual([
+      '/usr/local/bin/bun',
+      'install',
+      '--cwd',
+      '/work',
+      '--lockfile-only',
+      '--ignore-scripts',
+      '--no-progress',
+    ])
+  })
+
+  test('a blocked lane exits 0 once its comment is posted, 1 when it could not say so', () => {
+    expect(proposeExitCode({ action: 'blocked', commented: true })).toBe(0)
+    expect(proposeExitCode({ action: 'blocked', commented: false })).toBe(1)
+    expect(proposeExitCode({ action: 'blocked' })).toBe(1)
+    expect(proposeExitCode({ action: 'created' })).toBe(0)
+  })
+
+  /** A lane on a git origin like addiscorp/mirab's: main pins `mainBun`;
+   *  `gh` answers from `prs` (open and closed) and records what it is asked. */
+  function laneFixture(mainBun: string) {
+    const dir = mkdtempSync(join(tmpRoot, 'lane-'))
+    const git = (args: string[], cwd: string) => {
+      const r = spawnSync('git', args, { cwd, encoding: 'utf8' })
+      if (r.status !== 0) {
+        throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`)
+      }
+      return r.stdout.trim()
+    }
+    const origin = join(dir, 'origin.git')
+    const repo = join(dir, 'work')
+    git(['init', '--bare', '-b', 'main', origin], dir)
+    git(['clone', origin, repo], dir)
+    git(['config', 'user.name', DEFAULT_UPDATER_BOT_LOGIN], repo)
+    git(
+      [
+        'config',
+        'user.email',
+        `${DEFAULT_UPDATER_BOT_LOGIN}@users.noreply.github.com`,
+      ],
+      repo,
+    )
+    guestTree(repo)
+    const inv = withRunningBun()
+    getComponent(inv, 'bun').version = mainBun
+    const invPath = join(repo, 'guest-agent/components.json')
+    writeFileSync(invPath, JSON.stringify(inv, null, 2) + '\n')
+    writeFileSync(
+      join(repo, 'package.json'),
+      JSON.stringify({ name: 'mirab', version: '0.2.3' }) + '\n',
+    )
+    writeFileSync(
+      join(repo, 'CHANGELOG.md'),
+      '# Changelog\n\n## 0.2.3\n\n### Added\n\n- Initial.\n',
+    )
+    git(['add', '.'], repo)
+    git(['commit', '-m', 'initial'], repo)
+    git(['push', '-u', 'origin', 'main'], repo)
+    const prs = { open: [] as object[], closed: [] as object[] }
+    const bin = join(dir, 'bin')
+    mkdirSync(bin)
+    const ghLog = join(dir, 'gh.log')
+    const prsPath = join(dir, 'prs.json')
+    writeFileSync(
+      join(bin, 'gh'),
+      `#!/bin/sh
+echo "$*" >> ${JSON.stringify(ghLog)}
+case "$1 $2 $3 $4" in
+  "pr list --state open") bun -e 'console.log(JSON.stringify(require(${JSON.stringify(prsPath)}).open))' ;;
+  "pr list --state closed") bun -e 'console.log(JSON.stringify(require(${JSON.stringify(prsPath)}).closed))' ;;
+  "pr create"*) echo https://github.com/addiscorp/mirab/pull/300 ;;
+  "pr edit"*) ;;
+  *) exit 1 ;;
+esac
+`,
+    )
+    chmodSync(join(bin, 'gh'), 0o755)
+    /** A lane branch the updater pushed, moving `updates` on main. */
+    const laneBranch = (name: string, updates: ComponentUpdate[]) => {
+      git(['checkout', '-q', '-b', name, 'origin/main'], repo)
+      writeFileSync(
+        invPath,
+        JSON.stringify(applyUpdates(inv, updates), null, 2) + '\n',
+      )
+      git(['commit', '-q', '-am', `lane ${name}`], repo)
+      git(['push', '-q', 'origin', name], repo)
+      git(['checkout', '-q', 'main'], repo)
+    }
+    return {
+      dir,
+      repo,
+      invPath,
+      inv,
+      git,
+      prs,
+      ghLog,
+      writePrs: () => writeFileSync(prsPath, JSON.stringify(prs)),
+      laneBranch,
+      path: `${bin}:${process.env.PATH ?? ''}`,
+    }
+  }
+  const versionsOf = (inv: { components: { id: string; version: string }[] }) =>
+    Object.fromEntries(inv.components.map((c) => [c.id, c.version]))
+  const bunTo = (from: string, to: string): ComponentUpdate => ({
+    id: 'bun',
+    name: 'Bun',
+    fromVersion: from,
+    toVersion: to,
+    digestSource: 'upstream',
+    digestNotes: [],
+  })
+  const proposalOf = (updates: ComponentUpdate[]): CheckSummary => ({
+    lane: 'hourly',
+    checked: updates.map((u) => u.id),
+    upToDate: [],
+    skippedLocal: [],
+    updates,
+    errors: [],
+    cache: {},
+    pendingCache: {},
+  })
+
+  test("scenario A: the lane PR already moves Bun and the proposal does not: relock and propose both use the lane PR's Bun", () => {
+    const running = process.versions.bun
+    const lane = laneFixture('1.0.0')
+    const origPath = process.env.PATH
+    try {
+      // The open hourly PR moves Bun 1.0.0 -> the running Bun.
+      const branch = 'mirab-updater/guest-hourly-20261202-000000'
+      lane.laneBranch(branch, [bunTo('1.0.0', running)])
+      lane.prs.open.push({
+        number: 7,
+        title: 'Update Bun',
+        headRefName: branch,
+        isCrossRepository: false,
+        state: 'OPEN',
+        body: '',
+      })
+      lane.writePrs()
+      process.env.PATH = lane.path
+      // Bun answered 304 this hour: the proposal is codex alone.
+      const proposal = proposalOf([codexTo(NEXT)])
+      // Check job: the plan pins the lane PR's Bun.
+      const plan = evaluatePlan(lane.repo, proposal)
+      expect(getComponent(plan.target!, 'bun').version).toBe(running)
+      expect(getComponent(plan.target!, 'codex').version).toBe(NEXT)
+      // Relock job: that Bun, from main at the plan's commit.
+      const main = loadGuestComponents(lane.invPath)
+      const read = (p: string) =>
+        lane.git(['show', `${plan.mainSha}:${p}`], lane.repo) + '\n'
+      const prepared = prepareLocks(
+        lane.repo,
+        main,
+        plan.target!,
+        read,
+        relock,
+        regs(),
+      )
+      expect(prepared.bun).toBe(running)
+      // Propose: exactly that target, the relock job's lockfiles, no Bun run.
+      const res = syncUpdatePr(lane.repo, lane.invPath, proposal, {
+        relock: preparedRelock(prepared),
+        bunVersion: prepared.bun,
+        expectTarget: plan.target!,
+        registries: regs(),
+      })
+      expect(res.action).toBe('updated')
+      expect(versionsOf(loadGuestComponents(lane.invPath))).toEqual(
+        versionsOf(plan.target!),
+      )
+      for (const tool of ['claude', 'codex'])
+        expect(Object.values(prepared.locks)).toContain(
+          readFileSync(
+            join(lane.repo, `guest-agent/tools/${tool}/bun.lock`),
+            'utf8',
+          ),
+        )
+    } finally {
+      process.env.PATH = origPath
+      rmSync(lane.dir, { recursive: true, force: true })
+    }
+  }, 60_000)
+
+  test('scenario B: a Bun a person rejected is dropped from the plan, never fetched or run, and the lane still proposes', async () => {
+    const running = process.versions.bun
+    const lane = laneFixture(running)
+    const origPath = process.env.PATH
+    try {
+      // A person closed the PR that moved Bun to 9.9.9, unmerged.
+      const rejected = 'mirab-updater/guest-hourly-20261201-000000'
+      lane.laneBranch(rejected, [bunTo(running, '9.9.9')])
+      lane.prs.closed.push({
+        number: 6,
+        title: 'Update Bun',
+        headRefName: rejected,
+        isCrossRepository: false,
+        state: 'CLOSED',
+        mergedAt: null,
+        body: '',
+      })
+      lane.writePrs()
+      process.env.PATH = lane.path
+      const proposal = proposalOf([bunTo(running, '9.9.9'), codexTo(NEXT)])
+      const plan = evaluatePlan(lane.repo, proposal)
+      expect(plan.skippedRejected).toEqual(['bun'])
+      expect(getComponent(plan.target!, 'bun').version).toBe(running)
+      // The relock job fetches the plan's Bun only: never the rejected one.
+      const main = loadGuestComponents(lane.invPath)
+      const asked: string[] = []
+      await expect(
+        fetchPinnedBunIfNeeded(
+          main,
+          plan.target!,
+          join(lane.dir, 'bun'),
+          (async (url: string) => {
+            asked.push(String(url))
+            return new Response('not bun')
+          }) as unknown as typeof fetch,
+        ),
+      ).rejects.toThrow(/sha256 .* is not the pinned/)
+      expect(asked).toEqual([
+        `https://github.com/oven-sh/bun/releases/download/bun-v${running}/bun-linux-x64.zip`,
+      ])
+      const read = (p: string) =>
+        lane.git(['show', `${plan.mainSha}:${p}`], lane.repo) + '\n'
+      const prepared = prepareLocks(
+        lane.repo,
+        main,
+        plan.target!,
+        read,
+        relock,
+        regs(),
+      )
+      const res = syncUpdatePr(lane.repo, lane.invPath, proposal, {
+        relock: preparedRelock(prepared),
+        bunVersion: prepared.bun,
+        expectTarget: plan.target!,
+        registries: regs(),
+      })
+      expect(res.action).toBe('created')
+      expect(versionsOf(loadGuestComponents(lane.invPath))).toEqual(
+        versionsOf(plan.target!),
+      )
+    } finally {
+      process.env.PATH = origPath
+      rmSync(lane.dir, { recursive: true, force: true })
+    }
+  }, 60_000)
+
+  test('propose stops, committing nothing, when the lane is not what the check job planned', () => {
+    const lane = laneFixture(process.versions.bun)
+    const origPath = process.env.PATH
+    try {
+      lane.writePrs()
+      process.env.PATH = lane.path
+      const proposal = proposalOf([codexTo(NEXT)])
+      const plan = evaluatePlan(lane.repo, proposal)
+      const stale = applyUpdates(plan.target!, [codexTo('0.176.0')])
+      expect(() =>
+        syncUpdatePr(lane.repo, lane.invPath, proposal, {
+          relock,
+          registries: regs(),
+          expectTarget: stale,
+        }),
+      ).toThrow(/not what the check job planned/)
+      expect(lane.git(['branch', '--list', 'mirab-updater/*'], lane.repo)).toBe(
+        '',
+      )
+    } finally {
+      process.env.PATH = origPath
+      rmSync(lane.dir, { recursive: true, force: true })
+    }
+  }, 60_000)
+
+  test("the --prepare-locks CLI relocks the plan's target from main at the plan's commit", async () => {
+    const mainSha = spawnSync('git', ['rev-parse', 'HEAD'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    }).stdout.trim()
+    const main = JSON.parse(
+      spawnSync('git', ['show', `${mainSha}:guest-agent/components.json`], {
+        cwd: ROOT,
+        encoding: 'utf8',
+      }).stdout,
+    )
+    getComponent(main, 'bun').version = process.versions.bun
+    const target = applyUpdates(main, [codexTo(NEXT)])
+    const work = mkdtempSync(join(tmpRoot, 'cli-locks-'))
+    const planPath = join(work, 'plan.json')
+    writeFileSync(
+      planPath,
+      JSON.stringify({
+        hasUpdates: true,
+        needsRefresh: false,
+        mainSha,
+        target,
+        skippedDuplicates: [],
+        skippedRejected: [],
+        warnings: [],
+      }),
+    )
+    const out = join(work, 'locks.json')
+    const proc = Bun.spawn(
+      [
+        'bun',
+        join(ROOT, 'scripts/check-updates.ts'),
+        '--prepare-locks',
+        planPath,
+        '--out',
+        out,
+        '--sandbox',
+        'none',
+        '--registry',
+        registry.url,
+      ],
+      {
+        cwd: ROOT,
+        env: registryEnv(registry, join(work, 'cache')),
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    )
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    expect(stderr).toBe('')
+    expect(code).toBe(0)
+    expect(stdout).toContain(`relocked with Bun ${process.versions.bun}`)
+    const prepared = JSON.parse(readFileSync(out, 'utf8'))
+    // What propose accepts: the codex lockfile for exactly that package.json.
+    const committed = relockTools(
+      ROOT,
+      main,
+      target,
+      (p) =>
+        spawnSync('git', ['show', `${mainSha}:${p}`], {
+          cwd: ROOT,
+          encoding: 'utf8',
+        }).stdout,
+      preparedRelock(prepared),
+      prepared.bun,
+      regs(),
+    )
+    expect(committed.files.map((f) => f.dir)).toContain(
+      'guest-agent/tools/codex',
+    )
+    // Without a target, it refuses.
+    writeFileSync(planPath, JSON.stringify({ hasUpdates: true }))
+    const bad = Bun.spawnSync(
+      [
+        'bun',
+        join(ROOT, 'scripts/check-updates.ts'),
+        '--prepare-locks',
+        planPath,
+        '--out',
+        out,
+      ],
+      { cwd: ROOT },
+    )
+    expect(bad.exitCode).toBe(1)
+    rmSync(work, { recursive: true, force: true })
+  }, 60_000)
+})
+
+describe('the relock container: what comes out, and what it leaves', () => {
+  const tmp = join(ROOT, '.tmp')
+  /** A tar of `name` in `dir`, as `docker cp … -` streams it. */
+  const tarOf = (dir: string, name: string) => {
+    const r = spawnSync('tar', ['-cf', '-', '-C', dir, name], {
+      maxBuffer: 64 << 20,
+      // macOS tar adds AppleDouble entries without this.
+      env: { ...process.env, COPYFILE_DISABLE: '1' },
+    })
+    expect(r.status).toBe(0)
+    return r.stdout as Buffer
+  }
+
+  test('only a regular file under the cap comes out of the tar, and a refusal never quotes it', () => {
+    mkdirSync(tmp, { recursive: true })
+    const dir = mkdtempSync(join(tmp, 'tar-'))
+    try {
+      writeFileSync(join(dir, 'bun.lock'), '{"lockfileVersion":1}')
+      expect(regularFileFromTar(tarOf(dir, 'bun.lock'), 1024).toString()).toBe(
+        '{"lockfileVersion":1}',
+      )
+      // A link to a file on the runner: refused, its content never read.
+      const secret = join(dir, 'secret')
+      writeFileSync(secret, 'CANARY_host_only_secret')
+      rmSync(join(dir, 'bun.lock'))
+      symlinkSync(secret, join(dir, 'bun.lock'))
+      expect(() => regularFileFromTar(tarOf(dir, 'bun.lock'), 1024)).toThrow(
+        /not a regular file/,
+      )
+      rmSync(join(dir, 'bun.lock'))
+      symlinkSync('/dev/zero', join(dir, 'bun.lock'))
+      expect(() => regularFileFromTar(tarOf(dir, 'bun.lock'), 1024)).toThrow(
+        /not a regular file/,
+      )
+      // Over the cap.
+      rmSync(join(dir, 'bun.lock'))
+      writeFileSync(join(dir, 'bun.lock'), Buffer.alloc(4096, 0x41))
+      expect(() => regularFileFromTar(tarOf(dir, 'bun.lock'), 1024)).toThrow(
+        /over 1024 bytes/,
+      )
+      // A lockfile that doesn't parse: the error doesn't quote it.
+      expect(() => parseBunLock('CANARY_host_only_secret')).toThrow(
+        /^not a bun\.lock: it does not parse as JSON$/,
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  const docker = spawnSync('docker', ['info'], { timeout: 20_000 })
+  const withDocker = docker.status === 0 ? test : test.skip
+  const image = relockImage(loadGuestComponents())
+  /** A hostile stand-in for Bun: a script the container runs as `bun`. */
+  function hostileBun(script: string) {
+    mkdirSync(tmp, { recursive: true })
+    const dir = mkdtempSync(join(tmp, 'hostile-'))
+    const bun = join(dir, 'bun')
+    writeFileSync(bun, `#!/bin/sh\n${script}\n`)
+    chmodSync(bun, 0o755)
+    const work = join(dir, 'work')
+    mkdirSync(work)
+    writeFileSync(join(work, 'package.json'), '{}')
+    return { dir, bun, work }
+  }
+  const labelled = () =>
+    spawnSync('docker', ['ps', '-aq', '--filter', `label=${RELOCK_LABEL}`], {
+      encoding: 'utf8',
+    }).stdout.trim()
+
+  withDocker(
+    'a Bun that writes bun.lock as a link to a runner file, or as /dev/zero, or huge, is refused and nothing is read',
+    () => {
+      const canary = join(tmp, `canary-${process.pid}`)
+      mkdirSync(tmp, { recursive: true })
+      writeFileSync(canary, 'CANARY_host_only_secret')
+      try {
+        for (const [script, why] of [
+          [`ln -s ${canary} /work/bun.lock`, /not a regular file/],
+          ['ln -s /dev/zero /work/bun.lock', /not a regular file/],
+          ['head -c 3000000 /dev/zero > /work/bun.lock', /over 2097152 bytes/],
+        ] as const) {
+          const h = hostileBun(script)
+          try {
+            let err: Error | undefined
+            try {
+              containerRelock(h.bun, image)(h.work)
+            } catch (e) {
+              err = e as Error
+            }
+            expect(err?.message).toMatch(why)
+            expect(err?.message).not.toContain('CANARY')
+            expect(existsSync(join(h.work, 'bun.lock'))).toBe(false)
+          } finally {
+            rmSync(h.dir, { recursive: true, force: true })
+          }
+        }
+        expect(labelled()).toBe('')
+      } finally {
+        rmSync(canary, { force: true })
+      }
+    },
+    180_000,
+  )
+
+  withDocker(
+    'a relock that runs past its time limit is killed and its container removed',
+    () => {
+      const h = hostileBun('sleep 600')
+      try {
+        const started = Date.now()
+        expect(() =>
+          containerRelock(h.bun, image, { timeoutMs: 3_000 })(h.work),
+        ).toThrow(
+          /docker start failed \(.*ETIMEDOUT|docker start failed \(.*timed out/i,
+        )
+        expect(Date.now() - started).toBeLessThan(60_000)
+        expect(labelled()).toBe('')
+      } finally {
+        rmSync(h.dir, { recursive: true, force: true })
+      }
+    },
+    120_000,
+  )
+
+  withDocker(
+    'SIGTERM to the relocking script removes its container',
+    async () => {
+      const h = hostileBun('sleep 600')
+      try {
+        const child = Bun.spawn(
+          [
+            'bun',
+            '-e',
+            `const m = await import(${JSON.stringify(join(ROOT, 'scripts/check-updates.ts'))})
+             m.containerRelock(process.argv[1], process.argv[2])(process.argv[3])`,
+            h.bun,
+            image,
+            h.work,
+          ],
+          { stdout: 'ignore', stderr: 'ignore', env: process.env },
+        )
+        // Wait for the container to be running.
+        const deadline = Date.now() + 90_000
+        while (
+          !spawnSync(
+            'docker',
+            [
+              'ps',
+              '-q',
+              '--filter',
+              `label=${RELOCK_LABEL}`,
+              '--filter',
+              'status=running',
+            ],
+            { encoding: 'utf8' },
+          ).stdout.trim()
+        ) {
+          if (Date.now() > deadline) throw new Error('the container never ran')
+          await Bun.sleep(500)
+        }
+        child.kill('SIGTERM')
+        await child.exited
+        const gone = Date.now() + 30_000
+        while (labelled() && Date.now() < gone) await Bun.sleep(500)
+        expect(labelled()).toBe('')
+      } finally {
+        rmSync(h.dir, { recursive: true, force: true })
+      }
+    },
+    180_000,
+  )
 })

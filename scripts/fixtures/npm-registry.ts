@@ -50,11 +50,15 @@ export async function startRegistry(
     if (r.status !== 0) throw new Error(`tar failed: ${r.stderr}`)
     const sri = `sha512-${new Bun.CryptoHasher('sha512').update(readFileSync(tgz)).digest('base64')}`
     integrity[`${p.name}@${p.version}`] = sri
-    tarballs[key] = tgz
+    // Where npm puts it (<name>/-/<basename>-<version>.tgz): Bun records a
+    // tarball anywhere else as a URL in bun.lock, which a lockfile check
+    // refuses.
+    const at = `${p.name}/-/${p.name.split('/').pop()}-${p.version}.tgz`
+    tarballs[at] = tgz
     packuments[p.name] ??= { name: p.name, versions: {} }
     packuments[p.name]!.versions[p.version] = {
       ...json,
-      dist: { tarball: `/tgz/${key}.tgz`, integrity: sri },
+      dist: { tarball: `/${at}`, integrity: sri },
     }
   }
   const server = join(dir, 'registry-server.ts')
@@ -77,8 +81,7 @@ const s = Bun.serve({
       const latest = Object.keys(versions).at(-1)
       return Response.json({ ...doc, 'dist-tags': { latest }, versions })
     }
-    const t = /^tgz\\/(.+)\\.tgz$/.exec(path)
-    if (t && tarballs[t[1]]) return new Response(Bun.file(tarballs[t[1]]))
+    if (tarballs[path]) return new Response(Bun.file(tarballs[path]))
     return new Response('not found', { status: 404 })
   },
 })

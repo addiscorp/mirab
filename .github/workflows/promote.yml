@@ -51,6 +51,8 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ steps.bun-version.outputs.version }}
+          # Nothing from the Actions cache runs in a job that holds keys.
+          no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Release keys are present
         run: |

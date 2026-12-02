@@ -6,9 +6,14 @@
 //                                [--cache <path>] [--write-proposal <path>]
 //                                [--check-pr-state <path>] [--save-cache-if-noop] [--json]
 //
-// Write phase (propose job, GitHub App token):
-//   bun scripts/check-updates.ts --apply-proposal <path> [--inventory <path>]
-//                                [--cache <path>] [--updater-bot <login>] [--json]
+// Relock phase (relock job, no write token, the proposal's Bun):
+//   bun scripts/check-updates.ts --prepare-locks <plan.json> --out <path>
+//   (the plan's target Bun runs only in a container: containerRelock)
+//
+// Write phase (propose job, GitHub App token, the Bun pinned on main):
+//   bun scripts/check-updates.ts --apply-proposal <path> [--locks <path>]
+//                                [--plan <path>] [--inventory <path>] [--cache <path>]
+//                                [--updater-bot <login>] [--json]
 //
 // Combined local mode:
 //   bun scripts/check-updates.ts --lane hourly|daily [--cache <path>] [--write | --open-pr] [--json]
@@ -17,7 +22,8 @@
 // (ETag / If-Modified-Since), at most one check request per source per run,
 // identifying itself as `mirab-updater (+https://github.com/addiscorp/mirab)`.
 // Never publishes or merges; at most opens or updates ONE PR per lane.
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   appendFileSync,
   existsSync,
@@ -33,9 +39,11 @@ import {
   DEFAULT_INVENTORY_PATH,
   guestComponentsSchema,
   loadGuestComponents,
-  checkLockedSet,
+  checkToolLock,
   lockedPackages,
+  NPM_REGISTRIES,
   toolPackageJson,
+  toolSpecs,
   PEP440_FINAL_RE,
   PLAIN_SEMVER_RE,
   sha256MapSchema,
@@ -1525,8 +1533,8 @@ export type Relock = (dir: string) => void
 
 export const bunRelock: Relock = (dir) => {
   // The Bun running this script: the pinned Bun the PR leaves in the
-  // inventory (the propose workflows set it up from the proposal), the same
-  // one that installs the lockfile in the image. Its registry requests carry
+  // inventory (the relock job sets it up from the proposal, with no write
+  // token), the same one that installs the lockfile in the image. Its registry requests carry
   // Bun's own User-Agent (Bun/<version>): Bun has no setting for it.
   const r = spawnSync(
     process.execPath,
@@ -1578,6 +1586,7 @@ export function relockTools(
   readFile: (path: string) => string,
   relock: Relock = bunRelock,
   bun: string = process.versions.bun,
+  registries: string[] = NPM_REGISTRIES,
 ): { inventory: GuestComponents; files: ToolFiles[]; changes: LockChange[] } {
   const baseById = new Map(base.components.map((c) => [c.id, c]))
   const pinnedBun = next.components.find((c) => c.id === 'bun')?.version
@@ -1604,7 +1613,13 @@ export function relockTools(
       writeFileSync(join(scratch, 'package.json'), packageJson)
       relock(scratch)
       const lock = readFileSync(join(scratch, 'bun.lock'), 'utf8')
-      checkLockedSet(lock, c.upstream.package, c.install.dir)
+      checkToolLock(
+        lock,
+        packageJson,
+        c.upstream.package,
+        c.install.dir,
+        registries,
+      )
       const packages = lockedPackages(lock, c.upstream.package)
       const before = new Set((was?.install?.packages ?? []).map((p) => p.name))
       const after = new Set(packages.map((p) => p.name))
@@ -1630,6 +1645,342 @@ export function relockTools(
     changes,
   }
 }
+
+/**
+ * Lockfiles made ahead of the propose job, by the relock job. The Bun a lane
+ * pins may be a release nobody has reviewed: it runs only inside a container
+ * that sees nothing but the scratch directory and the registry
+ * (containerRelock), never on a runner that holds a token. `locks` maps the
+ * sha256 of each package.json relocked to the bun.lock written for it; `bun`
+ * is the Bun that wrote them.
+ */
+export const preparedLocksSchema = z.object({
+  bun: z.string().regex(PLAIN_SEMVER_RE),
+  locks: z.record(z.string().regex(/^[0-9a-f]{64}$/), z.string()),
+})
+export type PreparedLocks = z.infer<typeof preparedLocksSchema>
+
+function sha256Hex(data: string | Buffer): string {
+  return createHash('sha256').update(data).digest('hex')
+}
+
+/** Wraps `relock`, recording each lockfile it writes under its package.json,
+ *  and relocking each package.json once per run (APS 29 §6: one registry
+ *  resolution per tool per run). */
+export function recordingRelock(
+  relock: Relock,
+  into: PreparedLocks['locks'],
+): Relock {
+  return (dir) => {
+    const key = sha256Hex(readFileSync(join(dir, 'package.json')))
+    const done = into[key]
+    if (done !== undefined) {
+      writeFileSync(join(dir, 'bun.lock'), done)
+      return
+    }
+    relock(dir)
+    into[key] = readFileSync(join(dir, 'bun.lock'), 'utf8')
+  }
+}
+
+/** A relock that runs no Bun: it writes the lockfile the relock job made for
+ *  this exact package.json, and refuses one it did not make. relockTools still
+ *  checks what it gets (checkToolLock). */
+export function preparedRelock(prepared: PreparedLocks): Relock {
+  return (dir) => {
+    const key = sha256Hex(readFileSync(join(dir, 'package.json')))
+    const lock = prepared.locks[key]
+    if (lock === undefined) {
+      throw new UpstreamError(
+        `the relock job made no lockfile for this package.json (sha256 ${key}); the lane changed between the two jobs, the next run retries`,
+      )
+    }
+    writeFileSync(join(dir, 'bun.lock'), lock)
+  }
+}
+
+/**
+ * The relock job: relock the tools `target` (the check job's plan, the
+ * inventory propose will commit) moves against `main`, with the Bun `target`
+ * pins, and record the lockfiles. `relock` runs that Bun; in the workflow it
+ * is containerRelock.
+ */
+export function prepareLocks(
+  root: string,
+  main: GuestComponents,
+  target: GuestComponents,
+  readFile: (path: string) => string,
+  relock: Relock,
+  registries: string[] = NPM_REGISTRIES,
+): PreparedLocks {
+  const bun = target.components.find((c) => c.id === 'bun')?.version
+  if (!bun) throw new Error('the target inventory pins no Bun')
+  const locks: PreparedLocks['locks'] = {}
+  relockTools(
+    root,
+    main,
+    target,
+    readFile,
+    recordingRelock(relock, locks),
+    bun,
+    registries,
+  )
+  return preparedLocksSchema.parse({ bun, locks })
+}
+
+/** The image the proposed Bun runs in: Ubuntu as the guest image pins it, by
+ *  digest (its OCI index). */
+export function relockImage(inventory: GuestComponents): string {
+  const ubuntu = inventory.components.find((c) => c.id === 'ubuntu')
+  const digest = ubuntu?.sha256?.index
+  if (!digest) throw new Error('the inventory pins no Ubuntu image digest')
+  return `docker.io/library/ubuntu@sha256:${digest}`
+}
+
+/**
+ * `docker create` for one relock: `bun install --lockfile-only` in /work (the
+ * scratch dir, copied in), with the Bun copied in at /usr/local/bin/bun.
+ * Nothing from the host is mounted (package.json and the Bun go in, and
+ * bun.lock comes out as a tar stream, by `docker cp`), no environment from
+ * the runner (docker passes none it isn't given), no capabilities, no
+ * privilege gain, the runner's own uid, capped memory and processes, and a
+ * label the workflow sweeps by. Its network is docker's default bridge: it
+ * reaches the registry, and also anything else the runner's network does
+ * (the docker host included), which is why the relock job runs only on a
+ * throwaway GitHub-hosted VM. Limiting it to the npm registry alone would
+ * need a proxy or firewall rules; not done.
+ */
+export function containerCreateArgs(
+  image: string,
+  uid: number,
+  gid: number,
+): string[] {
+  return [
+    'create',
+    '--label',
+    RELOCK_LABEL,
+    '--memory',
+    '2g',
+    '--pids-limit',
+    '256',
+    '--user',
+    `${uid}:${gid}`,
+    '--cap-drop',
+    'ALL',
+    '--security-opt',
+    'no-new-privileges',
+    '-e',
+    'HOME=/tmp',
+    image,
+    '/usr/local/bin/bun',
+    'install',
+    '--cwd',
+    '/work',
+    '--lockfile-only',
+    '--ignore-scripts',
+    '--no-progress',
+  ]
+}
+
+/** The Bun `target` pins, for linux-x64: its release zip from GitHub, checked
+ *  against the sha256 the inventory carries, unpacked into `into`. */
+export async function fetchPinnedBun(
+  target: GuestComponents,
+  into: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string> {
+  const c = target.components.find((x) => x.id === 'bun')
+  if (!c || c.upstream.type !== 'github-release')
+    throw new Error('the target inventory pins no Bun release')
+  const asset = c.upstream.assets?.x64
+  const want = c.sha256?.x64
+  if (!asset || !want) throw new Error('the pinned Bun has no linux-x64 asset')
+  const url = `https://github.com/${c.upstream.repo}/releases/download/${c.upstream.tagPrefix}${c.version}/${asset}`
+  const res = await fetchImpl(url, {
+    headers: { 'User-Agent': USER_AGENT },
+  })
+  if (!res.ok) throw new UpstreamError(`${url}: HTTP ${res.status}`)
+  const zip = Buffer.from(await res.arrayBuffer())
+  const got = sha256Hex(zip)
+  if (got !== want)
+    throw new DigestMismatchError(
+      `${url}: sha256 ${got} is not the pinned ${want}`,
+    )
+  mkdirSync(into, { recursive: true })
+  const zipPath = join(into, asset)
+  writeFileSync(zipPath, zip)
+  const r = spawnSync('unzip', ['-o', '-j', '-q', zipPath, '*/bun', '-d', into])
+  if (r.status !== 0)
+    throw new Error(`unzip ${asset} failed: ${r.stderr?.toString() ?? ''}`)
+  rmSync(zipPath)
+  return join(into, 'bun')
+}
+
+/** fetchPinnedBun, when relockTools will relock anything for `target`
+ *  (a tool's version moved, or the Bun did); undefined otherwise. */
+export async function fetchPinnedBunIfNeeded(
+  main: GuestComponents,
+  target: GuestComponents,
+  into: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string | undefined> {
+  const bunOf = (inv: GuestComponents) =>
+    inv.components.find((c) => c.id === 'bun')?.version
+  const moved =
+    bunOf(main) !== bunOf(target) ||
+    toolSpecs(target).some(
+      (t) => main.components.find((c) => c.id === t.id)?.version !== t.version,
+    )
+  return moved ? fetchPinnedBun(target, into, fetchImpl) : undefined
+}
+
+/** The largest bun.lock taken out of a relock container. */
+export const MAX_RELOCK_LOCK_BYTES = 2 * 1024 * 1024
+
+/** A relock container is killed, and removed, after this long. */
+export const RELOCK_TIMEOUT_MS = 5 * 60_000
+
+/**
+ * The one file `docker cp <id>:<path> -` streams, as a tar archive: the
+ * bytes of a regular file of at most `max` bytes, or a refusal that never
+ * quotes the file. A symlink (which docker cp copies as a link, never
+ * following it), a directory or a device is refused, so nothing on the
+ * runner is ever read through a name the container chose.
+ */
+export function regularFileFromTar(
+  tar: Buffer,
+  max: number,
+  name = 'bun.lock',
+): Buffer {
+  let at = 0
+  while (at + 512 <= tar.length) {
+    const header = tar.subarray(at, at + 512)
+    if (header.every((b) => b === 0)) break
+    const size = parseInt(
+      header
+        .subarray(124, 136)
+        .toString('latin1')
+        .replace(/\0.*$/s, '')
+        .trim() || '0',
+      8,
+    )
+    const type = String.fromCharCode(header[156] || 0x30)
+    const entry = header.subarray(0, 100).toString('utf8').replace(/\0.*$/s, '')
+    const body = at + 512
+    if (type === 'x' || type === 'g' || entry.replace(/^\.\//, '') !== name) {
+      // A PAX header, or another entry (an archiver's metadata): skip it.
+      at = body + Math.ceil(size / 512) * 512
+      continue
+    }
+    if (type !== '0' && type !== '\0')
+      throw new UpstreamError(
+        `the relock container's bun.lock is not a regular file (tar type ${JSON.stringify(type)}); refused`,
+      )
+    if (!Number.isFinite(size) || size > max)
+      throw new UpstreamError(
+        `the relock container's bun.lock is over ${max} bytes; refused`,
+      )
+    if (body + size > tar.length)
+      throw new UpstreamError("the relock container's bun.lock is cut short")
+    return Buffer.from(tar.subarray(body, body + size))
+  }
+  throw new UpstreamError('the relock container left no bun.lock')
+}
+
+/**
+ * Removes container `id` once this process is gone, however it goes: a
+ * detached watcher that waits for this pid to end, then `docker rm -f`s it.
+ * A job that is cancelled or times out sends SIGTERM (or SIGKILL) while this
+ * process may be blocked in a synchronous `docker start`, where no handler
+ * of its own could run; the default SIGTERM ends it at once, and the
+ * watcher removes what it left. After a normal relock the container is
+ * already gone, and the watcher's remove is a no-op.
+ */
+function reapWhenGone(id: string) {
+  spawn(
+    'sh',
+    [
+      '-c',
+      'while kill -0 "$1" 2>/dev/null; do sleep 1; done; docker rm -f "$2" >/dev/null 2>&1',
+      'reaper',
+      String(process.pid),
+      id,
+    ],
+    { detached: true, stdio: 'ignore', env: process.env },
+  ).unref()
+}
+
+/** The label every relock container carries: the workflow's always-run
+ *  sweep removes any by it. */
+export const RELOCK_LABEL = 'gg.addis.mirab.relock'
+
+/** Relock inside a container (containerCreateArgs) with the Bun at `bun`. */
+export function containerRelock(
+  bun: string,
+  image: string,
+  o: { timeoutMs?: number; maxLockBytes?: number } = {},
+): Relock {
+  const timeoutMs = o.timeoutMs ?? RELOCK_TIMEOUT_MS
+  const max = o.maxLockBytes ?? MAX_RELOCK_LOCK_BYTES
+  const docker = (args: string[], more: { timeout?: number } = {}) => {
+    const r = spawnSync('docker', args, {
+      encoding: 'utf8',
+      maxBuffer: 1 << 20,
+      ...more,
+    })
+    // A timeout kills the docker CLI, which may still exit 0: r.error says so.
+    if (r.error || r.status !== 0)
+      throw new UpstreamError(
+        `docker ${args[0]} failed (${r.error ? r.error.message : (r.status ?? r.signal)}): ${(r.stderr || '').trim().slice(0, 2000)}`,
+      )
+    return r.stdout.trim()
+  }
+  return (dir) => {
+    const id = docker(
+      containerCreateArgs(
+        image,
+        process.getuid?.() ?? 0,
+        process.getgid?.() ?? 0,
+      ),
+    )
+    reapWhenGone(id)
+    try {
+      // -a keeps the runner's uid, the one the container runs as; /work
+      // doesn't exist yet, so it is created as this copy, owned by that uid.
+      docker(['cp', '-a', dir, `${id}:/work`])
+      docker(['cp', '-a', bun, `${id}:/usr/local/bin/bun`])
+      // A hard limit: past it the start is killed and the container removed.
+      docker(['start', '-a', id], { timeout: timeoutMs })
+      // Out as a tar stream, never as a file on the runner: a link stays a
+      // link in the archive and is refused, and nothing larger than the cap
+      // is buffered.
+      const out = spawnSync('docker', ['cp', `${id}:/work/bun.lock`, '-'], {
+        maxBuffer: max + 64 * 1024,
+        timeout: 60_000,
+      })
+      if (out.error || out.status !== 0)
+        throw new UpstreamError(
+          out.error && /maxBuffer|ENOBUFS/.test(out.error.message)
+            ? `the relock container's bun.lock is over ${max} bytes; refused`
+            : `docker cp of bun.lock failed (${out.error?.message ?? out.status})`,
+        )
+      writeFileSync(
+        join(dir, 'bun.lock'),
+        regularFileFromTar(out.stdout, max),
+        {
+          flag: 'w',
+        },
+      )
+    } finally {
+      spawnSync('docker', ['rm', '-f', id], { timeout: 30_000 })
+    }
+  }
+}
+
+/** The exit code of a propose run: a blocked lane whose comment is posted has
+ *  said what a person must do, and is not a failure every hour. */
+export const proposeExitCode = (r: SyncPrResult): number =>
+  r.action === 'blocked' && !r.commented ? 1 : 0
 
 /** The PR body's account of each regenerated lockfile. */
 export function formatLockChanges(changes: LockChange[]): string[] {
@@ -1976,7 +2327,7 @@ function upsertBlockedComment(
   prNumber: number,
   body: string,
   warnings: string[],
-): void {
+): boolean {
   try {
     const raw = runCmd(
       [
@@ -1996,7 +2347,7 @@ function upsertBlockedComment(
       c.body?.includes(BLOCKED_COMMENT_MARKER),
     )
     if (existing) {
-      if (existing.body?.trim() === body.trim()) return
+      if (existing.body?.trim() === body.trim()) return true
       runCmd(
         [
           'gh',
@@ -2023,10 +2374,12 @@ function upsertBlockedComment(
         root,
       )
     }
+    return true
   } catch (err) {
     warnings.push(
       `failed to post/update blocked comment on PR #${prNumber}: ${(err as Error).message}`,
     )
+    return false
   }
 }
 
@@ -2060,9 +2413,67 @@ export function buildSafeSavedCache(
   return merged
 }
 
+/** A proposal's updates that this lane may carry: none another lane's open
+ *  PR covers, none a person rejected (closed unmerged), none at or below
+ *  main. The one filter the check job and propose both apply. */
+function filterLaneUpdates(
+  root: string,
+  summary: CheckSummary,
+  mainInventory: GuestComponents,
+  otherPrs: OpenPrInfo[],
+  warnings: string[],
+): {
+  filtered: ComponentUpdate[]
+  skippedDuplicates: string[]
+  skippedRejected: string[]
+} {
+  if (summary.updates.length === 0)
+    return { filtered: [], skippedDuplicates: [], skippedRejected: [] }
+  const otherLanePending = collectOtherLanePending(
+    root,
+    otherPrs,
+    mainInventory,
+    warnings,
+  )
+  const { kept: notInOtherLane, skipped: dupSkipped } =
+    filterUpdatesCoveredByOtherLane(summary.updates, otherLanePending)
+  const rejected = collectRejectedUpdates(
+    root,
+    listClosedPrs(root),
+    mainInventory,
+    warnings,
+  )
+  const { kept: notRejected, skipped: rejSkipped } = filterRejectedUpdates(
+    notInOtherLane,
+    rejected,
+  )
+  return {
+    filtered: filterUpdatesAgainstMain(mainInventory, notRejected),
+    skippedDuplicates: dupSkipped.map((u) => u.id),
+    skippedRejected: rejSkipped.map((u) => u.id),
+  }
+}
+
+/** The inventory a lane PR carries: main, with the lane branch's pending
+ *  updates and the filtered new ones combined. The check job's plan and
+ *  propose both compute it with this. */
+export function laneTarget(
+  mainInventory: GuestComponents,
+  pending: ComponentUpdate[],
+  filtered: ComponentUpdate[],
+): { combined: ComponentUpdate[]; target: GuestComponents } {
+  const combined = combinePendingAndNewUpdates(mainInventory, pending, filtered)
+  return { combined, target: applyUpdates(mainInventory, combined) }
+}
+
 export interface PrStatePlan {
   hasUpdates: boolean
   needsRefresh: boolean
+  /** main's commit the plan was made against, and the inventory propose
+   *  will commit there (laneTarget): what the relock job relocks, with the
+   *  Bun it pins, and what propose checks it is about to commit. */
+  mainSha?: string
+  target?: GuestComponents
   skippedDuplicates: string[]
   skippedRejected: string[]
   warnings: string[]
@@ -2097,39 +2508,15 @@ export function evaluatePrState(
   const mainSha = runCmd(['git', 'rev-parse', 'origin/main'], root)
   const mainInventory = readInventoryAtRef(root, 'origin/main')
 
-  let filteredUpdates: ComponentUpdate[] = []
-  let skippedDuplicates: string[] = []
-  let skippedRejected: string[] = []
-
-  if (summary.updates.length > 0) {
-    const otherLanePending = collectOtherLanePending(
-      root,
-      otherPrs,
-      mainInventory,
-      warnings,
-    )
-    const { kept: notInOtherLane, skipped: dupSkipped } =
-      filterUpdatesCoveredByOtherLane(summary.updates, otherLanePending)
-    skippedDuplicates = dupSkipped.map((u) => u.id)
-
-    const closedPrs = listClosedPrs(root)
-    const rejected = collectRejectedUpdates(
-      root,
-      closedPrs,
-      mainInventory,
-      warnings,
-    )
-    const { kept: notRejected, skipped: rejSkipped } = filterRejectedUpdates(
-      notInOtherLane,
-      rejected,
-    )
-    skippedRejected = rejSkipped.map((u) => u.id)
-
-    filteredUpdates = filterUpdatesAgainstMain(mainInventory, notRejected)
-  }
+  const {
+    filtered: filteredUpdates,
+    skippedDuplicates,
+    skippedRejected,
+  } = filterLaneUpdates(root, summary, mainInventory, otherPrs, warnings)
 
   let needsRefresh = false
   let hasUpdates = filteredUpdates.length > 0
+  let pending: ComponentUpdate[] = []
 
   if (existing) {
     try {
@@ -2140,22 +2527,18 @@ export function evaluatePrState(
         root,
       )
       needsRefresh = doesBranchNeedRefresh(root, existingMergeBase, mainSha)
-
-      if (hasUpdates && !needsRefresh) {
-        const branchHeadInventory = readInventoryAtRef(root, branchRef)
-        const baseInv = existingMergeBase
-          ? readInventoryAtRef(root, existingMergeBase)
-          : mainInventory
-        const pendingUpdates = diffComponents(baseInv, branchHeadInventory)
-        const combined = combinePendingAndNewUpdates(
-          mainInventory,
-          pendingUpdates,
-          filteredUpdates,
-        )
-        const merged = applyUpdates(mainInventory, combined)
-        if (JSON.stringify(merged) === JSON.stringify(branchHeadInventory)) {
-          hasUpdates = false
-        }
+      const branchHeadInventory = readInventoryAtRef(root, branchRef)
+      const baseInv = existingMergeBase
+        ? readInventoryAtRef(root, existingMergeBase)
+        : mainInventory
+      pending = diffComponents(baseInv, branchHeadInventory)
+      const merged = laneTarget(mainInventory, pending, filteredUpdates).target
+      if (
+        hasUpdates &&
+        !needsRefresh &&
+        JSON.stringify(merged) === JSON.stringify(branchHeadInventory)
+      ) {
+        hasUpdates = false
       }
     } catch (err) {
       warnings.push(
@@ -2168,6 +2551,8 @@ export function evaluatePrState(
   return {
     hasUpdates,
     needsRefresh,
+    mainSha,
+    target: laneTarget(mainInventory, pending, filteredUpdates).target,
     skippedDuplicates,
     skippedRejected,
     warnings,
@@ -2180,6 +2565,11 @@ export interface SyncPrOptions {
   relock?: Relock
   /** The Bun doing it (default: the one running this). */
   bunVersion?: string
+  /** Where a lockfile may resolve from (default: npm); tests add theirs. */
+  registries?: string[]
+  /** The check job's plan: propose commits exactly this inventory, or
+   *  stops (the lane changed in between; the next run retries). */
+  expectTarget?: GuestComponents
 }
 
 export interface SyncPrResult {
@@ -2191,6 +2581,8 @@ export interface SyncPrResult {
   warnings?: string[]
   reason?: string
   nonBotCommits?: CommitAuthorInfo[]
+  /** blocked: the comment saying so is on the PR. */
+  commented?: boolean
 }
 
 /**
@@ -2239,40 +2631,20 @@ export function syncUpdatePr(
     }
   ).version
 
-  let filteredUpdates: ComponentUpdate[] = []
-  let skippedDuplicates: string[] | undefined
-  let skippedRejected: string[] | undefined
-
-  if (summary.updates.length > 0) {
-    const otherLanePending = collectOtherLanePending(
-      root,
-      otherPrs,
-      mainInventory,
-      warnings,
-    )
-    const { kept: notInOtherLane, skipped: dupSkipped } =
-      filterUpdatesCoveredByOtherLane(summary.updates, otherLanePending)
-    if (dupSkipped.length > 0) {
-      skippedDuplicates = dupSkipped.map((u) => u.id)
-    }
-
-    const closedPrs = listClosedPrs(root)
-    const rejected = collectRejectedUpdates(
-      root,
-      closedPrs,
-      mainInventory,
-      warnings,
-    )
-    const { kept: notRejected, skipped: rejSkipped } = filterRejectedUpdates(
-      notInOtherLane,
-      rejected,
-    )
-    if (rejSkipped.length > 0) {
-      skippedRejected = rejSkipped.map((u) => u.id)
-    }
-
-    filteredUpdates = filterUpdatesAgainstMain(mainInventory, notRejected)
-  }
+  const filteredLane = filterLaneUpdates(
+    root,
+    summary,
+    mainInventory,
+    otherPrs,
+    warnings,
+  )
+  const filteredUpdates = filteredLane.filtered
+  const skippedDuplicates = filteredLane.skippedDuplicates.length
+    ? filteredLane.skippedDuplicates
+    : undefined
+  const skippedRejected = filteredLane.skippedRejected.length
+    ? filteredLane.skippedRejected
+    : undefined
 
   const extraFields = () => ({
     ...(skippedDuplicates ? { skippedDuplicates } : {}),
@@ -2329,9 +2701,15 @@ export function syncUpdatePr(
         nonBotCommits,
         updaterBotLogin,
       )
-      upsertBlockedComment(root, existing.number, commentBody, warnings)
+      const commented = upsertBlockedComment(
+        root,
+        existing.number,
+        commentBody,
+        warnings,
+      )
       return {
         action: 'blocked',
+        commented,
         branch,
         pr: `#${existing.number}`,
         ...extraFields(),
@@ -2354,11 +2732,19 @@ export function syncUpdatePr(
     branch = `${laneBranchPrefix(summary.lane)}${stamp}`
   }
 
-  const combinedUpdates = combinePendingAndNewUpdates(
+  const { combined: combinedUpdates, target } = laneTarget(
     mainInventory,
     pendingUpdates,
     filteredUpdates,
   )
+  if (
+    options?.expectTarget &&
+    JSON.stringify(options.expectTarget) !== JSON.stringify(target)
+  ) {
+    throw new UpstreamError(
+      'the lane is not what the check job planned (main, its PR or another lane changed in between); nothing was committed, the next run retries',
+    )
+  }
   // A tool's new version comes with a lockfile made for it from main's
   // package.json; its packages go in the inventory.
   const {
@@ -2368,10 +2754,11 @@ export function syncUpdatePr(
   } = relockTools(
     root,
     mainInventory,
-    applyUpdates(mainInventory, combinedUpdates),
+    target,
     (path) => runCmdRaw(['git', 'show', `origin/main:${path}`], root),
     options?.relock,
     options?.bunVersion,
+    options?.registries,
   )
   const cumulative = diffComponents(mainInventory, merged)
   if (cumulative.length === 0) {
@@ -2549,6 +2936,12 @@ if (import.meta.main) {
     return i < 0 ? undefined : argv[i + 1]
   }
   const has = (name: string) => argv.includes(name)
+  /** `--registry <url>` (repeatable): another registry a lockfile may resolve
+   *  from; tests name their stand-in. The workflows never pass it. */
+  const registryArgs = () =>
+    argv.flatMap((a, i) =>
+      a === '--registry' && argv[i + 1] ? [argv[i + 1]!] : [],
+    )
 
   const inventoryPath = resolve(arg('--inventory') ?? DEFAULT_INVENTORY_PATH)
   const cachePath = arg('--cache') ? resolve(arg('--cache')!) : undefined
@@ -2558,15 +2951,89 @@ if (import.meta.main) {
     process.env.UPDATER_BOT_LOGIN ??
     DEFAULT_UPDATER_BOT_LOGIN
 
+  const prepareLocksPath = arg('--prepare-locks')
+  if (prepareLocksPath) {
+    // The relock job, on main's Bun with no token: the plan's target
+    // inventory (the check job's) says which tools move and which Bun to
+    // relock them with; that Bun runs only in a container (containerRelock).
+    // `--sandbox none` relocks with the Bun running this instead: tests only.
+    const root = resolve(import.meta.dir, '..')
+    const plan = JSON.parse(
+      readFileSync(resolve(prepareLocksPath), 'utf8'),
+    ) as PrStatePlan
+    const out = arg('--out')
+    if (!out || !plan.target || !plan.mainSha) {
+      console.error(
+        'usage: check-updates.ts --prepare-locks <plan.json with target and mainSha> --out <path> [--sandbox docker|none]',
+      )
+      process.exit(1)
+    }
+    const target = guestComponentsSchema.parse(plan.target)
+    const main = readInventoryAtRef(root, plan.mainSha)
+    const sandbox = arg('--sandbox') ?? 'docker'
+    let relock: Relock
+    if (sandbox === 'none') relock = bunRelock
+    else if (sandbox === 'docker') {
+      // The pinned Bun is fetched (sha256-checked) only when a tool or the
+      // Bun moves: a run that relocks nothing downloads nothing.
+      let inner: Relock | undefined
+      relock = (dir) => {
+        if (!inner) throw new Error('the pinned Bun was not fetched')
+        inner(dir)
+      }
+      const bunDir = join(root, '.tmp', 'relock-bun')
+      const path = await fetchPinnedBunIfNeeded(main, target, bunDir)
+      if (path) inner = containerRelock(path, relockImage(main))
+    } else {
+      console.error(`--sandbox ${sandbox}: docker or none`)
+      process.exit(1)
+    }
+    const prepared = prepareLocks(
+      root,
+      main,
+      target,
+      (path) => runCmdRaw(['git', 'show', `${plan.mainSha}:${path}`], root),
+      relock,
+      [...NPM_REGISTRIES, ...registryArgs()],
+    )
+    mkdirSync(dirname(resolve(out)), { recursive: true })
+    writeFileSync(resolve(out), JSON.stringify(prepared, null, 2) + '\n')
+    console.log(
+      `relocked with Bun ${prepared.bun}: ${Object.keys(prepared.locks).length} lockfile(s)`,
+    )
+    process.exit(0)
+  }
+
   if (applyProposalPath) {
     const proposal = parseCheckSummary(
       JSON.parse(readFileSync(resolve(applyProposalPath), 'utf8')),
     )
+    // With --locks (the workflows), no Bun is run here: the lockfiles come
+    // from the relock job. Without it (local use), the Bun running this.
+    // With --plan, propose commits exactly the check job's target or stops.
+    const locksPath = arg('--locks')
+    const prepared = locksPath
+      ? preparedLocksSchema.parse(
+          JSON.parse(readFileSync(resolve(locksPath), 'utf8')),
+        )
+      : undefined
+    const planPath = arg('--plan')
+    const plan = planPath
+      ? (JSON.parse(readFileSync(resolve(planPath), 'utf8')) as PrStatePlan)
+      : undefined
     const prResult = syncUpdatePr(
       resolve(import.meta.dir, '..'),
       inventoryPath,
       proposal,
-      { updaterBotLogin },
+      {
+        updaterBotLogin,
+        ...(prepared
+          ? { relock: preparedRelock(prepared), bunVersion: prepared.bun }
+          : {}),
+        ...(plan?.target
+          ? { expectTarget: guestComponentsSchema.parse(plan.target) }
+          : {}),
+      },
     )
     // Store ETags for updated components ONLY after push + PR succeeded, NEVER on a failed/blocked run,
     // and NEVER for updates skipped as cross-lane duplicates.
@@ -2587,13 +3054,13 @@ if (import.meta.main) {
         console.error(`  warning: ${w}`)
       }
     }
-    process.exit(prResult.action === 'blocked' ? 1 : 0)
+    process.exit(proposeExitCode(prResult))
   }
 
   const lane = arg('--lane')
   if (lane !== 'hourly' && lane !== 'daily') {
     console.error(
-      'usage: check-updates.ts --lane hourly|daily [--inventory <path>] [--cache <path>] [--write-proposal <path>] [--check-pr-state <path>] [--save-cache-if-noop] [--write] [--open-pr] [--updater-bot <login>] [--json] | --apply-proposal <path> [--cache <path>] [--updater-bot <login>]',
+      'usage: check-updates.ts --lane hourly|daily [--inventory <path>] [--cache <path>] [--write-proposal <path>] [--check-pr-state <path>] [--save-cache-if-noop] [--write] [--open-pr] [--updater-bot <login>] [--json] | --prepare-locks <plan.json> --out <path> [--sandbox docker|none] | --apply-proposal <path> [--locks <path>] [--plan <path>] [--cache <path>] [--updater-bot <login>]',
     )
     process.exit(1)
   }
@@ -2709,7 +3176,10 @@ if (import.meta.main) {
     }
   }
 
-  if (summary.errors.length > 0 || prResult?.action === 'blocked') {
+  if (
+    summary.errors.length > 0 ||
+    (prResult !== undefined && proposeExitCode(prResult) !== 0)
+  ) {
     process.exit(1)
   }
 }
