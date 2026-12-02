@@ -3,7 +3,7 @@
 // them, the manifest written and signed by scripts/vm-release.ts's own
 // functions with a throwaway key (scripts/fixtures/guest-bucket.ts).
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { generateKeyPairSync } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import {
@@ -20,18 +20,23 @@ import { join, resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import {
   latestJson,
+  POINTER,
+  setLatest,
   publishGuest,
   throwawayKey,
   versionAt,
   type GuestKey,
 } from '../../scripts/fixtures/guest-bucket'
 import {
+  checkLatestCommit,
   checkLatestMoves,
   checkSignedManifest,
   signGuestManifest,
+  verifiedLatest,
 } from '../../scripts/vm-release'
 import {
-  GUEST_MIN_MIRAB,
+  MIN_MIRAB_BY_PROTOCOL,
+  GUEST_FLOOR,
   GUEST_PUBLIC_KEY,
   guestVersion,
   guestVersionEpoch,
@@ -42,6 +47,7 @@ import {
 import {
   defaultVz,
   ensureVmImage,
+  guestImageInfo,
   installedGuestVersion,
   readStamp,
   releaseImageInstalled,
@@ -82,9 +88,9 @@ const contents = bytesFor('one')
 
 const key: GuestKey = throwawayKey()
 /** Versions a day apart, oldest first. */
-const V1 = versionAt(1_796_000_000),
-  V2 = versionAt(1_796_086_400),
-  V3 = versionAt(1_796_172_800)
+const V1 = versionAt(1_796_200_000),
+  V2 = versionAt(1_796_286_400),
+  V3 = versionAt(1_796_372_800)
 
 let root: string
 /** The stand-in mirab-guest root: bucket path → bytes. */
@@ -127,7 +133,7 @@ async function publish(
   for (const k of [...bucket.keys()])
     if (k.startsWith(`${version}/`)) bucket.delete(k)
   for (const [k, v] of files) bucket.set(k, v)
-  if (o.latest !== false) bucket.set('latest.json', latestJson(version))
+  if (o.latest !== false) setLatest(bucket, version)
   return dir
 }
 
@@ -175,7 +181,7 @@ describe('published VM image', () => {
         (await readFile(paths[role as VmRole])).equals(contents[role]!),
       ).toBe(true)
     expect(requests.slice(0, 3)).toEqual([
-      'latest.json',
+      POINTER,
       `${V1}/manifest.json`,
       `${V1}/manifest.json.sig`,
     ])
@@ -189,7 +195,7 @@ describe('published VM image', () => {
       version: V1,
       platform,
       protocol: GUEST_PROTOCOL,
-      min_mirab: GUEST_MIN_MIRAB,
+      min_mirab: MIN_MIRAB_BY_PROTOCOL[GUEST_PROTOCOL],
       key: keyFingerprint(key.publicPem),
     })
     expect(installedGuestVersion(dir)).toBe(V1)
@@ -218,7 +224,7 @@ describe('published VM image', () => {
       tamper: (d) => rm(join(d, 'darwin-arm64', 'mirab-guest-agent.gz')),
     })
     bucket = files
-    bucket.set('latest.json', latestJson(V1))
+    setLatest(bucket, V1)
     const config = await configDir()
     const o = at(config, { platform: 'darwin-arm64' })
     expect(await ensureVmImage(o)).toBe('downloaded')
@@ -286,7 +292,7 @@ describe('published VM image', () => {
     // V1's manifest and signature, put where V2's go.
     for (const name of ['manifest.json', 'manifest.json.sig'])
       bucket.set(`${V2}/${name}`, bucket.get(`${V1}/${name}`)!)
-    bucket.set('latest.json', latestJson(V2))
+    setLatest(bucket, V2)
     const dir = await configDir()
     await expect(ensureVmImage(at(dir))).rejects.toThrow(
       new RegExp(`it is for mirab-guest ${V1}, not ${V2}`),
@@ -352,7 +358,7 @@ describe('the manifest is signed (option B)', () => {
       existsSync(vmImagePaths(dir).dir) ? await installedFiles(dir) : [],
     ).toEqual([])
     expect(requests).toEqual([
-      'latest.json',
+      POINTER,
       `${version}/manifest.json`,
       `${version}/manifest.json.sig`,
     ])
@@ -526,7 +532,7 @@ describe('latest, compatibility and downgrades', () => {
     // Already at latest: one small request, nothing downloaded.
     requests = []
     expect(await ensureVmImage(at(dir, { update: true }))).toBe('installed')
-    expect(requests).toEqual(['latest.json'])
+    expect(requests).toEqual([POINTER])
   })
 
   test('latest out of reach: prepare keeps the installed image and says so', async () => {
@@ -587,7 +593,7 @@ describe('latest, compatibility and downgrades', () => {
     await ensureVmImage(at(dir))
     expect(installedGuestVersion(dir)).toBe(V3)
     // Whoever controls the bucket points latest back at V1.
-    bucket.set('latest.json', latestJson(V1))
+    setLatest(bucket, V1)
     const lines: string[] = []
     requests = []
     expect(
@@ -595,7 +601,7 @@ describe('latest, compatibility and downgrades', () => {
         at(dir, { update: true, log: (l: string) => lines.push(l) }),
       ),
     ).toBe('installed')
-    expect(requests).toEqual(['latest.json'])
+    expect(requests).toEqual([POINTER])
     expect(lines.join('\n')).toMatch(
       new RegExp(
         `refusing to downgrade the VM image: latest is mirab-guest ${V1}, older than the installed ${V3}`,
@@ -606,7 +612,7 @@ describe('latest, compatibility and downgrades', () => {
     requests = []
     expect(await ensureVmImage(at(dir, { version: V1 }))).toBe('downloaded')
     expect(requests[0]).toBe(`${V1}/manifest.json`)
-    expect(requests).not.toContain('latest.json')
+    expect(requests).not.toContain(POINTER)
     expect(installedGuestVersion(dir)).toBe(V1)
     expect(await ensureVmImage(at(dir, { version: V1, base: offline }))).toBe(
       'installed',
@@ -621,6 +627,237 @@ describe('latest, compatibility and downgrades', () => {
         /is not a mirab-guest version/,
       )
     expect(requests).toEqual([])
+  })
+})
+
+describe('floors: no pointer hands out an old signed image', () => {
+  const OLD = versionAt(1_700_000_000)
+
+  test('a fresh machine refuses a latest below the floor; naming it installs it on purpose', async () => {
+    bucket = new Map()
+    await publish(OLD)
+    const dir = await configDir()
+    requests = []
+    await expect(ensureVmImage(at(dir))).rejects.toThrow(
+      new RegExp(
+        `refusing latest mirab-guest ${OLD}: it is older than this mirab's floor ${GUEST_FLOOR}`,
+      ),
+    )
+    expect(requests).toEqual([POINTER])
+    expect(existsSync(vmImagePaths(dir).record)).toBe(false)
+    expect(await ensureVmImage(at(dir, { version: OLD }))).toBe('downloaded')
+  })
+
+  test("the release's stamped floor (guest_floor) raises it: latest below it is refused", async () => {
+    bucket = new Map()
+    await publish(V1)
+    const dir = await configDir()
+    await expect(ensureVmImage(at(dir, { floor: V2 }))).rejects.toThrow(
+      /older than this mirab's floor/,
+    )
+    // With an image installed it keeps that one, and says why.
+    await publish(V2, { contents: bytesFor('two') })
+    await ensureVmImage(at(dir))
+    setLatest(bucket, V1)
+    const lines: string[] = []
+    expect(
+      await ensureVmImage(
+        at(dir, { floor: V2, update: true, log: (l: string) => lines.push(l) }),
+      ),
+    ).toBe('installed')
+    expect(lines.join('\n')).toMatch(/older than this mirab's floor/)
+  })
+
+  test('an install with a file missing still refuses a latest older than its record', async () => {
+    bucket = new Map()
+    await publish(V1)
+    await publish(V3, { contents: bytesFor('three') })
+    const dir = await configDir()
+    await ensureVmImage(at(dir))
+    await rm(vmImagePaths(dir).kernel)
+    expect(releaseImageInstalled(dir, platform, at(dir))).toBe(false)
+    setLatest(bucket, V1)
+    requests = []
+    await expect(ensureVmImage(at(dir))).rejects.toThrow(
+      new RegExp(
+        `refusing to downgrade the VM image: latest is mirab-guest ${V1}, older than the installed ${V3}`,
+      ),
+    )
+    expect(requests).toEqual([POINTER])
+    // Named: the repair to that version goes ahead.
+    expect(await ensureVmImage(at(dir, { version: V3 }))).toBe('downloaded')
+  })
+
+  test('readStamp reads guest_floor; a malformed one damages the stamp', async () => {
+    const { lib } = await packagedLayout(
+      JSON.stringify({ version: '9.7.1', guest_floor: V2 }),
+    )
+    expect(readStamp(lib).guestFloor).toBe(V2)
+    const bad = await packagedLayout(
+      JSON.stringify({ version: '9.7.1', guest_floor: '0.2.3' }),
+    )
+    expect(readStamp(bad.lib).damaged).toMatch(/is malformed/)
+  })
+})
+
+describe('per-protocol latest: a protocol bump leaves older mirabs an image', () => {
+  test('after latest moves to a newer protocol, this mirab still installs the newest image for its own', async () => {
+    bucket = new Map()
+    await publish(V1)
+    // A protocol bump: V2 speaks the next protocol; latest.json moves, this
+    // protocol's pointer stays on V1.
+    await publish(V2, {
+      contents: bytesFor('two'),
+      edit: (m) => void (m.protocol = GUEST_PROTOCOL + 1),
+      latest: false,
+    })
+    setLatest(bucket, V2, GUEST_PROTOCOL + 1)
+    bucket.set('latest.json', latestJson(V2))
+    const dir = await configDir()
+    requests = []
+    expect(await ensureVmImage(at(dir))).toBe('downloaded')
+    expect(installedGuestVersion(dir)).toBe(V1)
+    expect(requests[0]).toBe(POINTER)
+    expect(requests).not.toContain('latest.json')
+  })
+
+  test("a protocol's minimum mirab never changes: a newer one is a new protocol", () => {
+    // Bumping either without the other fails here on purpose (see
+    // MIN_MIRAB_BY_PROTOCOL): an older mirab's pointer must never lead to an
+    // image it can't run.
+    expect(MIN_MIRAB_BY_PROTOCOL).toEqual({ 2: '0.2.3' })
+    expect(GUEST_PROTOCOL).toBe(2)
+  })
+})
+
+describe('more checks', () => {
+  test('an old latest is installed but said to look frozen', async () => {
+    bucket = new Map()
+    await publish(V1, {
+      edit: (m) =>
+        void (m.published_at = new Date(
+          Date.now() - 30 * 86_400_000,
+        ).toISOString()),
+    })
+    const dir = await configDir()
+    const lines: string[] = []
+    expect(
+      await ensureVmImage(at(dir, { log: (l: string) => lines.push(l) })),
+    ).toBe('downloaded')
+    expect(lines.join('\n')).toMatch(
+      new RegExp(
+        `latest mirab-guest ${V1} was published 30 days ago: it may be frozen`,
+      ),
+    )
+  })
+
+  test('a file that unpacks to more than the manifest says is stopped at its first extra byte', async () => {
+    bucket = new Map()
+    await publish(V1, {
+      edit: (m) => {
+        m.platforms[platform]!.rootfs.unpacked.size = 1000
+      },
+    })
+    const dir = await configDir()
+    await expect(ensureVmImage(at(dir))).rejects.toThrow(
+      /rootfs\.ext4\.gz: it unpacks to more than the manifest's 1000 bytes/,
+    )
+    expect(existsSync(vmImagePaths(dir).record)).toBe(false)
+  })
+
+  test('components.json is in the signed manifest', async () => {
+    const dir = await mkdtemp(join(root, 'comp-'))
+    await writeFile(join(dir, 'components.json'), '{"a":1}\n')
+    const files = await publishGuest(dir, {
+      version: V1,
+      key,
+      contents: { [platform]: contents },
+    })
+    const m = JSON.parse(files.get(`${V1}/manifest.json`)!.toString())
+    expect(m.components).toEqual({
+      sha256: createHash('sha256').update('{"a":1}\n').digest('hex'),
+      size: 8,
+    })
+  })
+
+  test('image_info: what prepare would fetch and how big, before any image file is fetched', async () => {
+    bucket = new Map()
+    await publish(V1)
+    const dir = await configDir()
+    requests = []
+    const before = await guestImageInfo(at(dir))
+    expect(before).toMatchObject({
+      version: V1,
+      compatible: true,
+      current: false,
+      downloadBytes: Object.keys(roles).reduce(
+        (n, r) => n + bucket.get(`${V1}/${platform}/${roles[r]}.gz`)!.length,
+        0,
+      ),
+      diskBytes: Object.values(contents).reduce((n, b) => n + b.length, 0),
+    })
+    expect(
+      requests.every((r) => r.endsWith('.json') || r.endsWith('.sig')),
+    ).toBe(true)
+    await ensureVmImage(at(dir))
+    expect(await guestImageInfo(at(dir))).toMatchObject({
+      version: V1,
+      installed: V1,
+      current: true,
+    })
+    // Latest needs a newer mirab and nothing is installed: not compatible.
+    await publish(V2, { edit: (m) => void (m.min_mirab = '99.0.0') })
+    const fresh = await configDir()
+    expect(await guestImageInfo(at(fresh))).toMatchObject({
+      compatible: false,
+      detail: expect.stringMatching(/needs mirab 99\.0\.0/),
+    })
+  })
+
+  test("the release's floor is the protocol pointer's version, once its signature verifies", async () => {
+    bucket = new Map()
+    expect(await verifiedLatest(base, key.publicPem)).toBeUndefined()
+    await publish(V2)
+    expect(await verifiedLatest(base, key.publicPem)).toBe(V2)
+    await expect(
+      verifiedLatest(base, throwawayKey().publicPem),
+    ).rejects.toThrow(/does not verify/)
+    // A pointer naming a version whose manifest names another: refused.
+    bucket.set(`${V3}/manifest.json`, bucket.get(`${V2}/manifest.json`)!)
+    bucket.set(
+      `${V3}/manifest.json.sig`,
+      bucket.get(`${V2}/manifest.json.sig`)!,
+    )
+    setLatest(bucket, V3)
+    await expect(verifiedLatest(base, key.publicPem)).rejects.toThrow(
+      /names another version/,
+    )
+  })
+
+  test('latest moves only to a descendant of its commit', async () => {
+    const dir = await mkdtemp(join(root, 'anc-'))
+    const files = await publishGuest(dir, {
+      version: V1,
+      key,
+      contents: { [platform]: contents },
+    })
+    const current = {
+      manifest: files.get(`${V1}/manifest.json`)!,
+      signature: files.get(`${V1}/manifest.json.sig`)!.toString(),
+    }
+    await checkLatestCommit(current, 'abc123', () => false, key.publicPem)
+    await checkLatestCommit(current, 'def456', () => true, key.publicPem)
+    await expect(
+      checkLatestCommit(current, 'def456', () => false, key.publicPem),
+    ).rejects.toThrow(/built from abc123, which is not an ancestor of def456/)
+    await expect(
+      checkLatestCommit(
+        current,
+        'def456',
+        () => true,
+        throwawayKey().publicPem,
+      ),
+    ).rejects.toThrow(/does not verify/)
   })
 })
 
@@ -785,7 +1022,7 @@ describe('mirab-vz ships with mirab on a Mac', () => {
       key,
       contents: { 'darwin-arm64': arm },
     })
-    bucket.set('latest.json', latestJson(V1))
+    setLatest(bucket, V1)
     const bundled = join(root, 'libexec-mirab-vz')
     await writeFile(bundled, '#!/bin/sh\n', { mode: 0o755 })
     const config = await configDir()

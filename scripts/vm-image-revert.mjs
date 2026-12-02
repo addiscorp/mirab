@@ -83,8 +83,8 @@ const mutations = [
     image,
     [
       [
-        'if (guestVersionEpoch(latest)! < guestVersionEpoch(installed.version)!)',
-        'if (false)',
+        'if (recorded && epoch < guestVersionEpoch(recorded)!) {',
+        'if (false) {',
       ],
     ],
     'older version is refused',
@@ -113,6 +113,58 @@ const mutations = [
     'damaged stamp refuses every VM image',
   ],
   [
+    'floor',
+    image,
+    [['if (epoch < guestVersionEpoch(o.floor)!) {', 'if (false) {']],
+    'floors',
+  ],
+  [
+    'record floor',
+    image,
+    [
+      [
+        'if (recorded && epoch < guestVersionEpoch(recorded)!) {',
+        'if (false) {',
+      ],
+    ],
+    'file missing still refuses',
+  ],
+  [
+    'protocol pointer',
+    image,
+    [
+      [
+        '`${base}/${protocolLatestPath(GUEST_PROTOCOL)}`',
+        '`${base}/latest.json`',
+      ],
+    ],
+    'per-protocol latest',
+  ],
+  [
+    'unpacked cap',
+    image,
+    [['if (n > want.unpacked.size)', 'if (false)']],
+    'unpacks to more than',
+  ],
+  [
+    'stale latest',
+    image,
+    [['if (days > GUEST_STALE_DAYS)', 'if (false)']],
+    'look frozen',
+  ],
+  [
+    'incompatible reason',
+    index,
+    [
+      [
+        '...(e instanceof VmImageIncompatible ? { vmIncompatible: true } : {}),',
+        '',
+      ],
+    ],
+    'image_incompatible',
+    'src/control/server.test.ts',
+  ],
+  [
     'offline cache',
     image,
     [
@@ -139,7 +191,13 @@ const mutations = [
 ]
 mkdirSync('.tmp', { recursive: true })
 let failed = 0
-for (const [name, file, replacements, filter] of mutations) {
+for (const [
+  name,
+  file,
+  replacements,
+  filter,
+  testFile = 'src/isolation/image.test.ts',
+] of mutations) {
   if (
     process.argv[2] &&
     !name.toLowerCase().includes(process.argv[2].toLowerCase())
@@ -157,11 +215,10 @@ for (const [name, file, replacements, filter] of mutations) {
         original,
       ),
     )
-    const result = spawnSync(
-      'bun',
-      ['test', 'src/isolation/image.test.ts', '-t', filter],
-      { encoding: 'utf8', timeout: 60000 },
-    )
+    const result = spawnSync('bun', ['test', testFile, '-t', filter], {
+      encoding: 'utf8',
+      timeout: 60000,
+    })
     writeFileSync(
       `.tmp/revert-vm-image-${name.replace(/[^a-z0-9]+/gi, '-')}.log`,
       result.stdout + result.stderr,

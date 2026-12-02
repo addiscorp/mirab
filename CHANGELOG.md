@@ -142,7 +142,16 @@ opens the next section.
   image offline; `prepare` installs a newer `latest` this mirab can run, and
   keeps the installed image (saying why in `prepare_log`) when `latest` is
   out of reach, older than the installed one (a downgrade is taken only when
-  that version is named), or needs a newer mirab or another protocol.
+  that version is named), or needs a newer mirab or another protocol. A
+  mirab follows its own guest protocol's pointer
+  (`mirab-guest/protocol-<N>/latest.json`), so a protocol bump never leaves
+  a released mirab without an image; `min_mirab` is fixed per protocol
+  (`MIN_MIRAB_BY_PROTOCOL`). No pointer is taken below this mirab's floor
+  (`GUEST_FLOOR`, and the release's stamped `guest_floor`: the verified
+  latest when packaged) or below the version `vm/image.json` records; a
+  `latest` older than 14 days is logged as possibly frozen; a file that
+  unpacks past its manifest size is stopped at the first extra byte; the
+  manifest carries `published_at` and `components.json`'s sha256.
   `lib/release.json` stamps `guest_key`, the key's fingerprint; a stamp that
   is damaged or names another key refuses every image, installed or not
   (`readStamp`, `VM_STAMP_DAMAGED`). `vm/image.json` records the version and
@@ -150,8 +159,23 @@ opens the next section.
   before mirab-guest, is fetched again. `release.yml` no longer builds,
   writes or pins any image (its `images` and `vm-manifest` jobs moved to
   `guest.yml`); `scripts/vm-release.ts` is now `build | version | manifest |
-  sign | verify | check-latest`. A canary from before keeps its `vm/`, and
-  `promote.yml` still promotes it with that canary's own scripts.
+  sign | verify | check-latest | install | floor`. guest.yml publishes only
+  from main, boots the new version by name (the live VM tests) before any
+  pointer moves, and moves a pointer only forward in time and history.
+  Every job that holds a key in guest.yml, release.yml and promote.yml runs
+  the pinned Bun checked by sha256 (`scripts/pinned-bun.sh`), with each key
+  given only to the steps that use it. A canary from before keeps its `vm/`,
+  and `promote.yml` still promotes it with that canary's own scripts.
+- **`mirab control`: `image_info`, `prepare`'s `version`, and reason
+  `image_incompatible`** (`src/control/protocol.ts`; the `mirab` crate:
+  `Client::image_info`, `Client::prepare_version`, `ImageInfoResult`,
+  `PrepareResultReason::ImageIncompatible`). `image_info` says which
+  mirab-guest `prepare` would install, whether this mirab can run it, and
+  its download and disk sizes, from the signed manifest alone. `prepare`
+  with `version` installs that version (a pin or a rollback); two
+  `prepare`s for different versions no longer join each other.
+  `image_incompatible` replaces `image_unavailable` when the image needs a
+  newer mirab. The protocol number stays 1.
 - **`mirab-vz` ships in the macOS archives** (`mirab-darwin-x64.tar.gz`,
   `mirab-darwin-arm64.tar.gz`: `mirab-darwin-<arch>/libexec/mirab-vz`),
   the helper release.yml's `vz` job built for that Mac, checked by its

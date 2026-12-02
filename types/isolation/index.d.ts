@@ -74,6 +74,8 @@ export interface PreparedVm {
     host: HostConfig;
     /** Why the published VM image could not be fetched; `vm` then falls to the next tier. */
     vmUnavailable?: string;
+    /** The image asked for needs a newer mirab (VmImageIncompatible). */
+    vmIncompatible?: boolean;
 }
 /**
  * Load isolation.json and, when this run asks for `vm` and the owner did not

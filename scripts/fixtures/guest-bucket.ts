@@ -11,8 +11,10 @@ import {
   guestManifestJson,
   guestManifestSchema,
   guestVersion,
+  protocolLatestPath,
   type GuestManifest,
 } from '../../src/isolation/guest-image'
+import { GUEST_PROTOCOL } from '../../src/isolation/session'
 import { VM_PLATFORMS, type VmPlatform } from '../../src/isolation/image'
 import { signGuestManifest, writeVmManifest } from '../vm-release'
 
@@ -37,6 +39,19 @@ export const versionAt = (epoch: number) => guestVersion(new Date(epoch * 1000))
 /** `latest.json` naming `version`. */
 export const latestJson = (version: string) =>
   Buffer.from(JSON.stringify({ name: 'mirab-guest', version }) + '\n')
+
+/** The pointer this mirab follows: its guest protocol's latest. */
+export const POINTER = protocolLatestPath(GUEST_PROTOCOL)
+
+/** Point `latest.json` and its protocol's pointer at `version`. */
+export function setLatest(
+  bucket: Map<string, Buffer>,
+  version: string,
+  protocol: number = GUEST_PROTOCOL,
+) {
+  bucket.set('latest.json', latestJson(version))
+  bucket.set(protocolLatestPath(protocol), latestJson(version))
+}
 
 /**
  * Lay mirab-guest `version` out in `<dir>` and return its files by bucket

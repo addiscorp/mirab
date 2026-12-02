@@ -315,14 +315,16 @@ impl Client {
         self.shared.call(&AvailabilityParams {}).await
     }
 
-    /// Fetches and verifies this mirab's published VM image if it isn't
-    /// installed yet, then answers as [`Client::availability`] does, or with
-    /// `image_unavailable` when the image couldn't be fetched. Installed
-    /// already: answers at once, offline. Call it before the first
+    /// Fetches and verifies the latest mirab-guest image this mirab can run
+    /// when it is newer than the installed one (or none is installed), then
+    /// answers as [`Client::availability`] does, or with `image_unavailable`
+    /// when nothing usable could be fetched, or `image_incompatible` when the
+    /// image needs a newer mirab. With an image installed it keeps that one
+    /// (a `prepare_log` line says why) when `latest` can't be reached, is
+    /// older, or needs a newer mirab. Call it before the first
     /// [`Client::task`] so the download doesn't run inside the task's start,
-    /// and again after every mirab update: a new mirab needs its own image,
-    /// so availability says `image_missing` until it is fetched. A first
-    /// download is about 400 MB. Its progress is on
+    /// and whenever you want the newest image. A first download is about
+    /// 400 MB ([`Client::image_info`] says how much first). Its progress is on
     /// [`Client::prepare_events`]; a second `prepare` while one runs joins it
     /// and sees its events from that point on.
     ///
@@ -331,7 +333,32 @@ impl Client {
     /// [`ControlErrorCode::BadRequest`](crate::ControlErrorCode::BadRequest) and
     /// whose message is `no operation prepare`.
     pub async fn prepare(&self) -> Result<PrepareResult, Error> {
-        self.shared.call(&PrepareParams {}).await
+        self.shared.call(&PrepareParams { version: None }).await
+    }
+
+    /// [`Client::prepare`] for one mirab-guest version
+    /// (`v2026-12-02-1796225574`): a pin, or a rollback, even to a version
+    /// older than the installed one.
+    pub async fn prepare_version(&self, version: &str) -> Result<PrepareResult, Error> {
+        self.shared
+            .call(&PrepareParams {
+                version: Some(version.to_owned()),
+            })
+            .await
+    }
+
+    /// What [`Client::prepare`] would install (`version`: that version, else
+    /// the latest), its download and on-disk sizes for this machine, and
+    /// whether this mirab can run it. Reads the signed manifest only; no
+    /// image file is downloaded. A mirab without `image_info` answers with
+    /// [`Error::Control`] whose code is
+    /// [`ControlErrorCode::BadRequest`](crate::ControlErrorCode::BadRequest).
+    pub async fn image_info(&self, version: Option<&str>) -> Result<ImageInfoResult, Error> {
+        self.shared
+            .call(&ImageInfoParams {
+                version: version.map(str::to_owned),
+            })
+            .await
     }
 
     /// [`Event::PrepareProgress`] and [`Event::PrepareLog`], from every

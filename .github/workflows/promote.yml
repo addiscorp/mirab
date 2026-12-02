@@ -37,11 +37,6 @@ jobs:
     name: Promote canary to stable
     runs-on: ${{ vars.HOST_RUNNERS == 'true' && 'host-linux-x64' || 'ubuntu-24.04' }}
     environment: release
-    env:
-      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: auto
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -52,11 +47,21 @@ jobs:
         run: |
           v="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; print(next(c['version'] for c in cs if c['id']=='bun'))")"
           echo "version=${v}" >> "$GITHUB_OUTPUT"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: ${{ steps.bun-version.outputs.version }}
-      - run: bun install --frozen-lockfile --ignore-scripts
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners)
+      # or the Actions cache, in a job that holds keys.
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
       - name: Release keys are present
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           if [ -z "${R2_ENDPOINT:-}" ] || [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
             echo "::error::promote needs R2_ENDPOINT, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY in the release environment."
@@ -105,12 +110,17 @@ jobs:
           commit="${{ steps.validate.outputs.commit }}"
           git show "${commit}:CHANGELOG.md" > canary-CHANGELOG.md 2>/dev/null \
             || { echo "::error::${{ steps.validate.outputs.canary }} has no CHANGELOG.md: write its ${{ steps.validate.outputs.v }} section, merge, and promote a canary that has it."; exit 1; }
-          if ! bun scripts/changelog.ts notes "${{ steps.validate.outputs.v }}" canary-CHANGELOG.md > release-notes.md; then
+          if ! "$BUN" scripts/changelog.ts notes "${{ steps.validate.outputs.v }}" canary-CHANGELOG.md > release-notes.md; then
             echo "::error::CHANGELOG.md at ${{ steps.validate.outputs.canary }} has no usable ${{ steps.validate.outputs.v }} section (above). Write it, merge, and promote a canary that has it."
             exit 1
           fi
           cat release-notes.md
       - name: The canary's artifacts are this commit's
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           set -euo pipefail
           aws s3 cp "s3://${R2_BUCKET_RELEASES}/${{ steps.validate.outputs.canary_dir }}/release.json" canary.json \
@@ -121,6 +131,11 @@ jobs:
             exit 1
           fi
       - name: Copy the same bytes to the stable path, with a stable manifest
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           set -euo pipefail
           V="${{ steps.validate.outputs.v }}"
@@ -141,15 +156,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/canary-src"
           find "$RUNNER_TEMP/canary-src" -mindepth 1 -delete
           git archive "${{ steps.validate.outputs.commit }}" | tar -x -C "$RUNNER_TEMP/canary-src"
-          (cd "$RUNNER_TEMP/canary-src" && bun install --frozen-lockfile --ignore-scripts)
-          bun "$RUNNER_TEMP/canary-src/scripts/vm-release.ts" promote "$PWD/stable/${V}/vm" "$V"
+          (cd "$RUNNER_TEMP/canary-src" && "$BUN" install --frozen-lockfile --ignore-scripts)
+          "$BUN" "$RUNNER_TEMP/canary-src/scripts/vm-release.ts" promote "$PWD/stable/${V}/vm" "$V"
           # The archives (the canary's bytes) pinned, at canary time, the sha256 of
           # the stable manifest this promotion writes; a different one stops it here.
           # Required when the canary's commit packages pins; only older canaries,
           # whose archives all carry none, pass without.
           require=""
           if [ "${{ steps.validate.outputs.has_pins }}" = "true" ]; then require=--require; fi
-          bun "$RUNNER_TEMP/canary-src/scripts/vm-release.ts" check-pins "stable/${V}" "$V" $require
+          "$BUN" "$RUNNER_TEMP/canary-src/scripts/vm-release.ts" check-pins "stable/${V}" "$V" $require
           fi
           python3 - "stable/${V}/release.json" "$V" "${{ steps.validate.outputs.canary }}" <<'PY'
           import hashlib, json, os, sys
@@ -203,6 +218,11 @@ jobs:
           fi
           echo "${V}: every file matches its manifest"
       - name: Point latest.json at it
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           V="${{ steps.validate.outputs.v }}"
           aws s3 cp "stable/${V}/release.json" "s3://${R2_BUCKET_RELEASES}/latest.json" \

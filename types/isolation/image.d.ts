@@ -13,6 +13,8 @@ export interface ReleaseStamp {
     /** `guest_key`: the fingerprint of the mirab-guest key it was packaged
      *  with (GUEST_PUBLIC_KEY's, or the stamp is damaged). */
     guestKey?: string;
+    /** `guest_floor`: the mirab-guest `latest` when it was packaged. */
+    guestFloor?: string;
     /** Why the stamp can't be trusted: it exists but can't be read or parsed,
      *  or names a guest key this source doesn't hold. Every image is refused. */
     damaged?: string;
@@ -32,6 +34,9 @@ export declare const MIRAB_RELEASE: string;
 /** The guest key this copy's stamp names (lib/release.json `guest_key`):
  *  GUEST_PUBLIC_KEY's fingerprint in a packaged mirab, undefined elsewhere. */
 export declare const GUEST_KEY_STAMPED: string | undefined;
+/** The oldest mirab-guest this copy takes from a `latest` pointer: the
+ *  newer of GUEST_FLOOR and its stamp's `guest_floor`. */
+export declare const GUEST_FLOOR_IN_FORCE: string;
 /** Why this copy's lib/release.json can't be trusted, if it can't. */
 export declare const VM_STAMP_DAMAGED: string | undefined;
 /** The mirab-vz shipped in a packaged mirab for macOS (scripts/package.sh:
@@ -80,6 +85,10 @@ export type VmFileEntry = GuestFileEntry;
 export type VmManifest = GuestManifest;
 export declare class VmImageError extends Error {
 }
+/** The image this mirab was asked for, or the newest one for its guest
+ *  protocol, needs a newer mirab: updating mirab is the fix, not a retry. */
+export declare class VmImageIncompatible extends VmImageError {
+}
 /** What the next tier hint says when no image could be fetched. */
 export declare const VM_IMAGE_FALLBACK_HINT = "connect and retry, build the image yourself (docs/VM.md), or use --isolation container|host";
 /** What an image is checked with; tests name their own. */
@@ -91,6 +100,8 @@ export interface ReleaseTrust {
     /** Default: why this copy's stamp is damaged (VM_STAMP_DAMAGED); null:
      *  not damaged. A damaged stamp refuses every image. */
     stampDamaged?: string | null;
+    /** The oldest version taken from a pointer. Default: GUEST_FLOOR_IN_FORCE. */
+    floor?: string;
 }
 /** The mirab-guest version installed in <config dir>/vm, if any. */
 export declare function installedGuestVersion(configDir: string): string | undefined;
@@ -99,6 +110,31 @@ export declare function installedGuestVersion(configDir: string): string | undef
 export declare function releaseImageInstalled(configDir: string, platform?: "darwin-arm64" | "darwin-x64" | "linux-x64" | undefined, o?: {
     version?: string;
 } & ReleaseTrust): boolean;
+/** What `prepare` would fetch, without fetching the files: the control
+ *  protocol's `image_info`. */
+export interface GuestImageInfo {
+    /** The version `prepare` would install (the named one, or `latest`'s). */
+    version: string;
+    /** This mirab can run it. */
+    compatible: boolean;
+    /** Why not, or why `prepare` would keep the installed image instead. */
+    detail?: string;
+    /** Compressed bytes to download, and bytes on disk once unpacked, for
+     *  this machine's platform (without a mirab-vz this copy ships itself). */
+    downloadBytes: number;
+    diskBytes: number;
+    /** The version installed now, if any; `current`: it is this one. */
+    installed?: string;
+    current: boolean;
+}
+/** Resolve the version `prepare` would install and read its signed manifest
+ *  (no image file is fetched). Throws VmImageError as `prepare` would. */
+export declare function guestImageInfo(o: {
+    configDir: string;
+    version?: string;
+    platform?: VmPlatform;
+    base?: string;
+} & ReleaseTrust): Promise<GuestImageInfo>;
 /** `bun run vm:image` (or another hand build) owns <config dir>/vm: never overwrite it. */
 export declare const localImageInstalled: (configDir: string) => boolean;
 export interface EnsureOptions extends ReleaseTrust {

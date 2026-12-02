@@ -1,36 +1,44 @@
 # mirab-guest, the guest image, as a rolling release (APS 29 as amended by
 # Sami on 2 Dec, addiscorp/aps#29): every run builds every VM platform's image
-# from this commit, publishes it as a new version, and moves `latest`. No
-# canary or stable for the image; mirab itself keeps semver (release.yml,
-# promote.yml, APS 9).
+# from main, publishes it as a new version, boots it, and only then moves the
+# pointers. No canary or stable for the image; mirab itself keeps semver
+# (release.yml, promote.yml, APS 9).
 #
 # Runs on a merge to main that changes what the image is built from, after
-# the daily update check (09:00 UTC, 02:00 MST: fresh Ubuntu packages even
-# when no pin moved), and by hand.
+# the daily update check succeeds on main (09:00 UTC, 02:00 MST: fresh Ubuntu
+# packages even when no pin moved), and by hand. Only main publishes.
 #
 # R2 (mirab-releases, served at https://mirab-releases.addis.gg), under
 # mirab-guest/ (src/isolation/guest-image.ts):
-#   <version>/manifest.json           protocol, min_mirab, sha256 and size of every file
+#   <version>/manifest.json           protocol, min_mirab, published_at, the sha256 and
+#                                     size of every file and of components.json
 #   <version>/manifest.json.sig       base64 Ed25519 signature of manifest.json's bytes
 #   <version>/<platform>/<name>.gz    kernel, rootfs, vz helper (+ macOS guest agent)
 #   <version>/components.json         guest inventory plus each image's Ubuntu packages
-#   latest.json                       {"name":"mirab-guest","version":"<version>"}
+#   protocol-<N>/latest.json          the newest image for guest protocol N: what a
+#                                     mirab speaking N follows; a bump leaves it in place
+#   latest.json                       the newest image of all (for people and the site)
 # <version> is v<YYYY-MM-DD in MST>-<unix epoch seconds>, taken when publish
-# starts. Versions are immutable and stay; latest.json only moves forward.
+# starts. Versions are immutable and stay. A pointer moves only after the
+# boot job installed the version by name and ran the live VM tests on it,
+# and only forward: newer in time, and built from a descendant of the commit
+# the pointer named.
 #
 # Files travel between jobs through mirab-staging, as in release.yml
 # (scripts/r2.ts; <run id>/<part>/, each file checked against the sha256 its
 # build recorded).
 #
 # Keys: release-staging (STAGING_R2_*) for the build jobs; release (R2_*,
-# the STAGING_R2_* copies, and MIRAB_GUEST_SIGNING_KEY, the Ed25519 private
-# key) for publish only. The signing key is given to the one step that signs,
-# and the signature is checked with the public key in mirab's source before
-# anything is uploaded.
+# the STAGING_R2_* copies, and MIRAB_GUEST_SIGNING_KEY) for publish and
+# latest, each key given only to the steps that use it. The signing key is
+# given to the one step that signs, and the signature is checked with the
+# public key in mirab's source before anything is uploaded. Every job that
+# holds a key runs the Bun guest-agent/components.json pins, downloaded and
+# checked by sha256 (scripts/pinned-bun.sh), never one already on the runner.
 #
 # Runners: our hardware, the ci-release group (APS 11 as amended): images
 # build on host-linux-x64 and in Colima on host-macos-arm64; the vz helper on
-# each Mac.
+# each Mac; the boot job where KVM is (as ci.yml's vm-linux).
 name: Guest image (mirab-guest)
 
 on:
@@ -47,9 +55,11 @@ on:
       - 'src/isolation/guest-protocol.json'
       - 'src/isolation/session.ts'
       - '.github/workflows/guest.yml'
+  # After the daily update check, when it succeeded on main.
   workflow_run:
     workflows: ['Check guest updates (daily)']
     types: [completed]
+    branches: [main]
   workflow_dispatch: {}
 
 permissions:
@@ -68,6 +78,9 @@ env:
 jobs:
   resolve:
     name: Resolve the build
+    # Only from main (a dispatch elsewhere builds nothing), and after the
+    # daily check only when it succeeded.
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
     runs-on: host-linux-x64
     outputs:
       bun_version: ${{ steps.resolve.outputs.bun_version }}
@@ -101,10 +114,15 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: ${{ needs.resolve.outputs.bun_version }}
-      - run: bun install --frozen-lockfile --ignore-scripts
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners)
+      # or the Actions cache, in a job that holds keys.
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
       # A Mac host runner builds Linux images in Colima's Linux VM. Colima is
       # off by default on [simien] (its RAM runs a local model): start it if
       # it isn't running, and stop it at the end only if this job started it.
@@ -119,7 +137,8 @@ jobs:
             echo "started=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Build
-        run: bun scripts/vm-release.ts build ${{ matrix.arch }} out
+        run: |
+          "$BUN" scripts/vm-release.ts build ${{ matrix.arch }} out
       # The image's Ubuntu packages and versions (build-vm-guest.sh wrote
       # them), for the version's components.json.
       - name: Installed packages
@@ -141,8 +160,8 @@ jobs:
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          bun scripts/r2.ts stage out "${STAGING}/vm-${{ matrix.arch }}/"
-          bun scripts/r2.ts stage dpkg "${STAGING}/dpkg-${{ matrix.arch }}/"
+          "$BUN" scripts/r2.ts stage out "${STAGING}/vm-${{ matrix.arch }}/"
+          "$BUN" scripts/r2.ts stage dpkg "${STAGING}/dpkg-${{ matrix.arch }}/"
       - name: Stop Colima
         if: always() && steps.colima.outputs.started == 'true'
         run: colima stop
@@ -165,9 +184,13 @@ jobs:
     environment: release-staging # the mirab-staging key, for the staging step only
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: ${{ needs.resolve.outputs.bun_version }}
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners)
+      # or the Actions cache, in a job that holds keys.
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
       - run: scripts/build-vz-helper.sh "out/${{ matrix.platform }}/mirab-vz"
       - run: gzip -n -9 "out/${{ matrix.platform }}/mirab-vz"
       # macOS guests (Apple silicon only) run this guest agent;
@@ -186,26 +209,38 @@ jobs:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
           STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
-        run: bun scripts/r2.ts stage out "${STAGING}/vz-${{ matrix.platform }}/"
+        run: |
+          "$BUN" scripts/r2.ts stage out "${STAGING}/vz-${{ matrix.platform }}/"
 
   publish:
-    name: Publish mirab-guest
+    name: Publish mirab-guest (the version, not latest)
     needs: [resolve, images, vz]
+    # Only main publishes: a rerun or a dispatch on another ref never does.
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: host-linux-x64
     environment: release
-    env:
-      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: auto
+    outputs:
+      version: ${{ steps.layout.outputs.version }}
+      protocol: ${{ steps.layout.outputs.protocol }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: ${{ needs.resolve.outputs.bun_version }}
-      - run: bun install --frozen-lockfile --ignore-scripts
+          fetch-depth: 0
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners)
+      # or the Actions cache, in a job that holds keys.
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
       - name: Keys are present
         env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
           SIGNING_KEY: ${{ secrets.MIRAB_GUEST_SIGNING_KEY }}
         run: |
           if [ -z "${R2_ENDPOINT:-}" ] || [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
@@ -226,13 +261,13 @@ jobs:
         run: |
           set -euo pipefail
           for part in vm-x64 vm-arm64 dpkg-x64 dpkg-arm64 vz-darwin-x64 vz-darwin-arm64; do
-            bun scripts/r2.ts fetch "${STAGING}/${part}/" "artifacts/${part}"
+            "$BUN" scripts/r2.ts fetch "${STAGING}/${part}/" "artifacts/${part}"
           done
       - name: Version, layout and manifest
         id: layout
         run: |
           set -euo pipefail
-          V="$(bun scripts/vm-release.ts version)"
+          V="$("$BUN" scripts/vm-release.ts version)"
           out="guest/${V}"
           mkdir -p "$out"
           for a in artifacts/vm-x64 artifacts/vm-arm64 artifacts/vz-darwin-x64 artifacts/vz-darwin-arm64; do
@@ -241,37 +276,47 @@ jobs:
           rm -f "$out"/files.json
           # The inventory (checked against the Dockerfile and each tool's
           # lockfile), plus every Ubuntu package each image has installed.
-          bun scripts/guest-components.ts --publish "$out/components.json" \
+          "$BUN" scripts/guest-components.ts --publish "$out/components.json" \
             --dpkg x64=artifacts/dpkg-x64/dpkg-x64.tsv \
             --dpkg arm64=artifacts/dpkg-arm64/dpkg-arm64.tsv
-          bun scripts/vm-release.ts manifest "$out" "$V" > /dev/null
+          "$BUN" scripts/vm-release.ts manifest "$out" "$V" > /dev/null
           cat "$out/manifest.json"
           echo "version=${V}" >> "$GITHUB_OUTPUT"
+          echo "protocol=$(python3 -c "import json; print(json.load(open('$out/manifest.json'))['protocol'])")" >> "$GITHUB_OUTPUT"
       # The only step that sees the private key. It signs, then checks the
       # signature with the public key in mirab's source (the key every mirab
       # will check it with): a secret that isn't its pair stops it here.
       - name: Sign the manifest
         env:
           MIRAB_GUEST_SIGNING_KEY: ${{ secrets.MIRAB_GUEST_SIGNING_KEY }}
-        run: bun scripts/vm-release.ts sign "guest/${{ steps.layout.outputs.version }}/manifest.json"
-      - name: The version is new, and latest moves forward
+        run: |
+          "$BUN" scripts/vm-release.ts sign "guest/${{ steps.layout.outputs.version }}/manifest.json"
+      - name: The version is new
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           set -euo pipefail
           V="${{ steps.layout.outputs.version }}"
-          if aws s3 ls "s3://${R2_BUCKET_RELEASES}/mirab-guest/${V}/" --endpoint-url="${R2_ENDPOINT}" | grep -q .; then
+          # head-object: 404 is "not published"; any other failure stops here.
+          if aws s3api head-object --bucket "${R2_BUCKET_RELEASES}" --key "mirab-guest/${V}/manifest.json" \
+            --endpoint-url="${R2_ENDPOINT}" > head.json 2> head.err; then
             echo "::error::mirab-guest/${V}/ is already published; versions are immutable"
             exit 1
-          fi
-          if aws s3 cp "s3://${R2_BUCKET_RELEASES}/mirab-guest/latest.json" current-latest.json \
-            --endpoint-url="${R2_ENDPOINT}" 2> current-latest.err; then
-            bun scripts/vm-release.ts check-latest current-latest.json "$V"
-          elif grep -qE '\(404\)|NoSuchKey|does not exist' current-latest.err; then
-            echo "no mirab-guest is published yet"
+          elif grep -qE '\(404\)|Not Found|NoSuchKey' head.err; then
+            echo "mirab-guest/${V}/ is new"
           else
-            cat current-latest.err >&2
+            cat head.err >&2
             exit 1
           fi
       - name: Upload the version
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           set -euo pipefail
           V="${{ steps.layout.outputs.version }}"
@@ -294,7 +339,7 @@ jobs:
             cmp "served/$f" "guest/${V}/$f"
           done
           # What mirab checks, on the served bytes.
-          bun scripts/vm-release.ts verify served/manifest.json
+          "$BUN" scripts/vm-release.ts verify served/manifest.json
           # curl, like mirab itself (Cloudflare turns away Python's default user agent).
           python3 -c "import json; m=json.load(open('served/manifest.json')); [print(e['file'], e['sha256']) for r in m['platforms'].values() for e in r.values()]" |
             while read -r file want; do
@@ -302,24 +347,6 @@ jobs:
               [ "$want" = "$got" ] || { echo "::error::$file served from R2 does not match manifest.json"; exit 1; }
             done
           echo "every mirab-guest ${V} file matches its signed manifest"
-      - name: Point latest.json at it
-        run: |
-          set -euo pipefail
-          V="${{ steps.layout.outputs.version }}"
-          printf '{"name":"mirab-guest","version":"%s"}\n' "$V" > latest.json
-          aws s3 cp latest.json "s3://${R2_BUCKET_RELEASES}/mirab-guest/latest.json" --endpoint-url="${R2_ENDPOINT}" \
-            --content-type "application/json; charset=utf-8" --cache-control "no-cache"
-          curl -fsSL "https://mirab-releases.addis.gg/mirab-guest/latest.json?v=${V}" -o served-latest.json
-          cmp served-latest.json latest.json
-      - name: Summary
-        run: |
-          V="${{ steps.layout.outputs.version }}"
-          {
-            echo "### mirab-guest ${V}"
-            echo "- https://mirab-releases.addis.gg/mirab-guest/${V}/manifest.json (signed: manifest.json.sig)"
-            echo "- latest.json points here"
-            echo "- trigger: ${{ github.event_name }} at ${GITHUB_SHA}"
-          } >> "$GITHUB_STEP_SUMMARY"
       # Only after everything above succeeded; a failed run keeps its staging
       # for "Re-run failed jobs" (stale prefixes expire by the bucket's rule).
       - name: Remove this run's staging
@@ -327,4 +354,125 @@ jobs:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
           STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
-        run: bun scripts/r2.ts clean "${STAGING}/"
+        run: |
+          "$BUN" scripts/r2.ts clean "${STAGING}/"
+
+  boot:
+    # The new version by name, from the public bucket, verified as any mirab
+    # verifies it (signature, then every file), booted by the live VM tests,
+    # before any pointer moves. No secrets: the published bytes are public.
+    name: Boot mirab-guest before latest moves
+    needs: [publish]
+    runs-on: ${{ vars.HOST_RUNNERS == 'true' && 'host-kvm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners)
+      # or the Actions cache, in a job that holds keys.
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
+      - name: KVM for the runner's user
+        if: runner.environment == 'github-hosted'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -w /dev/kvm
+      - name: Firecracker, pinned (scripts/firecracker.json)
+        run: |
+          set -euo pipefail
+          field() { "$BUN" -e "console.log((await Bun.file('scripts/firecracker.json').json())$1)"; }
+          version=$(field .version)
+          curl -fsSL -o "$RUNNER_TEMP/fc.tgz" "$(field .tarball)"
+          echo "$(field .sha256)  $RUNNER_TEMP/fc.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/fc.tgz" -C "$RUNNER_TEMP" "release-v$version-x86_64/firecracker-v$version-x86_64"
+          mkdir -p "$RUNNER_TEMP/bin"
+          mv "$RUNNER_TEMP/release-v$version-x86_64/firecracker-v$version-x86_64" "$RUNNER_TEMP/bin/firecracker"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Install it by name, as mirab does
+        run: |
+          "$BUN" scripts/vm-release.ts install "${{ needs.publish.outputs.version }}" --config-dir "$RUNNER_TEMP/mirab"
+      - name: The live VM tests on it
+        env:
+          TEST_VM_CONFIG_DIR: ${{ runner.temp }}/mirab
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp
+          export TMPDIR="$PWD/.tmp"
+          "$BUN" test $(git ls-files 'src/*.e2e.test.ts') --timeout 300000
+
+  latest:
+    # Only now: the protocol's pointer (what a mirab follows) and latest.json,
+    # each only forward in time and in history.
+    name: Move latest to it
+    needs: [publish, boot]
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: host-linux-x64
+    environment: release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners)
+      # or the Actions cache, in a job that holds keys.
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
+      - name: Each pointer moves forward, to a descendant of what it names
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          set -euo pipefail
+          V="${{ needs.publish.outputs.version }}"
+          base="https://mirab-releases.addis.gg/mirab-guest"
+          for pointer in "protocol-${{ needs.publish.outputs.protocol }}/latest.json" latest.json; do
+            rm -f current.json current-manifest.json current-manifest.json.sig
+            if aws s3 cp "s3://${R2_BUCKET_RELEASES}/mirab-guest/${pointer}" current.json \
+              --endpoint-url="${R2_ENDPOINT}" 2> current.err; then
+              was="$(python3 -c "import json; print(json.load(open('current.json'))['version'])")"
+              curl -fsSL "$base/${was}/manifest.json" -o current-manifest.json
+              curl -fsSL "$base/${was}/manifest.json.sig" -o current-manifest.json.sig
+              "$BUN" scripts/vm-release.ts check-latest current.json "$V" \
+                --manifest current-manifest.json --commit "$GITHUB_SHA"
+            elif grep -qE '\(404\)|NoSuchKey|does not exist' current.err; then
+              echo "${pointer}: none yet"
+            else
+              cat current.err >&2
+              exit 1
+            fi
+          done
+      - name: Point them at it
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          set -euo pipefail
+          V="${{ needs.publish.outputs.version }}"
+          printf '{"name":"mirab-guest","version":"%s"}\n' "$V" > latest.json
+          for pointer in "protocol-${{ needs.publish.outputs.protocol }}/latest.json" latest.json; do
+            aws s3 cp latest.json "s3://${R2_BUCKET_RELEASES}/mirab-guest/${pointer}" --endpoint-url="${R2_ENDPOINT}" \
+              --content-type "application/json; charset=utf-8" --cache-control "no-cache"
+            curl -fsSL "https://mirab-releases.addis.gg/mirab-guest/${pointer}?v=${V}" -o served-latest.json
+            cmp served-latest.json latest.json
+          done
+          {
+            echo "### mirab-guest ${V}"
+            echo "- https://mirab-releases.addis.gg/mirab-guest/${V}/manifest.json (signed: manifest.json.sig)"
+            echo "- booted by the live VM tests; protocol-${{ needs.publish.outputs.protocol }}/latest.json and latest.json point here"
+            echo "- trigger: ${{ github.event_name }} at ${GITHUB_SHA}"
+          } >> "$GITHUB_STEP_SUMMARY"

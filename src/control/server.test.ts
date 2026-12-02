@@ -6,6 +6,8 @@ import { PassThrough } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 import {
   latestJson,
+  POINTER,
+  setLatest,
   publishGuest,
   throwawayKey,
   versionAt,
@@ -150,7 +152,8 @@ async function publish(dir: string, corrupt = false) {
   serving = new Map()
   abandoned = []
   manifestGate = undefined
-  bucket = new Map([...files, ['latest.json', latestJson(VERSION)]])
+  bucket = new Map(files)
+  setLatest(bucket, VERSION)
 }
 
 /** A machine whose backend is ready, fetching from `from`. */
@@ -337,7 +340,7 @@ describe('mirab control', () => {
       )
       expect(resultOf(again, 2)).toMatchObject({ available: true })
       expect(again.filter((f) => f.event)).toEqual([])
-      expect(bucketRequests).toEqual(['latest.json'])
+      expect(bucketRequests).toEqual([POINTER])
 
       // Installed and offline: the same answer, and a line saying it kept
       // the installed image.
@@ -675,6 +678,59 @@ describe('mirab control', () => {
         }
         expect(readdirSync(vmImagePaths(config).dir)).toEqual([])
       }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('image_info says what prepare would fetch; prepare takes a version, and says image_incompatible for one this mirab cannot run', async () => {
+    await mkdir(resolve('.tmp'), { recursive: true })
+    const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
+    try {
+      await publish(join(root, 'bucket'))
+      const NEWER = versionAt(1_796_311_974)
+      for (const [k, v] of await publishGuest(join(root, 'newer'), {
+        version: NEWER,
+        key,
+        contents: { [platform]: contents },
+        edit: (m) => void (m.min_mirab = '99.0.0'),
+      }))
+        bucket.set(k, v)
+      const config = join(root, 'config')
+      bucketRequests = []
+      const out = await talk(
+        [
+          hello,
+          { id: 2, op: 'image_info', params: {} },
+          { id: 3, op: 'prepare', params: { version: NEWER } },
+          { id: 4, op: 'prepare', params: { version: VERSION } },
+        ],
+        config,
+        machine(base),
+      )
+      // The answers are what the protocol says (checked before any matcher).
+      for (const id of [2, 3, 4]) {
+        const parsed = operations[
+          id === 2 ? 'image_info' : 'prepare'
+        ].result.safeParse(resultOf(out, id))
+        expect(parsed.error?.message).toBeUndefined()
+      }
+      expect(resultOf(out, 2)).toMatchObject({
+        version: VERSION,
+        compatible: true,
+        current: false,
+        download_bytes: expect.any(Number),
+        disk_bytes: Object.values(contents).reduce((n, b) => n + b.length, 0),
+      })
+      expect(resultOf(out, 3)).toMatchObject({
+        available: false,
+        reason: 'image_incompatible',
+        detail: expect.stringMatching(/needs mirab 99\.0\.0 or newer/),
+      })
+      expect(resultOf(out, 4)).toMatchObject({ available: true })
+      expect(
+        JSON.parse(await readFile(vmImagePaths(config).record, 'utf8')).version,
+      ).toBe(VERSION)
     } finally {
       await rm(root, { recursive: true, force: true })
     }

@@ -48,13 +48,17 @@ import { createGunzip } from 'node:zlib'
 import { z } from 'zod'
 import pkg from '../../package.json'
 import {
+  GUEST_FLOOR,
   GUEST_PUBLIC_KEY,
+  GUEST_STALE_DAYS,
   guestLatestSchema,
   guestManifestSchema,
   guestVersionEpoch,
   guestVersionSchema,
   incompatibility,
   keyFingerprint,
+  newerGuestVersion,
+  protocolLatestPath,
   verifyGuestSignature,
   type GuestFileEntry,
   type GuestManifest,
@@ -76,6 +80,8 @@ export interface ReleaseStamp {
   /** `guest_key`: the fingerprint of the mirab-guest key it was packaged
    *  with (GUEST_PUBLIC_KEY's, or the stamp is damaged). */
   guestKey?: string
+  /** `guest_floor`: the mirab-guest `latest` when it was packaged. */
+  guestFloor?: string
   /** Why the stamp can't be trusted: it exists but can't be read or parsed,
    *  or names a guest key this source doesn't hold. Every image is refused. */
   damaged?: string
@@ -89,6 +95,9 @@ const stampSchema = z.object({
     .string()
     .regex(/^[0-9a-f]{64}$/)
     .optional(),
+  /** The verified `latest` when it was packaged: no older image is taken
+   *  from a pointer. */
+  guest_floor: guestVersionSchema.optional(),
 })
 
 /** Read `<lib>/release.json`, the stamp scripts/package.sh writes. Only a
@@ -129,6 +138,7 @@ export function readStamp(
     packaged: true,
     release: parsed.version,
     ...(parsed.guest_key ? { guestKey: parsed.guest_key } : {}),
+    ...(parsed.guest_floor ? { guestFloor: parsed.guest_floor } : {}),
     bundledVz: executable(join(lib, '..', 'libexec', 'mirab-vz')),
   }
 }
@@ -168,6 +178,12 @@ export const MIRAB_RELEASE: string = STAMP.release ?? pkg.version
 /** The guest key this copy's stamp names (lib/release.json `guest_key`):
  *  GUEST_PUBLIC_KEY's fingerprint in a packaged mirab, undefined elsewhere. */
 export const GUEST_KEY_STAMPED: string | undefined = STAMP.guestKey
+
+/** The oldest mirab-guest this copy takes from a `latest` pointer: the
+ *  newer of GUEST_FLOOR and its stamp's `guest_floor`. */
+export const GUEST_FLOOR_IN_FORCE: string = STAMP.guestFloor
+  ? newerGuestVersion(GUEST_FLOOR, STAMP.guestFloor)
+  : GUEST_FLOOR
 
 /** Why this copy's lib/release.json can't be trusted, if it can't. */
 export const VM_STAMP_DAMAGED: string | undefined = STAMP.damaged
@@ -252,6 +268,9 @@ const recordSchema = z.object({
 type ImageRecord = z.infer<typeof recordSchema>
 
 export class VmImageError extends Error {}
+/** The image this mirab was asked for, or the newest one for its guest
+ *  protocol, needs a newer mirab: updating mirab is the fix, not a retry. */
+export class VmImageIncompatible extends VmImageError {}
 
 /** What the next tier hint says when no image could be fetched. */
 export const VM_IMAGE_FALLBACK_HINT =
@@ -296,8 +315,11 @@ export interface ReleaseTrust {
   /** Default: why this copy's stamp is damaged (VM_STAMP_DAMAGED); null:
    *  not damaged. A damaged stamp refuses every image. */
   stampDamaged?: string | null
+  /** The oldest version taken from a pointer. Default: GUEST_FLOOR_IN_FORCE. */
+  floor?: string
 }
 const trustOf = (o: ReleaseTrust) => ({
+  floor: o.floor ?? GUEST_FLOOR_IN_FORCE,
   publicKey: o.publicKey ?? GUEST_PUBLIC_KEY,
   bundled: o.bundledVz === undefined ? bundledVz() : (o.bundledVz ?? undefined),
   damaged:
@@ -311,7 +333,7 @@ const trustOf = (o: ReleaseTrust) => ({
 function installedImage(
   configDir: string,
   platform: VmPlatform | undefined,
-  trust: ReturnType<typeof trustOf>,
+  trust: Pick<ReturnType<typeof trustOf>, 'publicKey' | 'bundled' | 'damaged'>,
   version?: string,
 ): ImageRecord | undefined {
   const record = readRecord(configDir)
@@ -347,6 +369,88 @@ export function releaseImageInstalled(
   o: { version?: string } & ReleaseTrust = {},
 ): boolean {
   return !!installedImage(configDir, platform, trustOf(o), o.version)
+}
+
+/** What `prepare` would fetch, without fetching the files: the control
+ *  protocol's `image_info`. */
+export interface GuestImageInfo {
+  /** The version `prepare` would install (the named one, or `latest`'s). */
+  version: string
+  /** This mirab can run it. */
+  compatible: boolean
+  /** Why not, or why `prepare` would keep the installed image instead. */
+  detail?: string
+  /** Compressed bytes to download, and bytes on disk once unpacked, for
+   *  this machine's platform (without a mirab-vz this copy ships itself). */
+  downloadBytes: number
+  diskBytes: number
+  /** The version installed now, if any; `current`: it is this one. */
+  installed?: string
+  current: boolean
+}
+
+/** Resolve the version `prepare` would install and read its signed manifest
+ *  (no image file is fetched). Throws VmImageError as `prepare` would. */
+export async function guestImageInfo(
+  o: {
+    configDir: string
+    version?: string
+    platform?: VmPlatform
+    base?: string
+  } & ReleaseTrust,
+): Promise<GuestImageInfo> {
+  const platform = o.platform ?? vmPlatform()
+  if (!platform)
+    throw new VmImageError(
+      `no VM image is published for ${process.platform}-${process.arch}`,
+    )
+  if (o.version !== undefined && guestVersionEpoch(o.version) === undefined)
+    throw new VmImageError(`${o.version} is not a mirab-guest version`)
+  const trust = trustOf(o)
+  const installed = installedGuestVersion(o.configDir)
+  const logs: string[] = []
+  const resolveOnce = (version: string | undefined) =>
+    resolveGuest(
+      {
+        configDir: o.configDir,
+        version,
+        platform,
+        ...trust,
+        base: o.base ?? GUEST_RELEASES,
+        log: (l) => logs.push(l),
+      },
+      AbortSignal.timeout(60_000),
+    )
+  let r: Resolution
+  try {
+    r = await resolveOnce(o.version)
+  } catch (e) {
+    if (!(e instanceof VmImageIncompatible)) throw e
+    return {
+      version: o.version ?? '',
+      compatible: false,
+      detail: e.message,
+      downloadBytes: 0,
+      diskBytes: 0,
+      ...(installed ? { installed } : {}),
+      current: false,
+    }
+  }
+  // Kept or current: describe the installed image, by name.
+  const keptWhy = r.kind === 'keep' ? r.why : undefined
+  if (r.kind !== 'manifest') r = await resolveOnce(installed)
+  if (r.kind !== 'manifest')
+    throw new VmImageError('the installed mirab-guest could not be described')
+  const roles = fetchedRoles(platform, trust.bundled).filter((x) => r.files[x])
+  return {
+    version: r.version,
+    compatible: true,
+    ...(keptWhy ? { detail: keptWhy } : {}),
+    downloadBytes: roles.reduce((n, x) => n + r.files[x]!.size, 0),
+    diskBytes: roles.reduce((n, x) => n + r.files[x]!.unpacked.size, 0),
+    ...(installed ? { installed } : {}),
+    current: installed === r.version,
+  }
 }
 
 /** `bun run vm:image` (or another hand build) owns <config dir>/vm: never overwrite it. */
@@ -698,6 +802,7 @@ interface DownloadOptions {
   publicKey: string
   bundled: string | undefined
   damaged: string | undefined
+  floor: string
   base: string
   idleMs: number
   log: (line: string) => void
@@ -781,12 +886,12 @@ function idle(ms: number, outer: AbortSignal, onBytes: () => void) {
 /** GET `url` as bytes; undefined on a 404. Network trouble is `offline`. */
 async function getBytes(
   url: string,
-  watchdog: ReturnType<typeof idle>,
+  signal: AbortSignal | undefined,
   offline: (why: string) => VmImageError,
 ): Promise<Buffer | undefined> {
   let res: Response
   try {
-    res = await fetch(url, { signal: watchdog.signal })
+    res = await fetch(url, { signal })
   } catch (e) {
     throw offline((e as Error).message)
   }
@@ -802,11 +907,45 @@ async function getBytes(
   }
 }
 
-async function fetchAndInstall(
-  o: DownloadOptions,
-  paths: ReturnType<typeof vmImagePaths>,
-  watchdog: ReturnType<typeof idle>,
-): Promise<EnsureResult> {
+interface ResolveOptions {
+  configDir: string
+  version: string | undefined
+  platform: VmPlatform
+  publicKey: string
+  bundled: string | undefined
+  damaged: string | undefined
+  floor: string
+  base: string
+  log: (line: string) => void
+}
+
+/** What resolving a version came to: keep the installed image (and why), it
+ *  is already the one, or this signed, verified manifest. */
+type Resolution =
+  | { kind: 'keep'; why: string }
+  | { kind: 'current' }
+  | {
+      kind: 'manifest'
+      version: string
+      url: string
+      manifest: VmManifest
+      manifestSha: string
+      files: Partial<Record<VmRole, VmFileEntry>>
+    }
+
+/**
+ * Which image to install: the named version, or the one this mirab's guest
+ * protocol's `latest` points at (protocol-<N>/latest.json, so an older mirab
+ * still finds the newest image it can run). A pointer is only a hint: it is
+ * refused below this mirab's floor or below the version the install record
+ * names, and its manifest must be signed by this mirab's key, name that
+ * version, and be one this mirab can run. With an image installed, anything
+ * short of a better image keeps it (`keep`, with the reason).
+ */
+async function resolveGuest(
+  o: ResolveOptions,
+  signal: AbortSignal | undefined,
+): Promise<Resolution> {
   const { platform, publicKey, bundled, base, log } = o
   if (o.damaged)
     throw new VmImageError(
@@ -817,23 +956,25 @@ async function fetchAndInstall(
     bundled,
     damaged: o.damaged,
   })
-  const keep = (why: string): EnsureResult => {
-    log(`${why}; keeping the installed mirab-guest ${installed!.version}`)
-    return 'installed'
-  }
+  // The downgrade floor is what the record says was installed, intact or
+  // not: a missing file must not open the door to an older image.
+  const recorded = installedGuestVersion(o.configDir)
+  const keep = (why: string): Resolution => ({ kind: 'keep', why })
   const offline = (url: string) => (why: string) =>
     new VmImageError(
       `could not fetch the VM image (mirab-guest ${o.version ?? 'latest'}, ${platform}) from ${url}: ${why}; ${VM_IMAGE_FALLBACK_HINT}`,
     )
 
-  // Which version: the one named, or the one `latest` points at.
   let version = o.version
   if (!version) {
-    const url = `${base}/latest.json`
+    const url = `${base}/${protocolLatestPath(GUEST_PROTOCOL)}`
     let latest: string
     try {
-      const raw = await getBytes(url, watchdog, offline(url))
-      if (!raw) throw offline(url)('HTTP 404, no mirab-guest is published')
+      const raw = await getBytes(url, signal, offline(url))
+      if (!raw)
+        throw offline(url)(
+          `HTTP 404, no mirab-guest is published for guest protocol ${GUEST_PROTOCOL}`,
+        )
       const parsed = guestLatestSchema.safeParse(
         (() => {
           try {
@@ -849,28 +990,32 @@ async function fetchAndInstall(
         )
       latest = parsed.data.version
     } catch (e) {
-      if (installed && e instanceof VmImageError && !watchdog.signal.aborted)
+      if (installed && e instanceof VmImageError && !signal?.aborted)
         return keep(`could not check for a newer VM image (${e.message})`)
       throw e
     }
-    if (installed) {
-      if (latest === installed.version) return 'installed'
-      // `latest` older than what is installed: never on its own say-so.
-      if (guestVersionEpoch(latest)! < guestVersionEpoch(installed.version)!)
-        return keep(
-          `refusing to downgrade the VM image: latest is mirab-guest ${latest}, older than the installed ${installed.version} (name that version to roll back on purpose)`,
-        )
+    const epoch = guestVersionEpoch(latest)!
+    if (epoch < guestVersionEpoch(o.floor)!) {
+      const why = `refusing latest mirab-guest ${latest}: it is older than this mirab's floor ${o.floor} (name a version to install an older one on purpose)`
+      if (installed) return keep(why)
+      throw new VmImageError(why)
     }
+    if (recorded && epoch < guestVersionEpoch(recorded)!) {
+      const why = `refusing to downgrade the VM image: latest is mirab-guest ${latest}, older than the installed ${recorded} (name that version to roll back on purpose)`
+      if (installed) return keep(why)
+      throw new VmImageError(why)
+    }
+    if (installed && latest === installed.version) return { kind: 'current' }
     version = latest
   }
 
   // The manifest and its signature; the signature is checked before a single
   // field of the manifest is read.
   const url = `${base}/${version}/manifest.json`
-  const raw = await getBytes(url, watchdog, offline(url))
+  const raw = await getBytes(url, signal, offline(url))
   if (!raw)
     throw offline(url)(`HTTP 404, mirab-guest ${version} is not published`)
-  const sigText = await getBytes(`${url}.sig`, watchdog, offline(`${url}.sig`))
+  const sigText = await getBytes(`${url}.sig`, signal, offline(`${url}.sig`))
   if (!sigText)
     throw new VmImageError(
       `refusing the VM image manifest ${url}: it has no signature (${url}.sig)`,
@@ -896,9 +1041,16 @@ async function fetchAndInstall(
   if (why) {
     if (installed && !o.version)
       return keep(`this mirab can't run mirab-guest ${version}: ${why}`)
-    throw new VmImageError(
+    throw new VmImageIncompatible(
       `refusing the VM image manifest ${url}: ${why}; update mirab${o.version ? '' : ', or name a mirab-guest version it can run'}`,
     )
+  }
+  if (!o.version) {
+    const days = (Date.now() - Date.parse(manifest.published_at)) / 86_400_000
+    if (days > GUEST_STALE_DAYS)
+      log(
+        `latest mirab-guest ${version} was published ${Math.floor(days)} days ago: it may be frozen (images are rebuilt daily)`,
+      )
   }
   const files = manifest.platforms[platform] as
     Partial<Record<VmRole, VmFileEntry>> | undefined
@@ -906,6 +1058,24 @@ async function fetchAndInstall(
     throw new VmImageError(
       `the VM image manifest ${url} has no complete ${platform} image`,
     )
+  return { kind: 'manifest', version, url, manifest, manifestSha, files }
+}
+
+async function fetchAndInstall(
+  o: DownloadOptions,
+  paths: ReturnType<typeof vmImagePaths>,
+  watchdog: ReturnType<typeof idle>,
+): Promise<EnsureResult> {
+  const { platform, publicKey, bundled, base, log } = o
+  const r = await resolveGuest(o, watchdog.signal)
+  if (r.kind === 'keep') {
+    log(
+      `${r.why}; keeping the installed mirab-guest ${installedGuestVersion(o.configDir)}`,
+    )
+    return 'installed'
+  }
+  if (r.kind === 'current') return 'installed'
+  const { version, manifest, manifestSha, files } = r
 
   // The manifest lists a vz helper for a mirab that ships none (a checkout,
   // the npm library); a mirab that ships its own never downloads it.
@@ -1058,7 +1228,14 @@ async function downloadFile(
       log(`  ${role}: ${mb(n)} / ${mb(want.size)} (${Math.min(pct, 100)}%)`)
     }
   })
-  const unpacked = hashing()
+  // Capped as it is written: a stream that unpacks to more than the manifest
+  // says is refused at its first extra byte, before it can fill the disk.
+  const unpacked = hashing((n) => {
+    if (n > want.unpacked.size)
+      throw new VmImageError(
+        `refusing ${url}: it unpacks to more than the manifest's ${want.unpacked.size} bytes`,
+      )
+  })
   try {
     await pipeline(
       Readable.fromWeb(res.body as never),

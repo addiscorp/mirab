@@ -306,3 +306,55 @@ read -r line"#
         } if file == "rootfs"
     ));
 }
+
+#[tokio::test]
+async fn prepare_version_sends_the_version_and_reads_image_incompatible() {
+    // The stand-in answers with the request line it got, escaped, as `detail`.
+    let script = format!(
+        r#"{HELLO}
+read -r line
+esc=$(printf '%s' "$line" | sed 's/\\/\\\\/g; s/"/\\"/g')
+printf '{{"id":2,"ok":true,"result":{{"available":false,"backend":"vz","reason":"image_incompatible","detail":"%s"}}}}\n' "$esc"
+read -r line"#
+    );
+    let client = timeout(
+        LIMIT,
+        Mirab::at(stand_in("prepare-version", &script)).connect(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let r = timeout(LIMIT, client.prepare_version("v2026-12-02-1796225574"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r.reason,
+        Some(mirab::PrepareResultReason::ImageIncompatible)
+    );
+    let sent: serde_json::Value = serde_json::from_str(r.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(sent["op"], "prepare");
+    assert_eq!(sent["params"]["version"], "v2026-12-02-1796225574");
+}
+
+#[tokio::test]
+async fn image_info_reads_sizes_before_any_download() {
+    let script = format!(
+        r#"{HELLO}
+read -r line
+printf '{{"id":2,"ok":true,"result":{{"version":"v2026-12-02-1796225574","compatible":true,"download_bytes":400,"disk_bytes":3000,"installed":"v2026-12-01-1796139174","current":false}}}}\n'
+read -r line"#
+    );
+    let client = timeout(LIMIT, Mirab::at(stand_in("image-info", &script)).connect())
+        .await
+        .unwrap()
+        .unwrap();
+    let i = timeout(LIMIT, client.image_info(None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(i.version, "v2026-12-02-1796225574");
+    assert!(i.compatible && !i.current);
+    assert_eq!((i.download_bytes, i.disk_bytes), (400, 3000));
+    assert_eq!(i.installed.as_deref(), Some("v2026-12-01-1796139174"));
+}

@@ -3,11 +3,19 @@ import { z } from 'zod';
  *  MIRAB_GUEST_SIGNING_KEY in the `release` environment), public half.
  *  Rotating it is a mirab release with the new key here. */
 export declare const GUEST_PUBLIC_KEY = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAWP06yH1Y7hBgdqWarqKpGq2J2RMrYG+d/4GlP4xTcks=\n-----END PUBLIC KEY-----\n";
-/** The oldest mirab a guest image built from this tree runs under. Raise it
- *  when an image needs something only a newer mirab knows (a new role, a
- *  manifest field mirab must act on). A protocol change is GUEST_PROTOCOL's
- *  job (session.ts), not this. */
-export declare const GUEST_MIN_MIRAB = "0.2.3";
+/** The oldest mirab an image speaking each guest protocol runs under. A
+ *  protocol's row never changes once an image with it is published: an image
+ *  that needs a newer mirab is a new protocol (GUEST_PROTOCOL, with a new
+ *  row), so the per-protocol `latest` an older mirab follows never leads to
+ *  an image it can't run. */
+export declare const MIN_MIRAB_BY_PROTOCOL: Readonly<Record<number, string>>;
+/** The oldest mirab-guest this source accepts from a `latest` pointer: raise
+ *  it to retire an image (a hole found in it). A version named on purpose
+ *  may still be older. The release stamps a newer floor, the verified
+ *  `latest` when it was packaged (lib/release.json `guest_floor`). */
+export declare const GUEST_FLOOR = "v2026-12-02-1796194800";
+/** How old `latest` may be before `prepare` says it looks frozen. */
+export declare const GUEST_STALE_DAYS = 14;
 /** This mirab's version for `min_mirab`: a canary counts as its base. */
 export declare const MIRAB_BASE_VERSION: string;
 /** `v<YYYY-MM-DD in MST>-<unix epoch seconds>`, e.g. `v2026-12-02-1796225574`. */
@@ -42,6 +50,11 @@ export declare const guestManifestSchema: z.ZodObject<{
     protocol: z.ZodNumber;
     min_mirab: z.ZodString;
     commit: z.ZodString;
+    published_at: z.ZodString;
+    components: z.ZodOptional<z.ZodObject<{
+        sha256: z.ZodString;
+        size: z.ZodNumber;
+    }, z.core.$strip>>;
     platforms: z.ZodObject<{
         'linux-x64': z.ZodOptional<z.ZodObject<{
             kernel: z.ZodObject<{
@@ -141,6 +154,11 @@ export declare function incompatibility(image: {
     protocol: number;
     min_mirab: string;
 }, protocol: number, mirab?: string): string | undefined;
+/** The pointer a mirab that speaks `protocol` follows: the newest image for
+ *  that protocol. A protocol bump leaves the old pointer on its last image. */
+export declare const protocolLatestPath: (protocol: number) => string;
+/** The newer of two mirab-guest versions (by epoch). */
+export declare const newerGuestVersion: (a: string, b: string) => string;
 /** sha256 of the key's DER (SubjectPublicKeyInfo): what lib/release.json
  *  stamps as `guest_key`. */
 export declare const keyFingerprint: (pem: string) => string;

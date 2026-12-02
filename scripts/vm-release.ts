@@ -20,8 +20,13 @@
 //                                                 with mirab's own verifier and key
 //   bun scripts/vm-release.ts verify <manifest.json> [--public-key <pem>]
 //                                                 that check alone
-//   bun scripts/vm-release.ts check-latest <latest.json> <version>
-//                                                 guest.yml: `latest` only moves forward
+//   bun scripts/vm-release.ts check-latest <latest.json> <version> [--manifest <m> --commit <sha>]
+//                                                 guest.yml: `latest` only moves forward, in
+//                                                 time and in history
+//   bun scripts/vm-release.ts install <version> --config-dir <dir>
+//                                                 guest.yml's boot job: install by name
+//   bun scripts/vm-release.ts floor [<base url>]   release.yml: the verified latest for this
+//                                                 guest protocol, stamped as guest_floor
 //
 // `bun run vm:image` (scripts/build-vm-image.ts) builds the guest with the
 // same recipe for a local install.
@@ -34,7 +39,7 @@ import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip } from 'node:zlib'
 import {
-  GUEST_MIN_MIRAB,
+  MIN_MIRAB_BY_PROTOCOL,
   GUEST_PUBLIC_KEY,
   guestLatestSchema,
   guestManifestJson,
@@ -42,11 +47,16 @@ import {
   guestVersion,
   guestVersionEpoch,
   keyFingerprint,
+  protocolLatestPath,
   verifyGuestSignature,
   type GuestFileEntry,
   type GuestManifest,
 } from '../src/isolation/guest-image'
-import { VM_PLATFORMS, type VmPlatform } from '../src/isolation/image'
+import {
+  GUEST_RELEASES,
+  VM_PLATFORMS,
+  type VmPlatform,
+} from '../src/isolation/image'
 import { GUEST_PROTOCOL } from '../src/isolation/session'
 
 const ROOT = resolve(import.meta.dir, '..')
@@ -155,6 +165,78 @@ export function checkLatestMoves(
     )
 }
 
+/** `latest` never moves to older contents: the current latest's manifest
+ *  (signature checked) names a commit that must be `commit` or an ancestor
+ *  of it. A rerun of an old run, or a build of another branch, stops here. */
+export async function checkLatestCommit(
+  current: { manifest: Buffer; signature: string },
+  commit: string,
+  isAncestor: (older: string, newer: string) => boolean = gitIsAncestor,
+  publicKeyPem: string = GUEST_PUBLIC_KEY,
+): Promise<void> {
+  if (
+    !(await verifyGuestSignature(
+      current.manifest,
+      current.signature,
+      publicKeyPem,
+    ))
+  )
+    throw new Error(
+      "the current latest's manifest does not verify; not moving latest",
+    )
+  const was = guestManifestSchema.parse(
+    JSON.parse(current.manifest.toString('utf8')),
+  )
+  if (was.commit !== commit && !isAncestor(was.commit, commit))
+    throw new Error(
+      `latest is ${was.version}, built from ${was.commit}, which is not an ancestor of ${commit}; latest never moves to older contents`,
+    )
+}
+
+/** The floor a release stamps (lib/release.json `guest_floor`): the version
+ *  this source's guest protocol pointer names at `base`, once its manifest's
+ *  signature verifies with `publicKeyPem` and names that version. Undefined
+ *  when nothing is published for the protocol yet. */
+export async function verifiedLatest(
+  base: string,
+  publicKeyPem: string = GUEST_PUBLIC_KEY,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string | undefined> {
+  const get = async (url: string) => {
+    const r = await fetchImpl(url)
+    if (r.status === 404) return undefined
+    if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`)
+    return Buffer.from(await r.arrayBuffer())
+  }
+  const pointer = await get(`${base}/${protocolLatestPath(GUEST_PROTOCOL)}`)
+  if (!pointer) return undefined
+  const version = guestLatestSchema.parse(
+    JSON.parse(pointer.toString('utf8')),
+  ).version
+  const manifest = await get(`${base}/${version}/manifest.json`)
+  const sig = await get(`${base}/${version}/manifest.json.sig`)
+  if (!manifest || !sig)
+    throw new Error(`mirab-guest ${version} has no manifest or signature`)
+  if (
+    !(await verifyGuestSignature(manifest, sig.toString('utf8'), publicKeyPem))
+  )
+    throw new Error(`mirab-guest ${version}'s manifest does not verify`)
+  if (
+    guestManifestSchema.parse(JSON.parse(manifest.toString('utf8'))).version !==
+    version
+  )
+    throw new Error(`mirab-guest ${version}'s manifest names another version`)
+  return version
+}
+
+function gitIsAncestor(older: string, newer: string): boolean {
+  return (
+    spawnSync('git', ['merge-base', '--is-ancestor', older, newer], {
+      cwd: ROOT,
+    }).status === 0
+  )
+}
+
 async function digest(path: string): Promise<GuestFileEntry> {
   const packed = createHash('sha256'),
     unpacked = createHash('sha256')
@@ -185,8 +267,9 @@ async function digest(path: string): Promise<GuestFileEntry> {
 }
 
 /** `<dir>/manifest.json` for every complete platform under `<dir>`, naming
- *  `version`, this tree's guest protocol and GUEST_MIN_MIRAB; refuses a
- *  partial platform. */
+ *  `version`, this tree's guest protocol and that protocol's minimum mirab
+ *  (MIN_MIRAB_BY_PROTOCOL), when it is published, and the sha256 of
+ *  `<dir>/components.json` when there is one; refuses a partial platform. */
 export async function writeVmManifest(
   dir: string,
   o: {
@@ -194,6 +277,7 @@ export async function writeVmManifest(
     commit?: string
     protocol?: number
     minMirab?: string
+    publishedAt?: string
     require?: VmPlatform[]
   },
 ): Promise<GuestManifest> {
@@ -212,11 +296,30 @@ export async function writeVmManifest(
       platforms[platform][role] = { ...(await digest(join(dir, file))), file }
     }
   }
+  const protocol = o.protocol ?? GUEST_PROTOCOL
+  const minMirab = o.minMirab ?? MIN_MIRAB_BY_PROTOCOL[protocol]
+  if (!minMirab)
+    throw new Error(
+      `guest protocol ${protocol} has no row in MIN_MIRAB_BY_PROTOCOL (src/isolation/guest-image.ts)`,
+    )
+  const componentsPath = join(dir, 'components.json')
+  const components = existsSync(componentsPath)
+    ? await readFile(componentsPath)
+    : undefined
   const manifest = guestManifestSchema.parse({
     name: 'mirab-guest',
     version: o.version,
-    protocol: o.protocol ?? GUEST_PROTOCOL,
-    min_mirab: o.minMirab ?? GUEST_MIN_MIRAB,
+    protocol,
+    min_mirab: minMirab,
+    published_at: o.publishedAt ?? new Date().toISOString(),
+    ...(components
+      ? {
+          components: {
+            sha256: createHash('sha256').update(components).digest('hex'),
+            size: components.length,
+          },
+        }
+      : {}),
     commit:
       o.commit ??
       spawnSync('git', ['rev-parse', 'HEAD'], {
@@ -275,11 +378,38 @@ if (import.meta.main) {
       console.log(
         `mirab-guest ${m.version}: the signature verifies with ${keyFingerprint(await publicKey())}`,
       )
-    } else if (command === 'check-latest' && a && b)
+    } else if (command === 'check-latest' && a && b) {
       checkLatestMoves(existsSync(a) ? await readFile(a, 'utf8') : undefined, b)
-    else
+      const current = flag('--manifest')
+      const commit = flag('--commit')
+      if (current && commit && existsSync(current))
+        await checkLatestCommit(
+          {
+            manifest: await readFile(current),
+            signature: await readFile(`${current}.sig`, 'utf8'),
+          },
+          commit,
+          gitIsAncestor,
+          await publicKey(),
+        )
+    } else if (command === 'floor') {
+      // release.yml's package job: prints the verified latest, or nothing.
+      const v = await verifiedLatest(a ?? GUEST_RELEASES, await publicKey())
+      if (v) console.log(v)
+    } else if (command === 'install' && a && flag('--config-dir')) {
+      // guest.yml's boot job: this version by name from the public bucket,
+      // verified as any mirab verifies it.
+      const { ensureVmImage } = await import('../src/isolation/image')
+      console.log(
+        await ensureVmImage({
+          configDir: resolve(flag('--config-dir')!),
+          version: a,
+          log: (l) => console.log(l),
+        }),
+      )
+    } else
       throw new Error(
-        'usage: vm-release.ts build <x64|arm64> <out> | version | manifest <dir> <version> | sign <manifest.json> [--public-key <pem>] | verify <manifest.json> [--public-key <pem>] | check-latest <latest.json> <version>',
+        'usage: vm-release.ts build <x64|arm64> <out> | version | manifest <dir> <version> | sign <manifest.json> [--public-key <pem>] | verify <manifest.json> [--public-key <pem>] | check-latest <latest.json> <version> [--manifest <current manifest.json> --commit <sha>] | install <version> --config-dir <dir> | floor [<base url>]',
       )
   } catch (e) {
     console.error(`vm-release: ${(e as Error).message}`)

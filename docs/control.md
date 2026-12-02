@@ -28,7 +28,7 @@ order. A frame with `event` is something mirab says unprompted.
 
 | Operations | |
 |---|---|
-| `hello`, `availability`, `prepare` | Protocol check; whether VMs can run here, with a typed reason; fetching the VM image ahead of the first VM (below) |
+| `hello`, `availability`, `image_info`, `prepare` | Protocol check; whether VMs can run here, with a typed reason; what the VM image is and its sizes; fetching it ahead of the first VM (below) |
 | `manifest` | The agent in a project, read in a VM, and what waits for approval |
 | `start`, `stop`, `sessions`, `send` | Agent sessions, as `mirab dev` runs them |
 | `requests`, `decide` | What the gateway holds, and a person's answer |
@@ -74,7 +74,19 @@ does (`not_configured`, or available with a hand-built image).
 Call it before the first `task`, so the download (about 400 MB, with Claude
 Code and Codex in the image) doesn't run inside the task's start, and
 whenever you want the newest image (at startup, say): an image that is
-already latest costs one small request (`latest.json`) and no events.
+already latest costs one small request (its protocol's `latest.json`) and no
+events. `{"op":"prepare","params":{"version":"v2026-12-02-1796225574"}}`
+installs that version instead: a pin, or a rollback (it may be older than
+the installed one). `reason` is `image_incompatible`, not
+`image_unavailable`, when the image asked for needs a newer mirab: update
+mirab rather than retry.
+
+`image_info` (`params`: optional `version`) says what `prepare` would
+install before anything is downloaded: it reads the pointer and the signed
+manifest (a few KB) and answers `version`, `compatible` (and `detail` when
+not, or when `prepare` would keep the installed image), `download_bytes`
+and `disk_bytes` for this machine, `installed` and `current`. A mirab
+without it answers `bad_request`.
 
 - **One download.** Every `prepare`, and every VM start (`task`, `start`,
   `mirab spawn --vm`), shares one download: in one `mirab control` process,

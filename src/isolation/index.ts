@@ -48,6 +48,7 @@ import {
   vmImagePaths,
   vmPlatform,
   VmImageError,
+  VmImageIncompatible,
   type VmImageProgress,
   type VmPlatform,
 } from './image'
@@ -192,6 +193,8 @@ export interface PreparedVm {
   host: HostConfig
   /** Why the published VM image could not be fetched; `vm` then falls to the next tier. */
   vmUnavailable?: string
+  /** The image asked for needs a newer mirab (VmImageIncompatible). */
+  vmIncompatible?: boolean
 }
 
 /**
@@ -245,7 +248,11 @@ export async function prepareVm(
     })
   } catch (e) {
     if (!(e instanceof VmImageError)) throw e
-    return { host, vmUnavailable: e.message }
+    return {
+      host,
+      vmUnavailable: e.message,
+      ...(e instanceof VmImageIncompatible ? { vmIncompatible: true } : {}),
+    }
   }
   // Load again after the download: without a bundled helper, the vz default looks in <config dir>/vm.
   const fresh = await loadHostConfig(configDir)

@@ -29,11 +29,23 @@ MCowBQYDK2VwAyEAWP06yH1Y7hBgdqWarqKpGq2J2RMrYG+d/4GlP4xTcks=
 -----END PUBLIC KEY-----
 `
 
-/** The oldest mirab a guest image built from this tree runs under. Raise it
- *  when an image needs something only a newer mirab knows (a new role, a
- *  manifest field mirab must act on). A protocol change is GUEST_PROTOCOL's
- *  job (session.ts), not this. */
-export const GUEST_MIN_MIRAB = '0.2.3'
+/** The oldest mirab an image speaking each guest protocol runs under. A
+ *  protocol's row never changes once an image with it is published: an image
+ *  that needs a newer mirab is a new protocol (GUEST_PROTOCOL, with a new
+ *  row), so the per-protocol `latest` an older mirab follows never leads to
+ *  an image it can't run. */
+export const MIN_MIRAB_BY_PROTOCOL: Readonly<Record<number, string>> = {
+  2: '0.2.3',
+}
+
+/** The oldest mirab-guest this source accepts from a `latest` pointer: raise
+ *  it to retire an image (a hole found in it). A version named on purpose
+ *  may still be older. The release stamps a newer floor, the verified
+ *  `latest` when it was packaged (lib/release.json `guest_floor`). */
+export const GUEST_FLOOR = 'v2026-12-02-1796194800'
+
+/** How old `latest` may be before `prepare` says it looks frozen. */
+export const GUEST_STALE_DAYS = 14
 
 /** This mirab's version for `min_mirab`: a canary counts as its base. */
 export const MIRAB_BASE_VERSION: string = pkg.version.replace(/-.*$/, '')
@@ -107,6 +119,10 @@ export const guestManifestSchema = z.object({
   /** The oldest mirab that runs it (GUEST_MIN_MIRAB when it was built). */
   min_mirab: semver,
   commit: z.string(),
+  /** When guest.yml published it (ISO 8601): how old `latest` is. */
+  published_at: z.string().datetime(),
+  /** components.json next to it, so what the site shows is signed too. */
+  components: z.object({ sha256: hex, size }).optional(),
   platforms: z.object({
     'linux-x64': z.object({ kernel: entry, rootfs: entry }).optional(),
     'darwin-x64': z
@@ -141,6 +157,15 @@ export function incompatibility(
     return `it needs mirab ${image.min_mirab} or newer, this is mirab ${mirab}`
   return undefined
 }
+
+/** The pointer a mirab that speaks `protocol` follows: the newest image for
+ *  that protocol. A protocol bump leaves the old pointer on its last image. */
+export const protocolLatestPath = (protocol: number) =>
+  `protocol-${protocol}/latest.json`
+
+/** The newer of two mirab-guest versions (by epoch). */
+export const newerGuestVersion = (a: string, b: string) =>
+  guestVersionEpoch(a)! >= guestVersionEpoch(b)! ? a : b
 
 const pemDer = (pem: string) =>
   Buffer.from(

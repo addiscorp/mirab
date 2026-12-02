@@ -8,6 +8,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import {
   latestJson,
+  POINTER,
+  setLatest,
   publishGuest,
   throwawayKey,
   versionAt,
@@ -80,7 +82,7 @@ async function publish(dir: string) {
     key,
     contents: { [platform]: contents },
   })
-  bucket.set('latest.json', latestJson(version))
+  setLatest(bucket, version)
 }
 
 const image = resolve(import.meta.dir, 'image.ts')

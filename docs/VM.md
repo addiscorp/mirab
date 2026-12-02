@@ -106,8 +106,11 @@ nothing collides):
 
 ```
 https://mirab-releases.addis.gg/mirab-guest/
-  latest.json                        {"name":"mirab-guest","version":"v2026-12-02-1796225574"}
-  <version>/manifest.json            name, version, protocol, min_mirab, commit, sha256 and size of every file
+  protocol-<N>/latest.json           {"name":"mirab-guest","version":"v2026-12-02-1796225574"}:
+                                     the newest image for guest protocol N (what a mirab follows)
+  latest.json                        the newest image of all (for people and the site)
+  <version>/manifest.json            name, version, protocol, min_mirab, commit, published_at,
+                                     sha256 and size of every file and of components.json
   <version>/manifest.json.sig        the manifest's Ed25519 signature
   <version>/<platform>/<name>.gz     one gzip per file
   <version>/components.json          guest-agent/components.json plus each image's Ubuntu packages
@@ -116,9 +119,18 @@ https://mirab-releases.addis.gg/mirab-guest/
 A version is `v<YYYY-MM-DD>-<unix epoch seconds>`: the date is the MST
 calendar date (fixed at UTC−7 all year, the daily run's zone) of that epoch,
 zero-padded, so versions sort by time as text. It is taken when the publish
-job starts. Versions are immutable (cached for a year) and stay published;
-`latest.json` is `no-cache` and only ever moves forward (`vm-release.ts
-check-latest`).
+job starts. Versions are immutable (cached for a year) and stay published.
+The pointers are `no-cache`, and move only after guest.yml's `boot` job
+installed the new version by name from the public bucket (as any mirab
+does) and ran the live VM tests on it; and only forward: newer in time, and
+built from a descendant of the commit the pointer named (`vm-release.ts
+check-latest --manifest --commit`). Only main publishes.
+
+A pointer per guest protocol means a protocol bump leaves the old protocol's
+pointer on its last image: a mirab released before the bump still installs
+the newest image it can run, fresh machine or not. `min_mirab` is fixed per
+protocol (`MIN_MIRAB_BY_PROTOCOL`); an image that needs a newer mirab is a
+new protocol, so a pointer never leads to an image its mirab can't run.
 
 ### The manifest is signed
 
@@ -138,8 +150,9 @@ stamps its fingerprint (sha256 of the key's DER) in `lib/release.json`:
 "guest_key": "2526c0db9d7a53a89585f492ed0d7b8547c0d81a11a5e5512eaa207bd75518ab"
 ```
 
-Whoever pins the archive (an app that ships mirab, by its sha256) so pins
-the key every image must be signed with. Rotating the key is a mirab release
+The stamp is a self-check of the archive (the key is in the same
+archive's source); what pins the key is pinning the archive (an app that
+ships mirab, by its sha256). Rotating the key is a mirab release
 with the new key; an image installed under the old key is fetched again.
 A `lib/release.json` that is empty, cut short, unreadable, malformed, or that
 names another key than the source holds is damaged: every VM image is
@@ -153,8 +166,14 @@ stamp and its `mirab-vz` (`scripts/check-packaged.ts`).
 On first VM use (`--vm`, `--isolation vm`, a job or host default asking for
 `vm`) mirab, showing progress:
 
-1. reads `latest.json` (or uses the version it was told to: `prepareVm` /
-   `ensureVmImage` `version`, for a fixed setup or a rollback);
+1. reads `protocol-<its guest protocol>/latest.json` (or uses the version it
+   was told to: `prepare`'s `version`, `prepareVm` / `ensureVmImage`
+   `version`, for a fixed setup or a rollback). A pointer is refused when it
+   names a version older than this mirab's floor (`GUEST_FLOOR`, raised by
+   hand to retire an image, or the release's stamped `guest_floor`, the
+   verified latest when it was packaged), or older than the version
+   `vm/image.json` records, even with a file of it missing. A named version
+   may go below both;
 2. fetches that version's `manifest.json` and `manifest.json.sig`, and
    verifies the signature with its own key **before reading any field**. A
    missing, malformed or wrong-key signature, or a manifest changed after
@@ -164,8 +183,12 @@ On first VM use (`--vm`, `--isolation vm`, a job or host default asking for
    and a `min_mirab` it meets;
 4. downloads each file into a stage and checks it against the manifest's
    sha256 and size, gzipped and unpacked; nothing is replaced until every file
-   checks out, and `vm/image.json` records the version, protocol, `min_mirab`,
-   the manifest's sha256 and the key's fingerprint.
+   checks out (a file that unpacks past its size is stopped at the first
+   extra byte), and `vm/image.json` records the version, protocol,
+   `min_mirab`, the manifest's sha256 and the key's fingerprint.
+
+A `latest` published more than 14 days ago is installed, with a log line
+saying it may be frozen (images are rebuilt daily).
 
 Later VM starts use the installed image offline and ask the bucket nothing.
 `prepare` (the control protocol, below) looks for a newer `latest` each time,
@@ -183,9 +206,15 @@ With nothing installed those last two are errors that say to update mirab
 and an older mirab keeps working on the newest image it installed. At boot
 the guest agent handshake below checks the protocol again.
 
-`GUEST_MIN_MIRAB` (`src/isolation/guest-image.ts`) is what guest.yml writes
-as `min_mirab`: raise it when an image needs something only a newer mirab
-knows. A protocol change is `GUEST_PROTOCOL`'s job.
+guest.yml writes `min_mirab` from `MIN_MIRAB_BY_PROTOCOL`
+(`src/isolation/guest-image.ts`); a row never changes once published, and a
+test fails if one does.
+
+Every workflow job that holds a key (guest.yml, release.yml, promote.yml)
+runs the Bun `guest-agent/components.json` pins, downloaded and checked
+against its sha256 (`scripts/pinned-bun.sh`) and called by its path, never a
+Bun already on the runner or from the Actions cache, and gets each key only
+in the steps that use it.
 
 An image a mirab release installed before mirab-guest (`vm/image.json` naming
 a mirab version) doesn't count: the next `prepare` or VM start installs

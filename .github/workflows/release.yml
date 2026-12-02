@@ -121,9 +121,13 @@ jobs:
     environment: release-staging # the mirab-staging key, for the staging step only
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: ${{ needs.resolve.outputs.bun_version }}
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners)
+      # or the Actions cache, in a job that holds keys.
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
       - run: scripts/build-vz-helper.sh "out/${{ matrix.platform }}/mirab-vz"
       - run: gzip -n -9 "out/${{ matrix.platform }}/mirab-vz"
       - name: Stage on R2
@@ -131,7 +135,8 @@ jobs:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
           STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
-        run: bun scripts/r2.ts stage out "${STAGING}/vz-${{ matrix.platform }}/"
+        run: |
+          "$BUN" scripts/r2.ts stage out "${STAGING}/vz-${{ matrix.platform }}/"
 
   package:
     name: Package (${{ matrix.platform }})
@@ -144,10 +149,15 @@ jobs:
     environment: release-staging # the mirab-staging key, for the staging step only
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: ${{ needs.resolve.outputs.bun_version }}
-      - run: bun install --frozen-lockfile --ignore-scripts
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners)
+      # or the Actions cache, in a job that holds keys.
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
       # On a Mac, the mirab-vz it ships (checked against the sha256 its build
       # recorded as it is fetched).
       - name: mirab-vz from R2 staging (macOS)
@@ -157,8 +167,16 @@ jobs:
           STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
         run: |
-          bun scripts/r2.ts fetch "${STAGING}/vz-${{ matrix.platform }}/" vz
-      - run: scripts/package.sh ${{ matrix.platform }} "${{ needs.resolve.outputs.version }}" dist vz
+          "$BUN" scripts/r2.ts fetch "${STAGING}/vz-${{ matrix.platform }}/" vz
+      # guest_floor: the mirab-guest latest for this guest protocol now, its
+      # signature checked with the key in this source; this mirab takes no
+      # older image from a pointer. Nothing published yet: no floor.
+      - name: Package, with the verified mirab-guest floor
+        run: |
+          set -euo pipefail
+          floor="$("$BUN" scripts/vm-release.ts floor)"
+          echo "guest_floor: ${floor:-none}"
+          scripts/package.sh ${{ matrix.platform }} "${{ needs.resolve.outputs.version }}" dist vz "$floor"
       - name: Stage on R2
         env:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
@@ -168,7 +186,7 @@ jobs:
           set -euo pipefail
           mkdir -p stage
           cp "dist/mirab-${{ matrix.platform }}.tar.gz" stage/
-          bun scripts/r2.ts stage stage "${STAGING}/mirab-${{ matrix.platform }}/"
+          "$BUN" scripts/r2.ts stage stage "${STAGING}/mirab-${{ matrix.platform }}/"
 
   smoke:
     # What a customer runs, on each platform's own machine, with nothing but
@@ -191,15 +209,20 @@ jobs:
       # The checkout and Bun only fetch the tarball; the test below runs it
       # with an empty environment and PATH=/usr/bin:/bin.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: ${{ needs.resolve.outputs.bun_version }}
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners)
+      # or the Actions cache, in a job that holds keys.
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
       - name: Fetch the tarball from R2 staging
         env:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
           STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
-        run: bun scripts/r2.ts fetch "${STAGING}/mirab-${{ matrix.platform }}/" dist
+        run: |
+          "$BUN" scripts/r2.ts fetch "${STAGING}/mirab-${{ matrix.platform }}/" dist
       - name: It runs, says its version, and makes an agent
         run: |
           set -euo pipefail
@@ -241,17 +264,17 @@ jobs:
     permissions:
       contents: write
       actions: write # dispatches publish.yml (npm) once the release is on R2
-    env:
-      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: auto
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: ${{ needs.resolve.outputs.bun_version }}
-      - run: bun install --frozen-lockfile --ignore-scripts
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners)
+      # or the Actions cache, in a job that holds keys.
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
       # Every build's part, each file checked against the sha256 its build
       # recorded; one that differs stops the release here, before R2's
       # version folder is touched.
@@ -263,7 +286,7 @@ jobs:
         run: |
           set -euo pipefail
           for part in mirab-linux-x64 mirab-darwin-x64 mirab-darwin-arm64; do
-            bun scripts/r2.ts fetch "${STAGING}/${part}/" "artifacts/${part}"
+            "$BUN" scripts/r2.ts fetch "${STAGING}/${part}/" "artifacts/${part}"
           done
       - name: Lay out the release and its manifest
         env:
@@ -303,16 +326,31 @@ jobs:
           PY
           cat "$out/release.json"
       - name: Release keys are present
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           if [ -z "${R2_ENDPOINT:-}" ] || [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
             echo "::error::publishing needs R2_ENDPOINT, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY in the release environment."
             exit 1
           fi
       - name: Upload the versioned release
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           VERSION="${{ needs.resolve.outputs.version }}"
           aws s3 sync "release/${VERSION}/" "s3://${R2_BUCKET_RELEASES}/${VERSION}/" --endpoint-url="${R2_ENDPOINT}"
       - name: Publish the installer
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           aws s3 cp install.sh "s3://${R2_BUCKET_RELEASES}/install.sh" --endpoint-url="${R2_ENDPOINT}" \
             --content-type "text/x-shellscript; charset=utf-8" --cache-control "no-cache"
@@ -329,6 +367,11 @@ jobs:
             [ "$want" = "$got" ] || { echo "::error::mirab-${platform}.tar.gz served from R2 does not match its sha256"; exit 1; }
           done
       - name: Point canary.json at it
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           VERSION="${{ needs.resolve.outputs.version }}"
           aws s3 cp "release/${VERSION}/release.json" "s3://${R2_BUCKET_RELEASES}/canary.json" \
@@ -342,7 +385,7 @@ jobs:
           TAG="${{ needs.resolve.outputs.tag }}"
           files="release/${VERSION}/release.json release/${VERSION}/mirab-*.tar.gz"
           # The X.Y.Z section of CHANGELOG.md as it stands at this commit, marked as a canary.
-          bun scripts/changelog.ts notes "${{ needs.resolve.outputs.base_version }}" CHANGELOG.md \
+          "$BUN" scripts/changelog.ts notes "${{ needs.resolve.outputs.base_version }}" CHANGELOG.md \
             --canary "$TAG" "$GITHUB_SHA" > canary-notes.md
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" $files --repo "${{ github.repository }}" --clobber
@@ -378,4 +421,5 @@ jobs:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
           STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
-        run: bun scripts/r2.ts clean "${STAGING}/"
+        run: |
+          "$BUN" scripts/r2.ts clean "${STAGING}/"

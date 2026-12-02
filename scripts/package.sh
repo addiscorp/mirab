@@ -1,6 +1,6 @@
 #!/bin/sh
 # One platform's mirab, as the release ships it:
-#   scripts/package.sh <linux-x64|darwin-x64|darwin-arm64> <release> <out dir> [<vz dir>]
+#   scripts/package.sh <linux-x64|darwin-x64|darwin-arm64> <release> <out dir> [<vz dir>] [<guest floor>]
 # <out>/mirab-<platform>.tar.gz holds
 #   bin/mirab          the command (a launcher)
 #   libexec/bun        Bun, pinned by sha256 (guest-agent/components.json)
@@ -11,7 +11,9 @@
 #   lib/               mirab's source, release.json and node_modules
 # lib/release.json stamps `guest_key`, the fingerprint of the mirab-guest key
 # in this source (src/isolation/guest-image.ts): mirab refuses every guest
-# image if its stamp names another. The guest image itself is not in the
+# image if its stamp names another. With a <guest floor> (release.yml: the
+# verified mirab-guest latest when packaging) it also stamps `guest_floor`:
+# that mirab takes no older image from a pointer. The guest image itself is not in the
 # archive or pinned by it: mirab fetches mirab-guest's latest and verifies its
 # signature with that key. Without a <vz dir> a macOS archive ships no
 # mirab-vz: fine for a local build, never for a release (release.yml always
@@ -19,7 +21,7 @@
 # Needs bun (and the checkout's node_modules), curl, unzip and tar on the
 # build machine.
 set -eu
-platform=$1 release=$2 out=$3 vz=${4:-}
+platform=$1 release=$2 out=$3 vz=${4:-} floor=${5:-}
 here=$(cd "$(dirname "$0")/.." && pwd)
 stage="$out/mirab-$platform"
 case "$platform" in linux-x64|darwin-x64|darwin-arm64) ;; *) echo "no such platform: $platform" >&2; exit 1 ;; esac
@@ -31,7 +33,12 @@ field() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(eva
 (cd "$here" && git archive --format=tar HEAD package.json bun.lock tsconfig.json src) | tar -xf - -C "$stage/lib"
 commit=$(cd "$here" && git rev-parse HEAD)
 guest_key=$(cd "$here" && bun -e "import { GUEST_PUBLIC_KEY, keyFingerprint } from './src/isolation/guest-image'; console.log(keyFingerprint(GUEST_PUBLIC_KEY))")
-printf '{\n  "version": "%s",\n  "platform": "%s",\n  "commit": "%s",\n  "guest_key": "%s"\n}\n' "$release" "$platform" "$commit" "$guest_key" > "$stage/lib/release.json"
+floor_field=""
+if [ -n "$floor" ]; then
+  case "$floor" in v[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9]*) ;; *) echo "package.sh: $floor is not a mirab-guest version" >&2; exit 1 ;; esac
+  floor_field=$(printf ',\n  "guest_floor": "%s"' "$floor")
+fi
+printf '{\n  "version": "%s",\n  "platform": "%s",\n  "commit": "%s",\n  "guest_key": "%s"%s\n}\n' "$release" "$platform" "$commit" "$guest_key" "$floor_field" > "$stage/lib/release.json"
 # Its modules (node-pty carries prebuilt binaries for every platform).
 (cd "$stage/lib" && bun install --production --frozen-lockfile --ignore-scripts >/dev/null)
 
