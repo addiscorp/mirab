@@ -97,9 +97,6 @@ opens the next section.
   offline**, in every rootfs build (`scripts/build-vm-guest.sh`) and inside a
   task VM (vm-linux CI): each CLI's version, `claude doctor`, and Codex
   starting its code-mode host (found by Codex itself) which answers `--help`.
-- **`.github/workflows/tools-live.yml`**: one real task through each CLI in
-  a task VM, signed in with a test account (`src/tools.live.test.ts`);
-  manual for now, nightly once its secrets exist.
 - **The release archive pins the VM manifest** (`mirab-<platform>.tar.gz`,
   `lib/release.json` `vm_manifest`; `src/isolation/image.ts`
   `VM_MANIFEST_PINS`). A packaged mirab refuses a

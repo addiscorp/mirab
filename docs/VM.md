@@ -247,8 +247,9 @@ Every rootfs build then runs `guest-agent/tools-check.sh` in the image, with
 no network: each CLI's version, `claude doctor`, and `codex exec` (with a
 stand-in key that never gets used) starting the code-mode host it looks for
 itself, which must answer `--help`. The vm-linux CI job runs the same script
-inside a task VM, and `.github/workflows/tools-live.yml` runs one real task
-through each CLI with a test account.
+inside a task VM. That is CI's check: no sign-in goes into CI. A real,
+signed-in task through each CLI runs only on a person's own machine, with
+their own sign-ins (Ava's opt-in live test).
 
 A release's `<version>/components.json` adds `ubuntu.installed`: every Ubuntu
 package in each architecture's image (`x64`, `arm64`) with its version, from
