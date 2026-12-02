@@ -133,7 +133,12 @@ jobs:
           # vm-release.ts, schema and serializer), the code that computed the
           # pin its archives carry: a later change on main to the manifest's
           # shape can't make an older canary unpromotable.
-          git worktree add --detach "$RUNNER_TEMP/canary-src" "${{ steps.validate.outputs.commit }}"
+          # A plain copy of that commit, not a worktree: a worktree stays
+          # registered in .git after $RUNNER_TEMP is emptied, and the next
+          # promotion on a kept checkout then fails to add it again.
+          mkdir -p "$RUNNER_TEMP/canary-src"
+          find "$RUNNER_TEMP/canary-src" -mindepth 1 -delete
+          git archive "${{ steps.validate.outputs.commit }}" | tar -x -C "$RUNNER_TEMP/canary-src"
           (cd "$RUNNER_TEMP/canary-src" && bun install --frozen-lockfile --ignore-scripts)
           bun "$RUNNER_TEMP/canary-src/scripts/vm-release.ts" promote "$PWD/stable/${V}/vm" "$V"
           # The archives (the canary's bytes) pinned, at canary time, the sha256 of
