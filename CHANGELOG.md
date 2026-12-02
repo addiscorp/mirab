@@ -177,6 +177,7 @@ opens the next section.
   - Every staging upload, check and download is now retried three times with backoff (2 s, 8 s, 30 s).
   - Each attempt's bytes are checked. An object whose size in the bucket isn't what stage recorded, or bytes that come down whole with the wrong sha256, fail at once, since a retry can't fix a bad stage.
   - Errors are logged in full, with name, code, status and cause, and the file they belong to.
+  - Each attempt has a time limit (2 minutes plus time for its bytes at 512 KB/s), since both failed runs stalled, for 43 and 5.5 minutes. Downloads go to `<file>.part` and are renamed only once they match, so a failed attempt leaves no wrong bytes under the real name. Reading `files.json` and `clean` are retried too.
 - **Codex can use its tools in a `task`** (`guest-agent/rootfs.Dockerfile`,
   `guest-agent/components.json`, avacanada/ava#128). Codex 0.173.0 runs every
   tool call through a second program, `codex-code-mode-host`, which the image

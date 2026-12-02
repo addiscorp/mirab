@@ -18,7 +18,7 @@
 // never picked up by mistake: STAGING_R2_ENDPOINT, STAGING_AWS_ACCESS_KEY_ID,
 // STAGING_AWS_SECRET_ACCESS_KEY, STAGING_R2_BUCKET.
 import { S3Client } from 'bun'
-import { mkdirSync, readdirSync } from 'node:fs'
+import { mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { dirname, join, relative, sep } from 'node:path'
 
 export const MANIFEST = 'files.json'
@@ -75,6 +75,31 @@ export const RETRY_DELAYS_MS = [2_000, 8_000, 30_000]
 
 /** A failure a retry can't fix (the bytes came down whole and are wrong). */
 export class Final extends Error {}
+
+/** How long one attempt may take: a floor, plus time for its bytes at a
+ *  slow-but-healthy rate. Both runs that failed on 2 Dec stalled (43 and 5.5
+ *  minutes) rather than erroring; a test lowers these. */
+export const ATTEMPT = { minMs: 120_000, bytesPerSecond: 512 * 1024 }
+
+function attemptMs(bytes: number): number {
+  return ATTEMPT.minMs + Math.ceil((bytes / ATTEMPT.bytesPerSecond) * 1000)
+}
+
+/** `work`, or an error once `ms` have passed without it settling. */
+export async function bounded<T>(ms: number, work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`no answer within ${Math.round(ms / 1000)} s`)),
+      ms,
+    )
+  })
+  try {
+    return await Promise.race([work, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 /** `work`, retried after each delay in `RETRY_DELAYS_MS` when it throws
  *  (except `Final`); every failure is logged with what it was, and the last
@@ -143,9 +168,12 @@ export async function stage(
       sha256: await sha256(from),
     }
     await retried(`staging ${prefix}${path}`, () =>
-      s3.write(prefix + path, Bun.file(from), {
-        type: 'application/octet-stream',
-      }),
+      bounded(
+        attemptMs(entry.size),
+        s3.write(prefix + path, Bun.file(from), {
+          type: 'application/octet-stream',
+        }),
+      ),
     )
     staged.push(entry)
     console.log(
@@ -154,9 +182,12 @@ export async function stage(
   }
   // Last, so a fetch never sees a manifest whose files aren't all there yet.
   await retried(`staging ${prefix}${MANIFEST}`, () =>
-    s3.write(prefix + MANIFEST, JSON.stringify(staged, null, 2) + '\n', {
-      type: 'application/json',
-    }),
+    bounded(
+      attemptMs(0),
+      s3.write(prefix + MANIFEST, JSON.stringify(staged, null, 2) + '\n', {
+        type: 'application/json',
+      }),
+    ),
   )
   return staged
 }
@@ -169,9 +200,14 @@ export async function fetchStaged(
 ): Promise<StagedFile[]> {
   prefixOf(prefix)
   const manifest = s3.file(prefix + MANIFEST)
-  if (!(await manifest.exists()))
+  const found = await retried(`checking ${prefix}${MANIFEST}`, () =>
+    bounded(attemptMs(0), manifest.exists()),
+  )
+  if (!found)
     throw new Error(`${prefix}${MANIFEST} isn't there: nothing was staged`)
-  const staged = (await manifest.json()) as StagedFile[]
+  const staged = (await retried(`reading ${prefix}${MANIFEST}`, () =>
+    bounded(attemptMs(0), manifest.json()),
+  )) as StagedFile[]
   if (!Array.isArray(staged) || staged.length === 0)
     throw new Error(`${prefix}${MANIFEST} lists no files`)
   for (const f of staged) {
@@ -180,7 +216,11 @@ export async function fetchStaged(
     const to = join(dir, f.path)
     mkdirSync(dirname(to), { recursive: true })
     const object = s3.file(prefix + f.path)
-    if (!(await retried(`checking ${prefix}${f.path}`, () => object.exists())))
+    if (
+      !(await retried(`checking ${prefix}${f.path}`, () =>
+        bounded(attemptMs(0), object.exists()),
+      ))
+    )
       throw new Error(
         `${prefix}${f.path} is listed in ${MANIFEST} but isn't there`,
       )
@@ -189,23 +229,36 @@ export async function fetchStaged(
     // mid-stream, is retried, and each attempt's bytes are checked; bytes that
     // come down whole (the right size) with the wrong sha256 aren't retried.
     const stored = (
-      await retried(`checking ${prefix}${f.path}`, () => object.stat())
+      await retried(`checking ${prefix}${f.path}`, () =>
+        bounded(attemptMs(0), object.stat()),
+      )
     ).size
     if (stored !== f.size)
       throw new Error(
         `${prefix}${f.path} doesn't match what was staged: it is ${stored} bytes in the bucket; expected ${f.size} bytes, sha256 ${f.sha256}`,
       )
-    const got = await retried(`fetching ${prefix}${f.path}`, async () => {
-      await Bun.write(to, object)
-      const size = Bun.file(to).size
-      const sum = await sha256(to)
-      if (size !== f.size || sum !== f.sha256) {
-        throw new (size === f.size ? Final : Error)(
-          `${prefix}${f.path} doesn't match what was staged: ${size} bytes, sha256 ${sum}; expected ${f.size} bytes, sha256 ${f.sha256}`,
-        )
-      }
-      return sum
-    })
+    // Into `<file>.part`, renamed only once its bytes match: a failed or cut
+    // attempt never leaves wrong bytes under the real name.
+    const part = `${to}.part`
+    let got: string
+    try {
+      got = await retried(`fetching ${prefix}${f.path}`, async () => {
+        rmSync(part, { force: true })
+        await bounded(attemptMs(f.size), Bun.write(part, object))
+        const size = Bun.file(part).size
+        const sum = await sha256(part)
+        if (size !== f.size || sum !== f.sha256) {
+          throw new (size === f.size ? Final : Error)(
+            `${prefix}${f.path} doesn't match what was staged: ${size} bytes, sha256 ${sum}; expected ${f.size} bytes, sha256 ${f.sha256}`,
+          )
+        }
+        return sum
+      })
+    } catch (e) {
+      rmSync(part, { force: true })
+      throw e
+    }
+    renameSync(part, to)
     console.log(`fetched ${prefix}${f.path} → ${to} (sha256 ${got}, matches)`)
   }
   return staged
@@ -214,8 +267,11 @@ export async function fetchStaged(
 /** Deletes every object under `prefix`. */
 export async function clean(s3: S3Client, prefix: string): Promise<number> {
   prefixOf(prefix)
-  const all = await keys(s3, prefix)
-  for (const k of all) await s3.delete(k)
+  const all = await retried(`listing ${prefix}`, () =>
+    bounded(attemptMs(0), keys(s3, prefix)),
+  )
+  for (const k of all)
+    await retried(`removing ${k}`, () => bounded(attemptMs(0), s3.delete(k)))
   console.log(`removed ${all.length} object(s) under ${prefix}`)
   return all.length
 }
