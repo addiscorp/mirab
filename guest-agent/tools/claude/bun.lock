@@ -9,6 +9,7 @@
       },
     },
   },
+  "trustedDependencies": [],
   "packages": {
     "@anthropic-ai/claude-code": ["@anthropic-ai/claude-code@2.1.331", "", { "optionalDependencies": { "@anthropic-ai/claude-code-darwin-arm64": "2.1.331", "@anthropic-ai/claude-code-darwin-x64": "2.1.331", "@anthropic-ai/claude-code-linux-arm64": "2.1.331", "@anthropic-ai/claude-code-linux-arm64-musl": "2.1.331", "@anthropic-ai/claude-code-linux-x64": "2.1.331", "@anthropic-ai/claude-code-linux-x64-musl": "2.1.331", "@anthropic-ai/claude-code-win32-arm64": "2.1.331", "@anthropic-ai/claude-code-win32-x64": "2.1.331" }, "hasInstallScript": true, "bin": { "claude": "bin/claude.exe" } }, "sha512-E6IE7pon8YAtlzIBB0yhhQgopGvsYuSjnCaoP9ATw64T/f3I4ZfwVcj5jWV9yD7XkrSQZCwO7PgS+qMcP817gA=="],
 

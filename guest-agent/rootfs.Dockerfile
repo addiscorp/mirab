@@ -43,30 +43,43 @@ RUN : "${NODE_VERSION:?NODE_VERSION build arg required}" \
  && rm /tmp/node.tar.xz
 # The agent CLIs, each installed the way its makers ship it: their own npm
 # package, with its launcher, its per-platform package (optionalDependencies:
-# only this machine's os/cpu is installed) and nothing copied out by hand.
-# Bun installs guest-agent/tools/<name>/ into /opt/tools/<name> from its
-# bun.lock (--frozen-lockfile: every package at the locked version and sha512
-# integrity, or the build stops), one layer per tool (APS 29), and links the
-# tool's own bin onto PATH. Lifecycle scripts run only for the packages a
-# tool's package.json names in trustedDependencies (components.json lists them).
+# only this machine's os/cpu/libc build is installed) and nothing copied out
+# by hand. Bun installs guest-agent/tools/<name>/ into /opt/tools/<name> from
+# its bun.lock (--frozen-lockfile: every package at the locked version and
+# sha512 integrity, or the build stops), one layer per tool (APS 29), and puts
+# the tool's own bin on PATH. No install script runs: each package.json has
+# "trustedDependencies": [] (absent, Bun would run the scripts of packages on
+# its built-in list) and the install says --ignore-scripts as well.
+# scripts/build-vm-guest.sh then checks the installed packages are exactly
+# the lockfile's for this platform, and that each CLI makes a tool call
+# (guest-agent/tools-check.sh).
 #
 # Codex (#107): Ava's subscription tasks run it on the person's own ChatGPT
 # sign-in, which arrives with the task (secret_files) and goes with the VM. Its
 # platform package carries codex, codex-code-mode-host (every tool call runs
-# through it), rg and bwrap side by side. No install scripts.
+# through it), rg and bwrap side by side. Its JS launcher runs on the image's
+# Bun, not Node (APS 29 §3), and execs the native codex.
 COPY tools/codex/package.json tools/codex/bun.lock /opt/tools/codex/
 RUN cd /opt/tools/codex \
- && BUN_INSTALL_CACHE_DIR=/tmp/bun-cache bun install --frozen-lockfile --production --no-progress \
+ && BUN_INSTALL_CACHE_DIR=/tmp/bun-cache bun install --frozen-lockfile --production --ignore-scripts --no-progress \
  && rm -rf /tmp/bun-cache \
- && ln -s /opt/tools/codex/node_modules/.bin/codex /usr/local/bin/codex
+ && printf '#!/bin/sh\nexec /usr/local/bin/bun /opt/tools/codex/node_modules/@openai/codex/bin/codex.js "$@"\n' > /usr/local/bin/codex \
+ && chmod 755 /usr/local/bin/codex
 # Claude Code: agents run it on the person's own subscription, its token added
-# by the station on the way out (never in the VM). Its postinstall (trusted)
-# puts the platform package's native binary in place of bin/claude.exe.
+# by the station on the way out (never in the VM). Bun links its bin straight
+# to the platform package's native binary; the package's postinstall (which
+# would copy that binary over the bin/claude.exe stub) does not run.
 COPY tools/claude/package.json tools/claude/bun.lock /opt/tools/claude/
 RUN cd /opt/tools/claude \
- && BUN_INSTALL_CACHE_DIR=/tmp/bun-cache bun install --frozen-lockfile --production --no-progress \
+ && BUN_INSTALL_CACHE_DIR=/tmp/bun-cache bun install --frozen-lockfile --production --ignore-scripts --no-progress \
  && rm -rf /tmp/bun-cache \
  && ln -s /opt/tools/claude/node_modules/.bin/claude /usr/local/bin/claude
+# Neither CLI updates itself: a version moves only through its lockfile.
+# Claude Code reads managed settings from /etc/claude-code for every session;
+# Codex reads /etc/codex/config.toml even with --ignore-user-config.
+RUN mkdir -p /etc/claude-code /etc/codex \
+ && printf '{\n  "env": { "DISABLE_AUTOUPDATER": "1" }\n}\n' > /etc/claude-code/managed-settings.json \
+ && printf 'check_for_update_on_startup = false\n' > /etc/codex/config.toml
 # _apt is apt's own user: downloads run as it, not root.
 RUN printf 'root:x:0:0:root:/root:/bin/sh\nruntime:x:1000:1000:mirab runtime:/workspace:/bin/sh\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n' > /etc/passwd \
  && printf 'root:x:0:\nruntime:x:1000:\nnogroup:x:65534:\n' > /etc/group \

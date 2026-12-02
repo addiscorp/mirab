@@ -7,6 +7,8 @@
 //   bun scripts/guest-components.ts --docker-args  one KEY=VALUE per line for docker build
 //   bun scripts/guest-components.ts --bun-version  pinned Bun version
 //   bun scripts/guest-components.ts --tools        `<id>\t<dir>\t<version>` per agent CLI
+//   bun scripts/guest-components.ts --check-installed x64|arm64 <listing.json>
+//                                                  an image installed exactly its lockfiles' packages
 //   bun scripts/guest-components.ts --check        validate inventory, Cargo.toml, Dockerfile
 //                                                  and each tool's package.json + bun.lock
 //   bun scripts/guest-components.ts --publish <out> --dpkg x64=<tsv> --dpkg arm64=<tsv>
@@ -130,6 +132,10 @@ export const toolInstallSchema = z.object({
   dir: z.string().regex(/^guest-agent\/tools\/[a-z0-9][a-z0-9-]*$/),
   prefix: z.string().regex(/^\/opt\/tools\/[a-z0-9][a-z0-9-]*$/),
   bin: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+  /** How `/usr/local/bin/<bin>` starts it: `link` to the package's bin (a
+   *  native binary), or `bun` running the package's JS launcher with the
+   *  image's Bun (APS 29 §3: Bun, not Node). */
+  entry: z.enum(['link', 'bun']),
   /** Packages whose install scripts run (the tool's trustedDependencies). */
   trustedDependencies: z.array(z.string().min(1)),
   /** Every package in the lockfile, the tool's own first. */
@@ -368,7 +374,15 @@ export function checkToolFiles(root: string, t: ToolSpec): void {
       `${t.install.dir}/package.json must name only its tool, in dependencies`,
     )
   }
-  const trusted = JSON.stringify([...(pkg.trustedDependencies ?? [])].sort())
+  // Present, always: without the field Bun runs the install scripts of
+  // packages on its own built-in allow-list (esbuild and others), transitive
+  // ones too. An empty list blocks every script.
+  if (!Array.isArray(pkg.trustedDependencies)) {
+    throw new Error(
+      `${t.install.dir}/package.json must list trustedDependencies (an empty list trusts none; an absent one trusts Bun's built-in list)`,
+    )
+  }
+  const trusted = JSON.stringify([...pkg.trustedDependencies].sort())
   if (trusted !== JSON.stringify([...t.install.trustedDependencies].sort())) {
     throw new Error(
       `${t.install.dir}/package.json trusts ${trusted} but components.json lists ${JSON.stringify(t.install.trustedDependencies)}`,
@@ -382,6 +396,7 @@ export function checkToolFiles(root: string, t: ToolSpec): void {
       `${t.install.dir}/bun.lock was made for ${lockDeps}, not package.json's ${deps}: regenerate it (bun install --lockfile-only)`,
     )
   }
+  checkLockedSet(lockText, t.package, t.install.dir)
   const listed = JSON.stringify(t.install.packages)
   const locked = JSON.stringify(lockedPackages(lockText, t.package))
   if (listed !== locked) {
@@ -393,10 +408,14 @@ export function checkToolFiles(root: string, t: ToolSpec): void {
 
 /** The Dockerfile installs each tool from its lockfile, in its own layer, and
  *  nothing else from guest-agent/tools. */
-export function checkToolDockerfile(dockerfile: string, tools: ToolSpec[]) {
+export function checkToolDockerfile(
+  dockerfile: string,
+  tools: ToolSpec[],
+  binPaths: Record<string, string>,
+) {
   const lines = dockerfile.split('\n')
   for (const t of tools) {
-    const { prefix, bin } = t.install
+    const { prefix } = t.install
     const copy = `COPY tools/${t.id}/package.json tools/${t.id}/bun.lock ${prefix}/`
     const at = lines.findIndex((l) => l.trim() === copy)
     if (at < 0) {
@@ -409,10 +428,12 @@ export function checkToolDockerfile(dockerfile: string, tools: ToolSpec[]) {
       if (!lines[i]!.trimEnd().endsWith('\\')) break
     }
     const step = run.join('\n')
+    const binPath = binPaths[t.id]
+    if (!binPath) throw new Error(`no bin path for ${t.id}`)
     for (const want of [
       `RUN cd ${prefix} \\`,
-      'bun install --frozen-lockfile --production',
-      `ln -s ${prefix}/node_modules/.bin/${bin} /usr/local/bin/${bin}`,
+      toolInstallCommand(t.install.trustedDependencies),
+      toolEntryCommand(t, binPath),
     ]) {
       if (!step.includes(want)) {
         throw new Error(
@@ -420,7 +441,11 @@ export function checkToolDockerfile(dockerfile: string, tools: ToolSpec[]) {
         )
       }
     }
-    if (step.includes('--ignore-scripts') || step.includes('--no-save')) {
+    if (
+      (t.install.trustedDependencies.length > 0 &&
+        step.includes('--ignore-scripts')) ||
+      step.includes('--no-save')
+    ) {
       throw new Error(
         `guest-agent/rootfs.Dockerfile installs ${t.id} with a flag that changes what its lockfile says`,
       )
@@ -431,6 +456,138 @@ export function checkToolDockerfile(dockerfile: string, tools: ToolSpec[]) {
     if (!known.has(m[1]!)) {
       throw new Error(
         `guest-agent/rootfs.Dockerfile uses tools/${m[1]}/, which components.json does not list`,
+      )
+    }
+  }
+}
+
+/** How the Dockerfile installs a tool: from its lockfile exactly, and, while
+ *  it trusts no package, with install scripts off as well (belt and braces
+ *  with `"trustedDependencies": []`). The tests install with this too. */
+export function toolInstallCommand(trusted: string[]): string {
+  return `bun install --frozen-lockfile --production${trusted.length === 0 ? ' --ignore-scripts' : ''}`
+}
+
+/** How the Dockerfile puts a tool on PATH (`entry`). */
+export function toolEntryCommand(t: ToolSpec, binPath: string): string {
+  const { prefix, bin, entry } = t.install
+  return entry === 'link'
+    ? `ln -s ${prefix}/node_modules/.bin/${bin} /usr/local/bin/${bin}`
+    : `printf '#!/bin/sh\\nexec /usr/local/bin/bun ${prefix}/node_modules/${t.package}/${binPath} "$@"\\n' > /usr/local/bin/${bin}`
+}
+
+/** The top package's bin `name`, as its lockfile entry declares it. */
+export function lockedBinPath(lockText: string, pkg: string, bin: string) {
+  const entry = parseBunLock(lockText).packages[pkg]
+  const meta = (entry?.[2] ?? {}) as { bin?: Record<string, string> }
+  const path = meta.bin?.[bin]
+  if (!path) throw new Error(`bun.lock: ${pkg} has no bin '${bin}'`)
+  return path
+}
+
+/**
+ * The lockfile holds exactly the tool's own package and the platform
+ * packages it names as optionalDependencies (resolved as named), each with
+ * os and cpu, and libc wherever one platform has more than one build (Bun
+ * 1.4.0 wrote no libc, and a glibc image then installed the musl build too).
+ * A release that adds any other package fails here, until a person looks.
+ */
+export function checkLockedSet(lockText: string, pkg: string, where: string) {
+  const lock = parseBunLock(lockText)
+  const top = lock.packages[pkg]
+  if (!top) throw new Error(`${where}/bun.lock has no ${pkg}`)
+  const meta = (top[2] ?? {}) as {
+    dependencies?: Record<string, string>
+    optionalDependencies?: Record<string, string>
+    peerDependencies?: Record<string, string>
+  }
+  if (
+    Object.keys(meta.dependencies ?? {}).length > 0 ||
+    Object.keys(meta.peerDependencies ?? {}).length > 0
+  ) {
+    throw new Error(
+      `${where}/bun.lock: ${pkg} now has dependencies (${Object.keys({ ...meta.dependencies, ...meta.peerDependencies }).join(', ')}); only its own platform packages are expected`,
+    )
+  }
+  const optional = meta.optionalDependencies ?? {}
+  const want = [pkg, ...Object.keys(optional)].sort()
+  const have = Object.keys(lock.packages).sort()
+  if (JSON.stringify(want) !== JSON.stringify(have)) {
+    const extra = have.filter((n) => !want.includes(n))
+    const missing = want.filter((n) => !have.includes(n))
+    throw new Error(
+      `${where}/bun.lock must hold ${pkg} and its platform packages only` +
+        (extra.length ? `; extra: ${extra.join(', ')}` : '') +
+        (missing.length ? `; missing: ${missing.join(', ')}` : ''),
+    )
+  }
+  const packages = lockedPackages(lockText, pkg)
+  for (const p of packages.slice(1)) {
+    const spec = optional[p.name]!
+    const named = spec.startsWith('npm:') ? spec.slice(4) : `${p.name}@${spec}`
+    if (named !== `${p.package}@${p.version}`) {
+      throw new Error(
+        `${where}/bun.lock resolves ${p.name} to ${p.package}@${p.version}, but ${pkg} names ${named}`,
+      )
+    }
+    if (!p.os || !p.cpu) {
+      throw new Error(`${where}/bun.lock: ${p.name} has no os/cpu`)
+    }
+  }
+  for (const p of packages.slice(1)) {
+    if (p.os !== 'linux') continue
+    const builds = packages.filter((q) => q.os === 'linux' && q.cpu === p.cpu)
+    if (builds.length > 1 && !p.libc) {
+      throw new Error(
+        `${where}/bun.lock: ${p.name} has no libc, but linux-${p.cpu} has ${builds.length} builds; regenerate it with the pinned Bun`,
+      )
+    }
+  }
+}
+
+/** The packages Bun must install from `packages` on this image: the tool's
+ *  own and the one build for linux/<arch>/glibc. */
+export function expectedInstalled(
+  packages: LockedPackage[],
+  arch: 'x64' | 'arm64',
+): LockedPackage[] {
+  return packages.filter(
+    (p, i) =>
+      i === 0 ||
+      ((!p.os || p.os === 'linux') &&
+        (!p.cpu || p.cpu === arch) &&
+        (!p.libc || p.libc === 'glibc')),
+  )
+}
+
+/** What an image has under /opt/tools/<id>/node_modules: install name,
+ *  and the name and version its package.json says. */
+export type InstalledListing = Record<
+  string,
+  { name: string; package: string; version: string }[]
+>
+
+/** The image installed exactly the lockfile's packages for its platform:
+ *  nothing missing (a platform package that 404'd is only a Bun warning),
+ *  nothing extra (a musl build), each at its locked version. */
+export function checkInstalled(
+  tools: ToolSpec[],
+  arch: 'x64' | 'arm64',
+  listing: InstalledListing,
+): void {
+  for (const t of tools) {
+    const want = expectedInstalled(t.install.packages, arch)
+      .map((p) => `${p.name} ${p.package}@${p.version}`)
+      .sort()
+    if (want.length < 2) {
+      throw new Error(`${t.id} locks no linux-${arch} glibc build`)
+    }
+    const have = (listing[t.id] ?? [])
+      .map((p) => `${p.name} ${p.package}@${p.version}`)
+      .sort()
+    if (JSON.stringify(want) !== JSON.stringify(have)) {
+      throw new Error(
+        `${t.install.prefix}: installed [${have.join(', ')}], but its lockfile says [${want.join(', ')}] for linux-${arch}`,
       )
     }
   }
@@ -624,7 +781,20 @@ export function checkConsistency(root = ROOT): void {
   // installs from them. Every guest-agent/tools/<name> is an inventory tool.
   const tools = toolSpecs(inventory)
   for (const t of tools) checkToolFiles(root, t)
-  checkToolDockerfile(dockerfile, tools)
+  checkToolDockerfile(
+    dockerfile,
+    tools,
+    Object.fromEntries(
+      tools.map((t) => [
+        t.id,
+        lockedBinPath(
+          readFileSync(join(root, t.install.dir, 'bun.lock'), 'utf8'),
+          t.package,
+          t.install.bin,
+        ),
+      ]),
+    ),
+  )
   const toolsDir = join(root, 'guest-agent/tools')
   if (existsSync(toolsDir)) {
     for (const name of readdirSync(toolsDir)) {
@@ -667,6 +837,20 @@ if (import.meta.main) {
       for (const t of toolSpecs(loadGuestComponents())) {
         console.log(`${t.id}\t${t.install.dir}\t${t.version}`)
       }
+    } else if (flag === '--check-installed') {
+      const arch = process.argv[3]
+      const file = process.argv[4]
+      if ((arch !== 'x64' && arch !== 'arm64') || !file) {
+        throw new Error('--check-installed x64|arm64 <listing.json>')
+      }
+      checkInstalled(
+        toolSpecs(loadGuestComponents()),
+        arch,
+        JSON.parse(readFileSync(file, 'utf8')) as InstalledListing,
+      )
+      console.log(
+        `agent CLIs: the installed packages are the lockfiles' for linux-${arch}`,
+      )
     } else if (flag === '--publish') {
       const out = process.argv[3]
       if (!out) throw new Error('--publish <out> --dpkg <arch>=<file>...')
@@ -686,7 +870,7 @@ if (import.meta.main) {
       writeFileSync(out, JSON.stringify(published, null, 2) + '\n')
     } else {
       throw new Error(
-        'usage: guest-components.ts --shell | --docker-args | --bun-version | --tools | --check | --publish <out> --dpkg x64=<file> --dpkg arm64=<file>',
+        'usage: guest-components.ts --shell | --docker-args | --bun-version | --tools | --check | --check-installed x64|arm64 <listing.json> | --publish <out> --dpkg x64=<file> --dpkg arm64=<file>',
       )
     }
   } catch (e) {

@@ -146,6 +146,7 @@
         "dir": "guest-agent/tools/claude",
         "prefix": "/opt/tools/claude",
         "bin": "claude",
+        "entry": "link",
         "trustedDependencies": [],
         "packages": [
           {
@@ -244,6 +245,7 @@
         "dir": "guest-agent/tools/codex",
         "prefix": "/opt/tools/codex",
         "bin": "codex",
+        "entry": "bun",
         "trustedDependencies": [],
         "packages": [
           {

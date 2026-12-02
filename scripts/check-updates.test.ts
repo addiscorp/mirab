@@ -13,6 +13,12 @@ import {
 import { join } from 'node:path'
 import { changelogProblem } from './changelog'
 import {
+  registryEnv,
+  startRegistry,
+  type FakePackage,
+  type Registry,
+} from './fixtures/npm-registry'
+import {
   applyUpdates,
   BLOCKED_COMMENT_MARKER,
   buildSafeSavedCache,
@@ -2866,109 +2872,110 @@ describe('agent CLIs update by version and a regenerated lockfile', () => {
   // update is a version; the write phase bumps package.json and has Bun
   // regenerate the lockfile against the registry, here a stand-in one.
   const NEXT = '0.174.0'
-  const PLATFORMS = ['linux-x64', 'linux-arm64'] as const
-  let registry: ReturnType<typeof Bun.spawn<{ stdout: 'pipe' }>>
-  let registryUrl = ''
-  const integrity = new Map<string, string>()
+  const PLATFORMS = ['linux-x64', 'linux-arm64']
+  let registry: Registry
   let work = ''
+  const codex = (
+    version: string,
+    platforms: string[],
+    more: { dependencies?: Record<string, string>; scripted?: string } = {},
+  ): FakePackage[] => [
+    {
+      name: '@openai/codex',
+      version,
+      json: {
+        bin: { codex: 'bin/codex.js' },
+        ...(more.dependencies ? { dependencies: more.dependencies } : {}),
+        optionalDependencies: Object.fromEntries(
+          platforms.map((p) => [
+            `@openai/codex-${p}`,
+            `npm:@openai/codex@${version}-${p}`,
+          ]),
+        ),
+      },
+      files: { 'bin/codex.js': '' },
+    },
+    ...platforms.map((p) => ({
+      name: '@openai/codex',
+      version: `${version}-${p}`,
+      json: {
+        os: [p.split('-')[0]],
+        cpu: [p.split('-')[1]],
+        // As the registry says it: scripts, and the manifest's flag.
+        ...(more.scripted === p
+          ? {
+              scripts: { postinstall: 'echo ran > /dev/null' },
+              hasInstallScript: true,
+            }
+          : {}),
+      },
+    })),
+  ]
 
   beforeAll(async () => {
     mkdirSync(tmpRoot, { recursive: true })
     work = mkdtempSync(join(tmpRoot, 'tool-registry-'))
-    // Real tarballs, so Bun gets what a registry serves.
-    for (const v of [NEXT, ...PLATFORMS.map((p) => `${NEXT}-${p}`)]) {
-      const pkg = join(work, v, 'package')
-      mkdirSync(pkg, { recursive: true })
-      writeFileSync(
-        join(pkg, 'package.json'),
-        JSON.stringify({ name: '@openai/codex', version: v }),
-      )
-      const tgz = join(work, `${v}.tgz`)
-      const r = spawnSync('tar', ['-czf', tgz, '-C', join(work, v), 'package'])
-      if (r.status !== 0) throw new Error('tar failed')
-      const bytes = new Uint8Array(readFileSync(tgz))
-      integrity.set(
-        v,
-        `sha512-${new Bun.CryptoHasher('sha512').update(bytes).digest('base64')}`,
-      )
-    }
-    // Its own process: syncUpdatePr runs Bun synchronously, so a server on
-    // this test's event loop could never answer it.
-    const versions: Record<string, unknown> = {
-      [NEXT]: {
-        name: '@openai/codex',
-        version: NEXT,
-        bin: { codex: 'bin/codex.js' },
-        optionalDependencies: Object.fromEntries(
-          PLATFORMS.map((p) => [
-            `@openai/codex-${p}`,
-            `npm:@openai/codex@${NEXT}-${p}`,
-          ]),
-        ),
+    registry = await startRegistry(work, [
+      // Today's pin (relocked when only Bun moves) and the next release.
+      ...codex('0.173.0', PLATFORMS),
+      ...codex(NEXT, PLATFORMS),
+      // A release that pulls in a dependency of its own.
+      ...codex('0.175.0', PLATFORMS, { dependencies: { 'left-pad': '1.3.0' } }),
+      { name: 'left-pad', version: '1.3.0' },
+      // One that adds a platform, drops one, and gives one an install script.
+      ...codex('0.176.0', ['linux-x64', 'linux-riscv64'], {
+        scripted: 'linux-x64',
+      }),
+      // Claude Code at its pinned version, for a relock when Bun moves.
+      {
+        name: '@anthropic-ai/claude-code',
+        version: '2.1.331',
+        json: {
+          bin: { claude: 'bin/claude.exe' },
+          optionalDependencies: {
+            '@anthropic-ai/claude-code-linux-x64': '2.1.331',
+            '@anthropic-ai/claude-code-linux-x64-musl': '2.1.331',
+          },
+        },
+        files: { 'bin/claude.exe': '' },
       },
-    }
-    for (const p of PLATFORMS) {
-      const [os, cpu] = p.split('-')
-      versions[`${NEXT}-${p}`] = {
-        name: '@openai/codex',
-        version: `${NEXT}-${p}`,
-        os: [os],
-        cpu: [cpu],
-      }
-    }
-    writeFileSync(
-      join(work, 'registry.ts'),
-      `const versions = ${JSON.stringify(versions)}
-const integrity = ${JSON.stringify(Object.fromEntries(integrity))}
-const dir = ${JSON.stringify(work)}
-const server = Bun.serve({
-  port: 0,
-  hostname: '127.0.0.1',
-  fetch(req) {
-    const path = decodeURIComponent(new URL(req.url).pathname)
-    const base = 'http://127.0.0.1:' + server.port
-    if (path === '/@openai/codex') {
-      for (const [v, m] of Object.entries(versions)) {
-        m.dist = { tarball: base + '/tgz/' + v + '.tgz', integrity: integrity[v] }
-      }
-      return Response.json({ name: '@openai/codex', 'dist-tags': { latest: '${NEXT}' }, versions })
-    }
-    const m = /^\\/tgz\\/(.+)\\.tgz$/.exec(path)
-    if (m && integrity[m[1]]) return new Response(Bun.file(dir + '/' + m[1] + '.tgz'))
-    return new Response('not found', { status: 404 })
-  },
-})
-console.log(server.port)
-`,
-    )
-    registry = Bun.spawn(['bun', join(work, 'registry.ts')], {
-      stdout: 'pipe',
-    })
-    const reader = registry.stdout.getReader()
-    let port = ''
-    while (!port.includes('\n')) {
-      const { value, done } = await reader.read()
-      if (done) throw new Error('stand-in registry did not start')
-      port += new TextDecoder().decode(value)
-    }
-    registryUrl = `http://127.0.0.1:${port.trim()}`
+      {
+        name: '@anthropic-ai/claude-code-linux-x64',
+        version: '2.1.331',
+        json: { os: ['linux'], cpu: ['x64'], libc: ['glibc'] },
+      },
+      {
+        name: '@anthropic-ai/claude-code-linux-x64-musl',
+        version: '2.1.331',
+        json: { os: ['linux'], cpu: ['x64'], libc: ['musl'] },
+      },
+    ])
   })
   afterAll(() => {
-    registry.kill()
+    registry.stop()
     rmSync(work, { recursive: true, force: true })
   })
 
   /** Bun relocking against the stand-in registry, with its own cache. */
   const relock = (dir: string) => {
-    const env = { ...process.env }
-    process.env.BUN_CONFIG_REGISTRY = registryUrl
-    process.env.BUN_INSTALL_CACHE_DIR = join(work, 'cache')
+    const env = process.env
+    process.env = registryEnv(registry, join(work, 'cache'))
     try {
       bunRelock(dir)
     } finally {
       process.env = env
     }
   }
+  const integrity = {
+    get: (v: string) => registry.integrity('@openai/codex', v),
+  }
+  /** The real inventory, pinning the Bun running these tests. */
+  const withRunningBun = () => {
+    const inv = loadGuestComponents()
+    getComponent(inv, 'bun').version = process.versions.bun
+    return inv
+  }
+  const fromRoot = (path: string) => readFileSync(join(ROOT, path), 'utf8')
 
   /** A checkout's worth of what checkConsistency reads. */
   function guestTree(dir: string) {
@@ -3049,6 +3056,11 @@ console.log(server.port)
       git(['config', 'user.name', DEFAULT_UPDATER_BOT_LOGIN], repo)
       git(['config', 'user.email', 'bot@users.noreply.github.com'], repo)
       guestTree(repo)
+      // A relock is done with the pinned Bun: pin the one running this test.
+      writeFileSync(
+        join(repo, 'guest-agent/components.json'),
+        JSON.stringify(withRunningBun(), null, 2) + '\n',
+      )
       writeFileSync(
         join(repo, 'package.json'),
         JSON.stringify({ name: 'mirab', version: '0.2.3' }) + '\n',
@@ -3135,14 +3147,84 @@ console.log(server.port)
       ])
       // The branch is a tree the inventory check accepts as is.
       expect(() => checkConsistency(repo)).not.toThrow()
-      expect(readFileSync(ghLog, 'utf8')).toContain(
-        'registry integrity, regenerated bun.lock',
+      const gh = readFileSync(ghLog, 'utf8')
+      expect(gh).toContain('registry integrity, regenerated bun.lock')
+      expect(gh).toContain('### Lockfiles regenerated')
+      expect(gh).toContain(
+        `**codex** (\`guest-agent/tools/codex/bun.lock\`, Bun ${process.versions.bun}): removed \`@openai/codex-darwin-arm64\``,
       )
     } finally {
       process.env.PATH = origPath
       rmSync(dir, { recursive: true, force: true })
     }
   }, 60_000)
+
+  test('the PR body says which packages a relock added or removed, and which declare install scripts', () => {
+    const base = withRunningBun()
+    const next = structuredClone(base)
+    const c = getComponent(next, 'codex')
+    c.version = '0.176.0'
+    c.install!.packages[0]!.version = '0.176.0'
+    const out = relockTools(ROOT, base, next, fromRoot, relock)
+    expect(out.changes).toEqual([
+      {
+        id: 'codex',
+        dir: 'guest-agent/tools/codex',
+        bun: process.versions.bun,
+        added: ['@openai/codex-linux-riscv64'],
+        removed: [
+          '@openai/codex-darwin-arm64',
+          '@openai/codex-darwin-x64',
+          '@openai/codex-linux-arm64',
+          '@openai/codex-win32-arm64',
+          '@openai/codex-win32-x64',
+        ],
+        installScripts: ['@openai/codex-linux-x64'],
+      },
+    ])
+    const body = formatPrBody('hourly', [], [], out.changes)
+    expect(body).toContain('added `@openai/codex-linux-riscv64`')
+    expect(body).toContain('removed `@openai/codex-darwin-arm64`')
+    expect(body).toContain(
+      'declare install scripts, which do not run (no trustedDependencies): `@openai/codex-linux-x64`',
+    )
+    expect(body).toContain("carry Bun's own User-Agent")
+  })
+
+  test('a release that pulls in any other package is refused, not relocked', () => {
+    const base = withRunningBun()
+    const next = structuredClone(base)
+    const c = getComponent(next, 'codex')
+    c.version = '0.175.0'
+    c.install!.packages[0]!.version = '0.175.0'
+    expect(() => relockTools(ROOT, base, next, fromRoot, relock)).toThrow(
+      /@openai\/codex now has dependencies \(left-pad\)/,
+    )
+  })
+
+  test('a Bun update relocks every tool with that Bun, and refuses another Bun', () => {
+    const next = withRunningBun()
+    const base = structuredClone(next)
+    getComponent(base, 'bun').version = '1.0.0'
+    const out = relockTools(ROOT, base, next, fromRoot, relock)
+    expect(out.files.map((f) => f.dir).sort()).toEqual([
+      'guest-agent/tools/claude',
+      'guest-agent/tools/codex',
+    ])
+    // Claude Code keeps its libc fields: the glibc and musl builds stay apart.
+    const claude = getComponent(out.inventory, 'claude').install!.packages
+    expect(claude.map((p) => [p.name, p.libc ?? null])).toEqual([
+      ['@anthropic-ai/claude-code', null],
+      ['@anthropic-ai/claude-code-linux-x64', 'glibc'],
+      ['@anthropic-ai/claude-code-linux-x64-musl', 'musl'],
+    ])
+    // Relocking with a Bun other than the one the inventory pins is refused.
+    const bumped = structuredClone(next)
+    getComponent(bumped, 'bun').version = '9.9.9'
+    expect(() =>
+      relockTools(ROOT, next, bumped, fromRoot, relock, process.versions.bun),
+    ).toThrow(/needs the pinned Bun 9\.9\.9, but this is Bun/)
+  })
 
   test('relockTools leaves tools whose version did not move alone', () => {
     const inv = loadGuestComponents()

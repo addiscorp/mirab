@@ -132,7 +132,7 @@ describe.skipIf(!configDir)('a contained task in a VM, live', () => {
     }
   }, 180_000)
 
-  test('the agent CLIs in the image work as installed: their pinned versions, their own install checks, and Codex starts its code-mode host', async () => {
+  test('the agent CLIs in the image work as installed: their pinned versions, their own install checks, and one real tool call each (Codex through its code-mode host)', async () => {
     // guest-agent/tools-check.sh, the same check build-vm-guest.sh runs on the
     // image, here inside a task VM with no network.
     const inv = loadGuestComponents()
@@ -164,13 +164,15 @@ describe.skipIf(!configDir)('a contained task in a VM, live', () => {
       expect(end).toMatchObject({ reason: 'exited', code: 0 })
       expect(said).toContain(`codex=codex-cli ${codex}`)
       expect(said).toContain(`claude=${claude} (Claude Code)`)
-      expect(said).toContain('claude-doctor=ok /opt/tools/claude/')
-      // The host Codex itself started, from its own npm platform package.
+      expect(said).toContain('claude-doctor=ok')
+      expect(said).toContain('codex-doctor=ok (no startup update check)')
+      // One real tool call each, against the script's offline stand-in model:
+      // Claude Code's Bash tool, and Codex's exec tool in its code-mode host.
       expect(said).toMatch(
-        /codex-code-mode-host=\/opt\/tools\/codex\/node_modules\/@openai\/codex-linux-(x64|arm64)\/vendor\/[^/]+\/bin\/codex-code-mode-host/,
+        /claude-tool-call=ok \(Bash: cat nonce\.txt -> mirab-[0-9a-f-]{36}\)/,
       )
-      expect(said).toContain(
-        'codex-code-mode-host-help=Usage: codex-code-mode-host',
+      expect(said).toMatch(
+        /codex-tool-call=ok \(exec via code-mode host: cat nonce\.txt -> mirab-[0-9a-f-]{36}\)/,
       )
       expect(said).toContain('tools-check: ok')
     } finally {

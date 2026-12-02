@@ -33,6 +33,7 @@ import {
   DEFAULT_INVENTORY_PATH,
   guestComponentsSchema,
   loadGuestComponents,
+  checkLockedSet,
   lockedPackages,
   toolPackageJson,
   PEP440_FINAL_RE,
@@ -1064,6 +1065,7 @@ export function formatPrBody(
   lane: UpdateLane,
   updates: ComponentUpdate[],
   errors: ComponentError[],
+  lockChanges: LockChange[] = [],
 ): string {
   const lines: string[] = [
     `Automated guest component update check (\`${lane}\` lane).`,
@@ -1091,6 +1093,7 @@ export function formatPrBody(
   if (downloadedNotes.length > 0) {
     lines.push('', '### Locally hashed digests', '', ...downloadedNotes)
   }
+  lines.push(...formatLockChanges(lockChanges))
 
   if (errors.length > 0) {
     lines.push('', '## Skipped sources (errors)', '')
@@ -1521,8 +1524,10 @@ export function diffComponents(
 export type Relock = (dir: string) => void
 
 export const bunRelock: Relock = (dir) => {
-  // The Bun running this script: the inventory's pinned Bun in the workflows
-  // (setup-bun), the same one that installs the lockfile in the image.
+  // The Bun running this script: the pinned Bun the PR leaves in the
+  // inventory (the propose workflows set it up from the proposal), the same
+  // one that installs the lockfile in the image. Its registry requests carry
+  // Bun's own User-Agent (Bun/<version>): Bun has no setting for it.
   const r = spawnSync(
     process.execPath,
     ['install', '--lockfile-only', '--ignore-scripts', '--no-progress'],
@@ -1541,13 +1546,30 @@ export interface ToolFiles {
   lock: string
 }
 
+/** What a relock changed in one tool's package set, for the PR body. */
+export interface LockChange {
+  id: string
+  dir: string
+  /** The Bun that wrote the lockfile. */
+  bun: string
+  added: string[]
+  removed: string[]
+  /** Packages that declare install scripts (none runs while the tool's
+   *  trustedDependencies is empty). */
+  installScripts: string[]
+}
+
 /**
  * A tool update is a new version in its package.json and a lockfile made for
- * it: for each lockfile-installed component whose version in `next` differs
- * from `base`, write its package.json (from `readFile(<dir>/package.json)`,
- * the version swapped) into a scratch directory, `relock` there, and list the
- * new lockfile's packages in the inventory. Returns that inventory and the
- * files to commit.
+ * it. Each lockfile-installed component is relocked when its version in
+ * `next` differs from `base`, and every one is when the pinned Bun moves (a
+ * lockfile is what that Bun writes: Bun 1.4.0 wrote no libc fields). For
+ * each: write its package.json (from `readFile(<dir>/package.json)`, the
+ * version swapped) into a scratch directory, `relock` there with the Bun
+ * `next` pins (`bun`, the one running this, must be it), check the package
+ * set is still the tool's own and its platform packages, and list the new
+ * lockfile's packages in the inventory. Returns that inventory, the files to
+ * commit, and what changed.
  */
 export function relockTools(
   root: string,
@@ -1555,12 +1577,22 @@ export function relockTools(
   next: GuestComponents,
   readFile: (path: string) => string,
   relock: Relock = bunRelock,
-): { inventory: GuestComponents; files: ToolFiles[] } {
+  bun: string = process.versions.bun,
+): { inventory: GuestComponents; files: ToolFiles[]; changes: LockChange[] } {
   const baseById = new Map(base.components.map((c) => [c.id, c]))
+  const pinnedBun = next.components.find((c) => c.id === 'bun')?.version
+  const bunMoved = baseById.get('bun')?.version !== pinnedBun
   const files: ToolFiles[] = []
+  const changes: LockChange[] = []
   const components = next.components.map((c) => {
     if (!c.install || c.upstream.type !== 'npm') return c
-    if (baseById.get(c.id)?.version === c.version) return c
+    const was = baseById.get(c.id)
+    if (was?.version === c.version && !bunMoved) return c
+    if (bun !== pinnedBun) {
+      throw new Error(
+        `relocking ${c.id} needs the pinned Bun ${pinnedBun}, but this is Bun ${bun}`,
+      )
+    }
     const packageJson = toolPackageJson(
       readFile(`${c.install.dir}/package.json`),
       c.upstream.package,
@@ -1572,14 +1604,22 @@ export function relockTools(
       writeFileSync(join(scratch, 'package.json'), packageJson)
       relock(scratch)
       const lock = readFileSync(join(scratch, 'bun.lock'), 'utf8')
+      checkLockedSet(lock, c.upstream.package, c.install.dir)
+      const packages = lockedPackages(lock, c.upstream.package)
+      const before = new Set((was?.install?.packages ?? []).map((p) => p.name))
+      const after = new Set(packages.map((p) => p.name))
+      changes.push({
+        id: c.id,
+        dir: c.install.dir,
+        bun,
+        added: [...after].filter((n) => !before.has(n)),
+        removed: [...before].filter((n) => !after.has(n)),
+        installScripts: packages
+          .filter((p) => p.hasInstallScript)
+          .map((p) => p.name),
+      })
       files.push({ dir: c.install.dir, packageJson, lock })
-      return {
-        ...c,
-        install: {
-          ...c.install,
-          packages: lockedPackages(lock, c.upstream.package),
-        },
-      }
+      return { ...c, install: { ...c.install, packages } }
     } finally {
       rmSync(scratch, { recursive: true, force: true })
     }
@@ -1587,7 +1627,34 @@ export function relockTools(
   return {
     inventory: guestComponentsSchema.parse({ ...next, components }),
     files,
+    changes,
   }
+}
+
+/** The PR body's account of each regenerated lockfile. */
+export function formatLockChanges(changes: LockChange[]): string[] {
+  if (changes.length === 0) return []
+  const list = (xs: string[]) => xs.map((x) => `\`${x}\``).join(', ')
+  const lines = ['', '### Lockfiles regenerated', '']
+  for (const c of changes) {
+    const moved = [
+      ...(c.added.length ? [`added ${list(c.added)}`] : []),
+      ...(c.removed.length ? [`removed ${list(c.removed)}`] : []),
+    ]
+    lines.push(
+      `- **${c.id}** (\`${c.dir}/bun.lock\`, Bun ${c.bun}): ${moved.length ? moved.join('; ') : 'the same packages, new versions'}`,
+    )
+    if (c.installScripts.length) {
+      lines.push(
+        `  - declare install scripts, which do not run (no trustedDependencies): ${list(c.installScripts)}`,
+      )
+    }
+  }
+  lines.push(
+    '',
+    "Bun's registry requests for a relock carry Bun's own User-Agent; Bun has no setting for it.",
+  )
+  return lines
 }
 
 /**
@@ -2111,6 +2178,8 @@ export interface SyncPrOptions {
   updaterBotLogin?: string
   /** Regenerates a tool's bun.lock (default: `bun install --lockfile-only`). */
   relock?: Relock
+  /** The Bun doing it (default: the one running this). */
+  bunVersion?: string
 }
 
 export interface SyncPrResult {
@@ -2292,12 +2361,17 @@ export function syncUpdatePr(
   )
   // A tool's new version comes with a lockfile made for it from main's
   // package.json; its packages go in the inventory.
-  const { inventory: merged, files: toolFiles } = relockTools(
+  const {
+    inventory: merged,
+    files: toolFiles,
+    changes: lockChanges,
+  } = relockTools(
     root,
     mainInventory,
     applyUpdates(mainInventory, combinedUpdates),
     (path) => runCmdRaw(['git', 'show', `origin/main:${path}`], root),
     options?.relock,
+    options?.bunVersion,
   )
   const cumulative = diffComponents(mainInventory, merged)
   if (cumulative.length === 0) {
@@ -2356,12 +2430,17 @@ export function syncUpdatePr(
     ? newlyAddedUpdates.length > 0
       ? mergePrBody(
           existing.body ?? '',
-          formatPrBody(summary.lane, newlyAddedUpdates, summary.errors),
+          formatPrBody(
+            summary.lane,
+            newlyAddedUpdates,
+            summary.errors,
+            lockChanges,
+          ),
         )
       : existing.body?.trim()
         ? existing.body
-        : formatPrBody(summary.lane, cumulative, summary.errors)
-    : formatPrBody(summary.lane, combinedUpdates, summary.errors)
+        : formatPrBody(summary.lane, cumulative, summary.errors, lockChanges)
+    : formatPrBody(summary.lane, combinedUpdates, summary.errors, lockChanges)
 
   for (const f of toolFiles) {
     mkdirSync(join(root, f.dir), { recursive: true })

@@ -65,16 +65,20 @@ opens the next section.
   `codex-code-mode-host`. Now each tool is a package directory
   (`package.json` with the exact version, `bun.lock` with every package it
   pulls in, per platform, by the registry's sha512), installed by
-  `bun install --frozen-lockfile` into `/opt/tools/<name>`, with
-  `/usr/local/bin/claude` and `/usr/local/bin/codex` linking to the
-  packages' own bins. No install script runs. Same versions (Claude Code
-  2.1.331, Codex 0.173.0); the image is about 45 MB larger (Codex's package
-  also carries `rg`, `bwrap` and its voice host).
+  `bun install --frozen-lockfile --production --ignore-scripts` into
+  `/opt/tools/<name>`. `/usr/local/bin/claude` links to Claude Code's native
+  binary; `/usr/local/bin/codex` runs Codex's JS launcher with the image's
+  Bun, not Node. No install script runs (`"trustedDependencies": []` and
+  `--ignore-scripts`). Neither CLI updates itself:
+  `/etc/claude-code/managed-settings.json` sets `DISABLE_AUTOUPDATER=1`, and
+  `/etc/codex/config.toml` sets `check_for_update_on_startup = false`. Same
+  versions (Claude Code 2.1.331, Codex 0.173.0); the image is about 45 MB
+  larger (Codex's package also carries `rg`, `bwrap` and its voice host).
 - **`guest-agent/components.json` and a release's `<version>/components.json`:
   the `claude` and `codex` entries** have no `sha256` map any more. Instead:
   `upstream` is `{ "type": "npm", "package": …, "distTag"?: "stable" }`, and
-  `install` is `{ "manager": "bun", "dir", "prefix", "bin",
-  "trustedDependencies": [], "packages": [{ "name", "package", "version",
+  `install` is `{ "manager": "bun", "dir", "prefix", "bin", "entry":
+  "link" | "bun", "trustedDependencies": [], "packages": [{ "name", "package", "version",
   "integrity", "os"?, "cpu"?, "libc"?, "hasInstallScript"? }] }`, the tool's
   own package first. Readers of the inventory (the /inside page) read
   versions and integrity from there.
@@ -83,7 +87,11 @@ opens the next section.
   `@openai/codex`'s `latest`). The PR bumps the tool's `package.json`,
   regenerates its `bun.lock` with `bun install --lockfile-only` (the pinned
   Bun, against the registry) and lists the new lockfile's packages in the
-  inventory, in one commit. The per-asset digest checks for these tools
+  inventory, in one commit, and the PR body names the packages the relock
+  added or removed and any that declare install scripts. Every tool is
+  relocked when the pinned Bun moves, with that Bun (the propose jobs set up
+  the proposal's Bun), and a relock that pulls in anything but the tool and
+  its platform packages is refused. The per-asset digest checks for these tools
   (Claude Code's release manifest, Codex's GitHub assets) are gone; both stay
   in the hourly lane.
 
@@ -93,10 +101,16 @@ opens the next section.
   guest image, with its version** (`ubuntu.installed.x64` and `.arm64`:
   `[{ "package", "version" }]`, from `dpkg-query` at image build;
   `bun scripts/guest-components.ts --publish`).
-- **`guest-agent/tools-check.sh`: the agent CLIs are checked as installed,
+- **`guest-agent/tools-check.sh`: each agent CLI makes a real tool call,
   offline**, in every rootfs build (`scripts/build-vm-guest.sh`) and inside a
-  task VM (vm-linux CI): each CLI's version, `claude doctor`, and Codex
-  starting its code-mode host (found by Codex itself) which answers `--help`.
+  task VM (vm-linux CI): with Ava's flags, against a stand-in model API on
+  127.0.0.1, a fresh nonce comes back through Claude Code's Bash tool and
+  Codex's exec tool in its code-mode host. Also each CLI's version and its
+  own doctor. No account, no secret.
+- **`bun scripts/guest-components.ts --check-installed`**: every rootfs build
+  fails unless the image installed exactly each lockfile's packages for its
+  platform (a platform package that 404'd, or a musl build next to the glibc
+  one, both used to install without an error).
 - **The release archive pins the VM manifest** (`mirab-<platform>.tar.gz`,
   `lib/release.json` `vm_manifest`; `src/isolation/image.ts`
   `VM_MANIFEST_PINS`). A packaged mirab refuses a

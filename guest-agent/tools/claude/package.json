@@ -4,5 +4,6 @@
   "description": "Claude Code in the mirab guest image: Anthropic's npm package, installed at image build from bun.lock (guest-agent/rootfs.Dockerfile).",
   "dependencies": {
     "@anthropic-ai/claude-code": "2.1.331"
-  }
+  },
+  "trustedDependencies": []
 }

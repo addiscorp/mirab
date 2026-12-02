@@ -90,8 +90,32 @@ if [ ! -s "$out/rootfs.ext4" ]; then
   done <"$ctx/tools.tsv"
   image="$tag-rootfs"
   build_rootfs_image "$ctx"
-  # The agent CLIs work as installed, offline: versions, their own install
-  # checks, and Codex starting its code-mode host (guest-agent/tools-check.sh,
+  # Bun installed exactly each lockfile's packages for this platform: a
+  # platform package that 404'd is only a warning to Bun, and a lockfile
+  # without libc fields installs the musl build too.
+  case "$(docker info --format '{{.Architecture}}')" in
+    x86_64) tool_arch=x64 ;;
+    aarch64) tool_arch=arm64 ;;
+    *) echo "build-vm-guest: no agent CLIs for this architecture" >&2; exit 1 ;;
+  esac
+  docker run --rm --network none "$image" bun -e '
+    const fs = require("fs"); const out = {};
+    for (const id of fs.readdirSync("/opt/tools")) {
+      const nm = "/opt/tools/" + id + "/node_modules"; const list = [];
+      for (const e of fs.readdirSync(nm)) {
+        if (e.startsWith(".")) continue;
+        const names = e.startsWith("@") ? fs.readdirSync(nm + "/" + e).map((n) => e + "/" + n) : [e];
+        for (const n of names) {
+          const p = JSON.parse(fs.readFileSync(nm + "/" + n + "/package.json", "utf8"));
+          list.push({ name: n, package: p.name, version: p.version });
+        }
+      }
+      out[id] = list;
+    }
+    console.log(JSON.stringify(out));' >"$ctx/installed.json"
+  bun "$here/scripts/guest-components.ts" --check-installed "$tool_arch" "$ctx/installed.json"
+  # Each agent CLI makes a real tool call, offline, as the runtime user, with
+  # Ava's flags, against a stand-in model API (guest-agent/tools-check.sh,
   # also run inside a VM by src/task.e2e.test.ts).
   docker run --rm -i --network none --user 1000:1000 "$image" \
     sh -s "$codex_version" "$claude_version" <"$here/guest-agent/tools-check.sh"

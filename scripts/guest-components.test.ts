@@ -16,13 +16,17 @@ import {
   getComponent,
   kernelSpec,
   loadGuestComponents,
+  checkInstalled,
+  expectedInstalled,
   lockedPackages,
   parseDpkgList,
   PLAIN_SEMVER_RE,
   publishedInventory,
+  toolInstallCommand,
   toolSpecs,
   type GuestComponents,
 } from './guest-components'
+import { registryEnv, startRegistry } from './fixtures/npm-registry'
 
 const ROOT = join(import.meta.dir, '..')
 const tmpRoot = join(ROOT, '.tmp')
@@ -186,10 +190,18 @@ describe('guest-agent/components.json inventory', () => {
       expect(dockerfile).toContain(
         `COPY tools/${id}/package.json tools/${id}/bun.lock /opt/tools/${id}/`,
       )
-      expect(dockerfile).toContain(
-        `ln -s /opt/tools/${id}/node_modules/.bin/${id} /usr/local/bin/${id}`,
-      )
     }
+    // Claude Code's bin is its native binary; Codex's JS launcher runs on Bun.
+    expect(dockerfile).toContain(
+      'ln -s /opt/tools/claude/node_modules/.bin/claude /usr/local/bin/claude',
+    )
+    expect(dockerfile).toContain(
+      `printf '#!/bin/sh\\nexec /usr/local/bin/bun /opt/tools/codex/node_modules/@openai/codex/bin/codex.js "$@"\\n' > /usr/local/bin/codex`,
+    )
+    // Install scripts off twice over while no package is trusted.
+    expect(toolInstallCommand([])).toBe(
+      'bun install --frozen-lockfile --production --ignore-scripts',
+    )
     // Nothing copied out of release archives any more.
     expect(dockerfile).not.toContain('downloads.claude.ai')
     expect(dockerfile).not.toContain('openai/codex/releases')
@@ -211,22 +223,33 @@ describe('guest-agent/components.json inventory', () => {
         (d) =>
           edit(d, 'guest-agent/rootfs.Dockerfile', (s) =>
             s.replace(
-              'bun install --frozen-lockfile --production --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && ln -s /opt/tools/claude',
-              'bun install --production --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && ln -s /opt/tools/claude',
+              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && ln -s /opt/tools/claude',
+              'bun install --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && ln -s /opt/tools/claude',
             ),
           ),
-        /must include 'bun install --frozen-lockfile --production'/,
+        /must include 'bun install --frozen-lockfile --production --ignore-scripts'/,
       ],
       [
-        'install scripts turned off',
+        'install scripts left on',
         (d) =>
           edit(d, 'guest-agent/rootfs.Dockerfile', (s) =>
             s.replace(
-              'bun install --frozen-lockfile --production --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && ln -s /opt/tools/codex',
-              'bun install --frozen-lockfile --production --ignore-scripts \\\n && rm -rf /tmp/bun-cache \\\n && ln -s /opt/tools/codex',
+              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && printf',
+              'bun install --frozen-lockfile --production --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && printf',
             ),
           ),
-        /changes what its lockfile says/,
+        /must include 'bun install --frozen-lockfile --production --ignore-scripts'/,
+      ],
+      [
+        'Codex back on Node',
+        (d) =>
+          edit(d, 'guest-agent/rootfs.Dockerfile', (s) =>
+            s.replace(
+              /&& printf '#!\/bin\/sh.*\/usr\/local\/bin\/codex \\\n/,
+              '&& ln -s /opt/tools/codex/node_modules/.bin/codex /usr/local/bin/codex \\\n',
+            ),
+          ),
+        /must include 'printf/,
       ],
       [
         'a tool directory the inventory does not list',
@@ -295,11 +318,46 @@ describe('guest-agent/components.json inventory', () => {
         (d) =>
           edit(d, 'guest-agent/tools/claude/package.json', (s) =>
             s.replace(
-              /\n}\n$/,
-              ',\n  "trustedDependencies": ["@anthropic-ai/claude-code"]\n}\n',
+              '"trustedDependencies": []',
+              '"trustedDependencies": ["@anthropic-ai/claude-code"]',
             ),
           ),
         /trusts .*claude-code.* but components\.json lists \[\]/,
+      ],
+      [
+        'no trustedDependencies at all (Bun then trusts its built-in list)',
+        (d) =>
+          edit(d, 'guest-agent/tools/codex/package.json', (s) =>
+            s.replace(',\n  "trustedDependencies": []', ''),
+          ),
+        /must list trustedDependencies/,
+      ],
+      [
+        'a lockfile without libc fields (Bun 1.4.0 wrote none)',
+        (d) =>
+          edit(d, 'guest-agent/tools/claude/bun.lock', (s) =>
+            s.replace(/, "libc": "(glibc|musl)"/g, ''),
+          ),
+        /claude-code-linux-arm64 has no libc, but linux-arm64 has 2 builds/,
+      ],
+      [
+        'a lockfile without one of its platform packages',
+        (d) =>
+          edit(d, 'guest-agent/tools/codex/bun.lock', (s) =>
+            s.replace(/\n\s*"@openai\/codex-linux-x64": \[[^\n]*\],\n/, '\n'),
+          ),
+        /must hold @openai\/codex and its platform packages only; missing: @openai\/codex-linux-x64/,
+      ],
+      [
+        'a lockfile with a package the tool does not name',
+        (d) =>
+          edit(d, 'guest-agent/tools/codex/bun.lock', (s) =>
+            s.replace(
+              '"packages": {',
+              '"packages": {\n    "left-pad": ["left-pad@1.3.0", "", {}, "sha512-AAAA"],',
+            ),
+          ),
+        /platform packages only; extra: left-pad/,
       ],
       [
         'Ubuntu packages written into the repo inventory',
@@ -438,4 +496,124 @@ describe('guest-agent/components.json inventory', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+})
+
+describe('what Bun installs at image build', () => {
+  test('the image must hold exactly its lockfile’s packages for its platform', () => {
+    const tools = toolSpecs(loadGuestComponents())
+    const listing = (arch: 'x64' | 'arm64') =>
+      Object.fromEntries(
+        tools.map((t) => [
+          t.id,
+          expectedInstalled(t.install.packages, arch).map((p) => ({
+            name: p.name,
+            package: p.package,
+            version: p.version,
+          })),
+        ]),
+      )
+    // Today: the wrapper and the one glibc build, per tool and arch.
+    for (const arch of ['x64', 'arm64'] as const) {
+      const l = listing(arch)
+      expect(l.claude!.map((p) => p.name)).toEqual([
+        '@anthropic-ai/claude-code',
+        `@anthropic-ai/claude-code-linux-${arch}`,
+      ])
+      expect(l.codex!.map((p) => p.name)).toEqual([
+        '@openai/codex',
+        `@openai/codex-linux-${arch}`,
+      ])
+      expect(() => checkInstalled(tools, arch, l)).not.toThrow()
+    }
+    // A platform package that 404'd (Bun only warns): the wrapper alone.
+    const missing = listing('x64')
+    missing.codex = missing.codex!.slice(0, 1)
+    expect(() => checkInstalled(tools, 'x64', missing)).toThrow(
+      /\/opt\/tools\/codex: installed \[@openai\/codex @openai\/codex@0\.173\.0\], but its lockfile says/,
+    )
+    // A lockfile without libc fields: the musl build as well.
+    const musl = listing('x64')
+    musl.claude!.push({
+      name: '@anthropic-ai/claude-code-linux-x64-musl',
+      package: '@anthropic-ai/claude-code-linux-x64-musl',
+      version: '2.1.331',
+    })
+    expect(() => checkInstalled(tools, 'x64', musl)).toThrow(
+      /\/opt\/tools\/claude: installed .*linux-x64-musl/,
+    )
+    // Another version than the lockfile's.
+    const other = listing('arm64')
+    other.claude![0]!.version = '2.1.330'
+    expect(() => checkInstalled(tools, 'arm64', other)).toThrow(
+      /claude-code@2\.1\.330\b.*lockfile says/,
+    )
+  })
+
+  test('no install script runs, the way the Dockerfile installs, even for a package someone trusts', async () => {
+    // A stand-in registry serves a package whose postinstall leaves a mark.
+    // (Bun's built-in allow-list, which an absent trustedDependencies field
+    // falls back to, applies only to packages from the npm registry itself,
+    // so --check refuses an absent field instead: see the lockfile tests.)
+    mkdirSync(tmpRoot, { recursive: true })
+    const dir = mkdtempSync(join(tmpRoot, 'install-scripts-'))
+    const mark = join(dir, 'postinstall-ran')
+    const registry = await startRegistry(join(dir, 'registry'), [
+      {
+        name: 'esbuild',
+        version: '0.25.0',
+        json: {
+          scripts: { postinstall: `touch ${mark}` },
+          hasInstallScript: true,
+        },
+      },
+    ])
+    try {
+      const install = (name: string, pkg: object, args: string[]) => {
+        const at = join(dir, name)
+        mkdirSync(at)
+        writeFileSync(join(at, 'package.json'), JSON.stringify(pkg))
+        const env = registryEnv(registry, join(dir, 'cache'))
+        const lock = Bun.spawnSync(['bun', 'install', '--lockfile-only'], {
+          cwd: at,
+          env,
+        })
+        expect(lock.exitCode).toBe(0)
+        const r = Bun.spawnSync(['bun', ...args], { cwd: at, env })
+        expect(r.exitCode).toBe(0)
+        return existsSync(mark)
+      }
+      const deps = { dependencies: { esbuild: '0.25.0' } }
+      const ours = toolInstallCommand([]).split(' ').slice(1)
+      // The harness sees a script run: trusted, without --ignore-scripts.
+      expect(
+        install('trusted', { ...deps, trustedDependencies: ['esbuild'] }, [
+          'install',
+          '--frozen-lockfile',
+        ]),
+      ).toBe(true)
+      rmSync(mark)
+      // Ours: an empty list, and the Dockerfile's own command.
+      expect(install('ours', { ...deps, trustedDependencies: [] }, ours)).toBe(
+        false,
+      )
+      // --ignore-scripts holds even if a package.json trusted one.
+      expect(
+        install(
+          'trusted-but-ignored',
+          { ...deps, trustedDependencies: ['esbuild'] },
+          ours,
+        ),
+      ).toBe(false)
+      // And the empty list alone blocks it.
+      expect(
+        install('empty-list', { ...deps, trustedDependencies: [] }, [
+          'install',
+          '--frozen-lockfile',
+        ]),
+      ).toBe(false)
+    } finally {
+      registry.stop()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 60_000)
 })
