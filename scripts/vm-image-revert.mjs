@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process'
 
 const image = 'src/isolation/image.ts'
 const index = 'src/isolation/index.ts'
+const guest = 'src/isolation/guest-image.ts'
 const mutations = [
   [
     'packed sha256',
@@ -26,32 +27,159 @@ const mutations = [
     'different unpacked bytes',
   ],
   [
+    'signature checked',
+    image,
+    [
+      [
+        "if (!(await verifyGuestSignature(raw, sigText.toString('utf8'), publicKey)))",
+        'if (false)',
+      ],
+    ],
+    'changed after it was signed',
+  ],
+  [
+    'signature checked (another key)',
+    image,
+    [
+      [
+        "if (!(await verifyGuestSignature(raw, sigText.toString('utf8'), publicKey)))",
+        'if (false)',
+      ],
+    ],
+    'signed by another key',
+  ],
+  [
+    'signature present',
+    image,
+    [['  if (!sigText)\n', '  if (false)\n']],
+    'missing or malformed signature',
+  ],
+  [
+    'signature format',
+    guest,
+    [['if (!sig) return false', 'if (!sig) return true']],
+    'missing or malformed signature',
+  ],
+  [
     'version',
     image,
     [['if (manifest.version !== version)', 'if (false)']],
-    'another mirab version',
+    'served as another version',
   ],
   [
     'protocol',
-    image,
-    [['if (manifest.protocol !== GUEST_PROTOCOL)', 'if (false)']],
+    guest,
+    [['if (image.protocol !== protocol)', 'if (false)']],
     'another guest protocol',
+  ],
+  [
+    'min mirab',
+    guest,
+    [['if (compareSemver(mirab, image.min_mirab) < 0)', 'if (false)']],
+    'another guest protocol',
+  ],
+  [
+    'downgrade',
+    image,
+    [
+      [
+        'if (recorded && epoch < guestVersionEpoch(recorded)!) {',
+        'if (false) {',
+      ],
+    ],
+    'older version is refused',
+  ],
+  [
+    'version format',
+    guest,
+    [['return mstDate(epoch) === m[1] ? epoch : undefined', 'return epoch']],
+    'MST date',
+  ],
+  [
+    'key rotation',
+    image,
+    [
+      [
+        'if (record.key !== keyFingerprint(trust.publicKey)) return undefined',
+        '',
+      ],
+    ],
+    'trusted only under the key',
+  ],
+  [
+    'damaged stamp',
+    image,
+    [['  if (trust.damaged) return undefined\n', '']],
+    'damaged stamp refuses every VM image',
+  ],
+  [
+    'floor',
+    image,
+    [['if (epoch < guestVersionEpoch(o.floor)!) {', 'if (false) {']],
+    'floors',
+  ],
+  [
+    'record floor',
+    image,
+    [
+      [
+        'if (recorded && epoch < guestVersionEpoch(recorded)!) {',
+        'if (false) {',
+      ],
+    ],
+    'file missing still refuses',
+  ],
+  [
+    'protocol pointer',
+    image,
+    [
+      [
+        '`${base}/${protocolLatestPath(GUEST_PROTOCOL)}`',
+        '`${base}/latest.json`',
+      ],
+    ],
+    'per-protocol latest',
+  ],
+  [
+    'unpacked cap',
+    image,
+    [['if (n > want.unpacked.size)', 'if (false)']],
+    'unpacks to more than',
+  ],
+  [
+    'stale latest',
+    image,
+    [['if (days > GUEST_STALE_DAYS)', 'if (false)']],
+    'look frozen',
+  ],
+  [
+    'incompatible reason',
+    index,
+    [
+      [
+        '...(e instanceof VmImageIncompatible ? { vmIncompatible: true } : {}),',
+        '',
+      ],
+    ],
+    'image_incompatible',
+    'src/control/server.test.ts',
   ],
   [
     'offline cache',
     image,
     [
-      [
-        "if (releaseImageInstalled(o.configDir, version, platform)) return 'installed'",
-        '',
-      ],
+      ['if (installed && (o.version || !o.update)) {', 'if (false) {'],
+      ["if (now && (o.version || !o.update)) return 'installed'", ''],
     ],
-    'works offline when cached',
+    'later uses stay offline',
   ],
   [
     'hand-built image',
     image,
-    [["if (localImageInstalled(o.configDir)) return 'local'", '']],
+    [
+      ["  if (localImageInstalled(o.configDir)) return 'local'\n", ''],
+      ["  if (localImageInstalled(o.configDir)) return 'local'\n", ''],
+    ],
     'hand-built image',
   ],
   [
@@ -63,7 +191,13 @@ const mutations = [
 ]
 mkdirSync('.tmp', { recursive: true })
 let failed = 0
-for (const [name, file, replacements, filter] of mutations) {
+for (const [
+  name,
+  file,
+  replacements,
+  filter,
+  testFile = 'src/isolation/image.test.ts',
+] of mutations) {
   if (
     process.argv[2] &&
     !name.toLowerCase().includes(process.argv[2].toLowerCase())
@@ -81,11 +215,10 @@ for (const [name, file, replacements, filter] of mutations) {
         original,
       ),
     )
-    const result = spawnSync(
-      'bun',
-      ['test', 'src/isolation/image.test.ts', '-t', filter],
-      { encoding: 'utf8', timeout: 60000 },
-    )
+    const result = spawnSync('bun', ['test', testFile, '-t', filter], {
+      encoding: 'utf8',
+      timeout: 60000,
+    })
     writeFileSync(
       `.tmp/revert-vm-image-${name.replace(/[^a-z0-9]+/gi, '-')}.log`,
       result.stdout + result.stderr,

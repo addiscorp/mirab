@@ -28,7 +28,7 @@ order. A frame with `event` is something mirab says unprompted.
 
 | Operations | |
 |---|---|
-| `hello`, `availability`, `prepare` | Protocol check; whether VMs can run here, with a typed reason; fetching the VM image ahead of the first VM (below) |
+| `hello`, `availability`, `image_info`, `prepare` | Protocol check; whether VMs can run here, with a typed reason; what the VM image is and its sizes; fetching it ahead of the first VM (below) |
 | `manifest` | The agent in a project, read in a VM, and what waits for approval |
 | `start`, `stop`, `sessions`, `send` | Agent sessions, as `mirab dev` runs them |
 | `requests`, `decide` | What the gateway holds, and a person's answer |
@@ -38,38 +38,55 @@ order. A frame with `event` is something mirab says unprompted.
 
 ## Before the first VM: `availability` and `prepare`
 
-A VM boots this mirab's published guest image (kernel and rootfs, and on a
-Mac the `mirab-vz` helper, unless mirab ships its own in `libexec/`, as the
-macOS archives do), fetched once into `<config dir>/vm` and used offline
-after. `availability` says whether a VM can boot now, and downloads nothing:
+A VM boots the published guest image, mirab-guest (kernel and rootfs, and on
+a Mac the `mirab-vz` helper, unless mirab ships its own in `libexec/`, as the
+macOS archives do): a rolling release with a `latest` version, signed, and
+fetched into `<config dir>/vm` (docs/VM.md, "Published images"). VM starts use
+the installed image offline. `availability` says whether a VM can boot now,
+and downloads nothing:
 
 ```json
 {"id":2,"op":"availability","params":{}}
-{"id":2,"ok":true,"result":{"available":false,"backend":"firecracker","reason":"image_missing","detail":"the VM image for mirab 0.2.3 (linux-x64) is not in /home/me/.mirab/vm yet; prepare fetches and verifies it"}}
+{"id":2,"ok":true,"result":{"available":false,"backend":"firecracker","reason":"image_missing","detail":"no VM image this mirab can run (linux-x64) is in /home/me/.mirab/vm yet; prepare fetches and verifies the latest mirab-guest"}}
 ```
 
 | `reason` | Means | `prepare` |
 |---|---|---|
-| `image_missing` | The published image isn't installed (or a kernel or rootfs `isolation.json` names is missing) | fetches the published one |
+| `image_missing` | No published image this mirab can run is installed (or a kernel or rootfs `isolation.json` names is missing) | fetches the latest |
 | `backend_unavailable` | No hypervisor (macOS), or no Firecracker, mke2fs or writable `/dev/kvm` (Linux) | can't help |
 | `not_configured` | No image is published for this platform, and `isolation.json` names none | can't help |
 
-`prepare` fetches the published image if it isn't installed, checks every
-file against the release's manifest (sha256, compressed and unpacked) before
-it replaces anything (a packaged mirab first checks the manifest itself
-against the sha256 its archive pins, and refuses another: docs/VM.md, "The
-archive pins the manifest"), and then answers as `availability` does, or with
-`image_unavailable` when the image couldn't be fetched or was refused
-(`detail` says why; nothing was installed). Installed already, it answers at
-once with no network. On a platform with no published image it fetches
-nothing and answers as `availability` does (`not_configured`, or available
-with a hand-built image).
+`prepare` reads mirab-guest's `latest`, and when it is newer than the
+installed image (or none is installed) fetches it: it verifies the
+manifest's Ed25519 signature with the key in mirab's source before reading
+it, checks the manifest's guest protocol and minimum mirab, then every file
+against the manifest (sha256, compressed and unpacked) before it replaces
+anything. Then it answers as `availability` does, or with
+`image_unavailable` when nothing usable could be fetched (`detail` says why:
+offline, refused signature, a file that isn't the manifest's; nothing was
+installed). With an image installed it never fails for the update: it keeps
+that image and says why in a `prepare_log` line when `latest` can't be
+reached, is older than the installed one (a downgrade is never taken from
+`latest`), or needs a newer mirab or another guest protocol. On a platform
+with no published image it fetches nothing and answers as `availability`
+does (`not_configured`, or available with a hand-built image).
 
 Call it before the first `task`, so the download (about 400 MB, with Claude
-Code and Codex in the image) doesn't run inside the task's start, **and again
-after every mirab update**: each mirab version boots its own image, so after
-an update `availability` says `image_missing` until `prepare` fetches the new
-one.
+Code and Codex in the image) doesn't run inside the task's start, and
+whenever you want the newest image (at startup, say): an image that is
+already latest costs one small request (its protocol's `latest.json`) and no
+events. `{"op":"prepare","params":{"version":"v2026-12-02-1796225574"}}`
+installs that version instead: a pin, or a rollback (it may be older than
+the installed one). `reason` is `image_incompatible`, not
+`image_unavailable`, when the image asked for needs a newer mirab: update
+mirab rather than retry.
+
+`image_info` (`params`: optional `version`) says what `prepare` would
+install before anything is downloaded: it reads the pointer and the signed
+manifest (a few KB) and answers `version`, `compatible` (and `detail` when
+not, or when `prepare` would keep the installed image), `download_bytes`
+and `disk_bytes` for this machine, `installed` and `current`. A mirab
+without it answers `bad_request`.
 
 - **One download.** Every `prepare`, and every VM start (`task`, `start`,
   `mirab spawn --vm`), shares one download: in one `mirab control` process,
@@ -83,18 +100,17 @@ one.
   are removed. A download that sends no bytes for 60 s fails with
   `image_unavailable`; a slow one that keeps sending is never cut off. Partial files a killed process left are removed by the
   next download.
-- **`image_unavailable` with "HTTP 404, no image was published for this
-  version"** is final for this mirab version (a checkout, or a canary whose
-  image job failed): retrying won't help until mirab is updated.
+- **`image_unavailable` that says the image "needs mirab X or newer" or
+  speaks another protocol** with nothing installed: update mirab.
 - **A mirab older than 0.2.3** answers `prepare` with `bad_request` ("no
   operation prepare").
 
 ```json
 {"id":3,"op":"prepare","params":{}}
-{"event":"prepare_log","line":"downloading the VM image for mirab 0.2.3 (linux-x64, 290 MB) into /home/me/.mirab/vm"}
+{"event":"prepare_log","line":"downloading the VM image mirab-guest v2026-12-02-1796225574 (linux-x64, 290 MB) into /home/me/.mirab/vm"}
 {"event":"prepare_progress","file":"kernel","done":1048576,"total":9437184,"image_done":1048576,"image_total":304087040}
 {"event":"prepare_progress","file":"rootfs","done":294649856,"total":294649856,"image_done":304087040,"image_total":304087040}
-{"event":"prepare_log","line":"VM image for mirab 0.2.3 verified and installed"}
+{"event":"prepare_log","line":"VM image mirab-guest v2026-12-02-1796225574 verified and installed"}
 {"id":3,"ok":true,"result":{"available":true,"backend":"firecracker"}}
 ```
 

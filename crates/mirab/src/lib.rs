@@ -60,7 +60,8 @@ pub use error::Error;
 pub use events::EventStream;
 pub use protocol::{
     AvailabilityResult, AvailabilityResultReason, ChannelMessage, ControlErrorCode, Decision,
-    Event, GuestEntry, HeldRequest, HeldRequestEntry, HeldStatus, Manifest, ManifestResult,
-    PROTOCOL, PendingReach, PrepareResult, PrepareResultReason, SessionInfo, SpawnStopResult,
-    SpawnedSession, StopResult, SyncSummary, TaskEndReason, TaskParamsRoute, TaskRequest,
+    Event, GuestEntry, HeldRequest, HeldRequestEntry, HeldStatus, ImageInfoResult, Manifest,
+    ManifestResult, PROTOCOL, PendingReach, PrepareResult, PrepareResultReason, SessionInfo,
+    SpawnStopResult, SpawnedSession, StopResult, SyncSummary, TaskEndReason, TaskParamsRoute,
+    TaskRequest,
 };

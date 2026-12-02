@@ -23,7 +23,7 @@ import { join, resolve } from 'node:path'
 import { vmImagePaths } from '../src/isolation'
 import { GUEST_PROTOCOL } from '../src/isolation/session'
 import { kernelSpec, loadGuestComponents } from './guest-components'
-import { buildGuest } from './vm-release'
+import { buildGuest, enableVm } from './vm-release'
 
 const ROOT = resolve(import.meta.dir, '..')
 
@@ -102,19 +102,16 @@ try {
 
   // isolation.json: enable `vm` with the default paths unless the owner set it up already.
   const isolation = join(configDir, 'isolation.json')
-  const current = existsSync(isolation)
-    ? JSON.parse(await readFile(isolation, 'utf8'))
-    : {}
-  if (!current.vm) {
-    current.vm = {}
-    await writeFile(isolation, JSON.stringify(current, null, 2) + '\n')
+  if (await enableVm(configDir))
     console.error(`vm:image: enabled vm in ${isolation}`)
-  } else
+  else {
+    const current = JSON.parse(await readFile(isolation, 'utf8'))
     for (const key of ['kernel', 'rootfs'] as const)
       if (current.vm[key] && resolve(current.vm[key]) !== paths[key])
         console.error(
           `vm:image: note: ${isolation} sets vm.${key} to ${current.vm[key]}; remove it to use ${paths[key]}`,
         )
+  }
   console.log(JSON.stringify(manifest, null, 2))
 } catch (e) {
   failure ??= (e as Error).message

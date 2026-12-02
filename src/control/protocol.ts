@@ -184,26 +184,53 @@ export const operations = {
       detail: z.string().optional(),
     }),
   },
-  /** Fetches and verifies this mirab's published VM image into the config
-   *  directory if it isn't there (`prepare_progress` and `prepare_log`
-   *  events while it downloads), then answers as `availability` does.
-   *  Installed already: answers at once, with no network. */
+  /** Fetches and verifies the latest mirab-guest image into the config
+   *  directory when it is newer than the installed one, or none is installed
+   *  (`prepare_progress` and `prepare_log` events while it downloads), then
+   *  answers as `availability` does. With an image installed, it keeps that
+   *  one when `latest` can't be reached, is older, or needs a newer mirab
+   *  (a `prepare_log` line says why). `version` installs that mirab-guest
+   *  version instead (a pin, or a rollback: it may be older). */
   prepare: {
-    params: Empty,
+    params: z.object({ version: z.string().optional() }),
     result: z.object({
       ...availabilityFields,
       /** `image_unavailable`: the image couldn't be fetched or was refused
-       *  (offline, not published, a sha256 that isn't the manifest's);
-       *  `detail` says which. Nothing was installed. */
+       *  (offline, not published, a manifest whose signature doesn't verify,
+       *  a sha256 that isn't the manifest's); `image_incompatible`: the
+       *  image asked for (or the newest for this mirab's guest protocol)
+       *  needs a newer mirab, so update mirab rather than retry. `detail`
+       *  says which. Nothing was installed. */
       reason: z
         .enum([
           'not_configured',
           'image_missing',
           'backend_unavailable',
           'image_unavailable',
+          'image_incompatible',
         ])
         .optional(),
       detail: z.string().optional(),
+    }),
+  },
+  /** What `prepare` would install, before it downloads anything: reads the
+   *  pointer and the signed manifest (a few KB), never an image file. */
+  image_info: {
+    params: z.object({ version: z.string().optional() }),
+    result: z.object({
+      /** The mirab-guest version `prepare` would install, or keep. */
+      version: z.string(),
+      /** This mirab can run it. */
+      compatible: z.boolean(),
+      /** Why not, or why `prepare` would keep the installed image. */
+      detail: z.string().optional(),
+      /** Compressed bytes `prepare` would download, and bytes on disk once
+       *  unpacked, for this machine. */
+      download_bytes: z.number().int(),
+      disk_bytes: z.number().int(),
+      /** The version installed now, if any; `current`: it is this one. */
+      installed: z.string().optional(),
+      current: z.boolean(),
     }),
   },
   file_put: {

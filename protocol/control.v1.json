@@ -96,7 +96,11 @@
           "properties": {
             "params": {
               "type": "object",
-              "properties": {},
+              "properties": {
+                "version": {
+                  "type": "string"
+                }
+              },
               "additionalProperties": false
             },
             "result": {
@@ -114,7 +118,8 @@
                     "not_configured",
                     "image_missing",
                     "backend_unavailable",
-                    "image_unavailable"
+                    "image_unavailable",
+                    "image_incompatible"
                   ]
                 },
                 "detail": {
@@ -124,6 +129,63 @@
               "required": [
                 "available",
                 "backend"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "params",
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        "image_info": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "properties": {
+                "version": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "version": {
+                  "type": "string"
+                },
+                "compatible": {
+                  "type": "boolean"
+                },
+                "detail": {
+                  "type": "string"
+                },
+                "download_bytes": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "disk_bytes": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "installed": {
+                  "type": "string"
+                },
+                "current": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "version",
+                "compatible",
+                "download_bytes",
+                "disk_bytes",
+                "current"
               ],
               "additionalProperties": false
             }
@@ -795,6 +857,7 @@
         "hello",
         "availability",
         "prepare",
+        "image_info",
         "file_put",
         "file_get",
         "file_list",

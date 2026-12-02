@@ -82,11 +82,17 @@ Multipass (macOS and Windows) is not available in mirab yet: gild copied the
 agent's key and token into that VM, which mirab won't do, and its VM installs
 mirab from npm, where mirab isn't published. `--vm` refuses with that reason.
 
-## Published images (nothing to build)
+## Published images (nothing to build): mirab-guest
 
-Every release publishes the guest image for each VM platform next to the CLI
-binaries on `https://mirab-releases.addis.gg` (`<releases>`), built by
-`.github/workflows/release.yml` on our release runners:
+The guest image is **mirab-guest**, a rolling release of its own (APS 29 as
+amended by Sami on 2 Dec, addiscorp/aps#29). There is no canary or stable for
+it: every build is a new version, and one `latest` pointer names the newest.
+mirab itself keeps semver, canary then stable (APS 9). `.github/workflows/guest.yml`
+builds and publishes it on our release runners: on a merge to main that
+changes what the image is built from (`guest-agent/`, `vz/`, the build
+scripts, the guest protocol), after the daily update check (09:00 UTC,
+02:00 MST, so Ubuntu's package updates land even when no pin moved), and by
+hand (`workflow_dispatch`).
 
 | platform | files | built on |
 |---|---|---|
@@ -94,93 +100,147 @@ binaries on `https://mirab-releases.addis.gg` (`<releases>`), built by
 | `darwin-x64` (vz) | `bzImage`, `rootfs.ext4`, `mirab-vz` | the same x64 build; `host-macos-x64`: `scripts/build-vz-helper.sh` (ad hoc signed) |
 | `darwin-arm64` (vz) | `Image`, `rootfs.ext4`, `mirab-vz`, `mirab-guest-agent` | `host-macos-arm64`: `bun scripts/vm-release.ts build arm64` (Colima), `scripts/build-vz-helper.sh`, the macOS guest agent |
 
+It lives in the same bucket as mirab's releases, under its own prefix
+(`mirab-releases`, APS 12; mirab's own directories are version numbers, so
+nothing collides):
+
 ```
-<releases>/<version>/vm/manifest.json         version, guest protocol, commit, sha256 of every file
-<releases>/<version>/vm/<platform>/<name>.gz
+https://mirab-releases.addis.gg/mirab-guest/
+  protocol-<N>/latest.json           {"name":"mirab-guest","version":"v2026-12-02-1796225574"}:
+                                     the newest image for guest protocol N (what a mirab follows)
+  latest.json                        the newest image of all (for people and the site)
+  <version>/manifest.json            name, version, protocol, min_mirab, commit, published_at,
+                                     sha256 and size of every file and of components.json
+  <version>/manifest.json.sig        the manifest's Ed25519 signature
+  <version>/<platform>/<name>.gz     one gzip per file
+  <version>/components.json          guest-agent/components.json plus each image's Ubuntu packages
 ```
 
-`<version>` has no `v`: `0.2.1-canary-b0b093c` for a canary, `0.2.1` once
-promoted.
+A version is `v<YYYY-MM-DD>-<unix epoch seconds>`: the date is the MST
+calendar date (fixed at UTC−7 all year, the daily run's zone) of that epoch,
+zero-padded, so versions sort by time as text. It is taken when the publish
+job starts. Versions are immutable (cached for a year) and stay published.
+The pointers are `no-cache`, and move only after guest.yml's `boot` job
+installed the new version by name from the public bucket (as any mirab
+does) and ran the live VM tests on it; and only forward: newer in time, and
+built from a descendant of the commit the pointer named (`vm-release.ts
+check-latest --manifest --commit`). Only main publishes.
 
-Every canary publishes them, and a promotion (`.github/workflows/promote.yml`)
-copies the canary's `vm/` to the stable `<version>/vm/` unchanged, with the
-manifest rewritten to name the stable version. To follow the latest stable,
-read `version` from `<releases>/latest.json` and fetch
-`<releases>/<version>/vm/manifest.json`; check every file against its sha256.
+A pointer per guest protocol means a protocol bump leaves the old protocol's
+pointer on its last image: a mirab released before the bump still installs
+the newest image it can run, fresh machine or not. `min_mirab` is fixed per
+protocol (`MIN_MIRAB_BY_PROTOCOL`); an image that needs a newer mirab is a
+new protocol, so a pointer never leads to an image its mirab can't run.
 
-On first VM use (`--vm`, `--isolation vm`, a job or host default asking for
-`vm`) mirab downloads the image for its own version and platform into
-`~/.config/mirab/vm/`, showing progress. It refuses a manifest for another mirab
-version or guest protocol, and any file whose sha256 (gzipped or unpacked) is
-not the manifest's; nothing is replaced until every file checks out, and
-`vm/image.json` records what was installed. Later runs use it offline. At
-boot the guest agent handshake below checks the protocol again.
+### The manifest is signed
 
-### The archive pins the manifest
+`manifest.json.sig` is one line: the base64 of the raw 64-byte Ed25519
+signature of `manifest.json`'s exact bytes (what `openssl pkeyutl -sign
+-rawin` and node's `sign(null, …)` produce). guest.yml signs with the secret
+`MIRAB_GUEST_SIGNING_KEY` (environment `release`; a PKCS#8 PEM, as `openssl
+genpkey -algorithm ed25519` writes it), given to that one step only, and
+then checks the signature with the public key in mirab's source before
+anything is uploaded, and again on the bytes read back from the bucket.
 
-The manifest is fetched at run time, so a packaged mirab carries its sha256:
-`lib/release.json` in `mirab-<platform>.tar.gz` has
+The public key is a constant in mirab's source,
+`GUEST_PUBLIC_KEY` in `src/isolation/guest-image.ts`, and a packaged mirab
+stamps its fingerprint (sha256 of the key's DER) in `lib/release.json`:
 
 ```json
-"vm_manifest": {"0.2.3-canary-abc1234": "<sha256>", "0.2.3": "<sha256>"}
+"guest_key": "2526c0db9d7a53a89585f492ed0d7b8547c0d81a11a5e5512eaa207bd75518ab"
 ```
 
-the canary's manifest and the stable one its promotion writes (promotion
-changes only the manifest's `version`, so those bytes are known when the
-canary is packaged; `scripts/vm-release.ts pins`). A packaged mirab refuses a
-manifest whose sha256 isn't the pin for its release, and a release it has no
-pin for, before it downloads any file (`VmImageError`, nothing installed);
-`vm/image.json` records the manifest's sha256, and a pinned mirab takes no
-installed image but one from the manifest it pins (not one an older,
-unpinned mirab installed, and none for a release it has no pin for). Whoever pins the archive (an app that
-ships mirab, by its sha256) so pins the kernel, rootfs and agent too, and the
-bucket can't swap them.
+The stamp is a self-check of the archive (the key is in the same
+archive's source); what pins the key is pinning the archive (an app that
+ships mirab, by its sha256). Rotating the key is a mirab release
+with the new key; an image installed under the old key is fetched again.
+A `lib/release.json` that is empty, cut short, unreadable, malformed, or that
+names another key than the source holds is damaged: every VM image is
+refused, installed or not, with "this mirab's release stamp is damaged (…);
+reinstall mirab" (`readStamp`, `VM_STAMP_DAMAGED`). The release smoke job
+imports the shipped `image.ts` with the archive's own Bun and checks the
+stamp and its `mirab-vz` (`scripts/check-packaged.ts`).
 
-A checkout, the npm library, or a local `scripts/package.sh` run without a
-vm dir has no pins: it trusts the manifest as fetched, as before, and says
-so in its log (`... is not pinned ...`). Only a *missing* `lib/release.json`
-means that. One that is empty, cut short, unreadable or malformed pins
-nothing: every VM image is refused with "this mirab's release stamp is
-damaged (…); reinstall mirab" (`readStamp`, `VM_STAMP_DAMAGED`). The release
-smoke job imports the shipped `image.ts` with the archive's own Bun and checks
-it reads its pin and its `mirab-vz` (`scripts/check-packaged.ts`); a unit
-test does the same over a packaged layout.
+### What mirab does with it
 
-The release orders its jobs for this (`.github/workflows/release.yml`):
-`images` and `vz` build the files, `vm-manifest` writes the manifest once,
-`package` stamps its sha256 into each archive, and `publish` writes the
-manifest again from the same files, refuses bytes that differ from the
-staged ones, and refuses any archive that doesn't pin them
-(`vm-release.ts check-pins --require`). `publish` also refuses to replace a
-`<version>/vm/manifest.json` that is already on the bucket with other bytes:
-shipped archives pin it for good, so a canary that published once is never
-re-published with other images (cut a new canary), and a canary directory,
-promoted or not, is never deleted. `promote.yml` writes the stable manifest
-with the canary commit's own `vm-release.ts` (a worktree at that commit), the
-code that computed the pin, so a later change on main to the manifest's
-shape can't make it unpromotable; it then checks the archives pinned what it
-wrote, `--require`d whenever the canary's `scripts/package.sh` stamps pins.
-Within a release the archives all pin, or (before pins) none do.
+On first VM use (`--vm`, `--isolation vm`, a job or host default asking for
+`vm`) mirab, showing progress:
+
+1. reads `protocol-<its guest protocol>/latest.json` (or uses the version it
+   was told to: `prepare`'s `version`, `prepareVm` / `ensureVmImage`
+   `version`, for a fixed setup or a rollback). A pointer is refused when it
+   names a version older than this mirab's floor (`GUEST_FLOOR`, raised by
+   hand to retire an image, or the release's stamped `guest_floor`, the
+   verified latest when it was packaged), or older than the version
+   `vm/image.json` records, even with a file of it missing. A named version
+   may go below both;
+2. fetches that version's `manifest.json` and `manifest.json.sig`, and
+   verifies the signature with its own key **before reading any field**. A
+   missing, malformed or wrong-key signature, or a manifest changed after
+   signing, is refused (`VmImageError`; no file is downloaded, nothing is
+   installed);
+3. checks the manifest names that version, a guest protocol this mirab speaks
+   and a `min_mirab` it meets;
+4. downloads each file into a stage and checks it against the manifest's
+   sha256 and size, gzipped and unpacked; nothing is replaced until every file
+   checks out (a file that unpacks past its size is stopped at the first
+   extra byte), and `vm/image.json` records the version, protocol,
+   `min_mirab`, the manifest's sha256 and the key's fingerprint.
+
+A `latest` published more than 14 days ago is installed, with a log line
+saying it may be frozen (images are rebuilt daily).
+
+Later VM starts use the installed image offline and ask the bucket nothing.
+`prepare` (the control protocol, below) looks for a newer `latest` each time,
+and installs it when this mirab can run it. With an image installed it keeps
+that image, and logs why, when:
+
+- `latest` can't be reached;
+- `latest` names a version **older** than the installed one: a downgrade is
+  refused unless that version is asked for by name;
+- this mirab can't run `latest` (another guest protocol, or a `min_mirab`
+  newer than this mirab).
+
+With nothing installed those last two are errors that say to update mirab
+(or name a version it can run). A mirab never moves to an image it can't run,
+and an older mirab keeps working on the newest image it installed. At boot
+the guest agent handshake below checks the protocol again.
+
+guest.yml writes `min_mirab` from `MIN_MIRAB_BY_PROTOCOL`
+(`src/isolation/guest-image.ts`); a row never changes once published, and a
+test fails if one does.
+
+Every workflow job that holds a key (guest.yml, release.yml, promote.yml)
+runs the Bun `guest-agent/components.json` pins, downloaded and checked
+against its sha256 (`scripts/pinned-bun.sh`) and called by its path, never a
+Bun already on the runner or from the Actions cache, and gets each key only
+in the steps that use it.
+
+An image a mirab release installed before mirab-guest (`vm/image.json` naming
+a mirab version) doesn't count: the next `prepare` or VM start installs
+mirab-guest's.
 
 ### mirab-vz ships with mirab on a Mac
 
 `mirab-darwin-x64.tar.gz` and `mirab-darwin-arm64.tar.gz` carry
-`libexec/mirab-vz` (next to `libexec/bun`): the manifest's helper, checked
-against it when packaged, ad hoc signed with the virtualization entitlement.
-An app that embeds mirab signs it with its own identity (keeping
-`vz/mirab-vz.entitlements`). A packaged mirab uses it and never downloads the
-manifest's `mirab-vz`, which the manifest keeps listing for older mirabs;
-isolation.json's `vm.vz` default is that file, then `<config dir>/vm/mirab-vz`,
-then `mirab-vz` on PATH. `mirab image pull macos` runs it without checking it
+`libexec/mirab-vz` (next to `libexec/bun`): the helper release.yml's `vz`
+job built for that Mac (staged with its sha256, checked when `package`
+fetches it), ad hoc signed with the virtualization entitlement, which the
+smoke job checks along with mirab using it. An app that embeds mirab signs it
+with its own identity (keeping `vz/mirab-vz.entitlements`). A packaged mirab
+uses it and never downloads mirab-guest's `mirab-vz`, which the image keeps
+for a mirab that ships none (a checkout, the npm library); isolation.json's
+`vm.vz` default is that file, then `<config dir>/vm/mirab-vz`, then
+`mirab-vz` on PATH. `mirab image pull macos` runs it without checking it
 against `vm/image.json` (the signer changes its bytes; the archive is what
 vouches for it).
 
 The macOS guest agent (`mirab-guest-agent`, darwin-arm64) stays in the
 image: it runs inside macOS guests, not on the host, so the host app has
-nothing to sign, and the pinned manifest covers its sha256.
+nothing to sign, and the signed manifest covers its sha256.
 
-When the image cannot be fetched (offline, no image for this version or
-platform), `mirab spawn --vm` fails with the reason, since it never runs an
+When the image cannot be fetched (offline, none published for this
+platform, or refused), `mirab spawn --vm` fails with the reason, since it never runs an
 agent on the host; `mirab runner` falls to the next tier the floor allows
 (`container`, then `host`, never `none`) and says so in its log line:
 
@@ -280,7 +340,7 @@ check: no sign-in goes into CI. A real, signed-in task through each CLI runs
 only on a person's own machine, with their own sign-ins (Ava's opt-in live
 test).
 
-A release's `<version>/components.json` adds `ubuntu.installed`: every Ubuntu
+Each mirab-guest version's `components.json` adds `ubuntu.installed`: every Ubuntu
 package in each architecture's image (`x64`, `arm64`) with its version, from
 `dpkg-query` at build (`scripts/build-vm-guest.sh` writes `dpkg.tsv`).
 

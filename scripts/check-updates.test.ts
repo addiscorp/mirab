@@ -2819,7 +2819,7 @@ describe('workflow propose job condition and proposal schema validation', () => 
     })
   }
 
-  test('release.yml and promote.yml run no Bun from the Actions cache in jobs that hold keys', () => {
+  test('release.yml and promote.yml: every job that holds a key runs the pinned Bun (pinned-bun.sh), never setup-bun', () => {
     for (const file of [
       '.github/workflows/release.yml',
       '.github/workflows/promote.yml',
@@ -2827,11 +2827,26 @@ describe('workflow propose job condition and proposal schema validation', () => 
       const wf = Bun.YAML.parse(readFileSync(join(ROOT, file), 'utf8')) as {
         jobs: Record<string, Job>
       }
-      const bun = Object.values(wf.jobs).flatMap((j) =>
-        j.steps.filter((s) => s.uses?.startsWith('oven-sh/setup-bun@')),
+      const keyed = Object.values(wf.jobs).filter((j) =>
+        JSON.stringify(j).includes('secrets.'),
       )
-      expect(bun.length).toBeGreaterThan(0)
-      for (const s of bun) expect(s.with?.['no-cache']).toBe(true)
+      expect(keyed.length).toBeGreaterThan(0)
+      for (const j of keyed) {
+        expect(
+          j.steps.some((s) => s.uses?.startsWith('oven-sh/setup-bun@')),
+        ).toBe(false)
+        expect(
+          j.steps.some((s) =>
+            s.run?.includes('scripts/pinned-bun.sh "$RUNNER_TEMP/bun"'),
+          ),
+        ).toBe(true)
+      }
+      // Anywhere setup-bun is still used, nothing comes from the cache.
+      for (const j of Object.values(wf.jobs))
+        for (const s of j.steps.filter((s) =>
+          s.uses?.startsWith('oven-sh/setup-bun@'),
+        ))
+          expect(s.with?.['no-cache']).toBe(true)
     }
   })
 

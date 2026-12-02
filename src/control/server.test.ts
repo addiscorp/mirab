@@ -4,11 +4,17 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { gzipSync } from 'node:zlib'
-import { writeVmManifest } from '../../scripts/vm-release'
+import {
+  latestJson,
+  POINTER,
+  setLatest,
+  publishGuest,
+  throwawayKey,
+  versionAt,
+} from '../../scripts/fixtures/guest-bucket'
 import { prepareVm } from '../isolation'
 import {
   ensureVmImage,
-  MIRAB_RELEASE,
   VM_PLATFORMS,
   vmImagePaths,
   type VmPlatform,
@@ -123,41 +129,37 @@ afterAll(() => server.stop(true))
 const base = `http://127.0.0.1:${server.port}`
 const offline = 'http://127.0.0.1:9' // discard port: connection refused
 
-/** Publish this mirab's image on the stand-in bucket; `corrupt` swaps the
- *  rootfs for the same bytes and size gzipped differently (only its sha256
- *  tells). */
+/** The stand-in bucket's key and its one mirab-guest version. */
+const key = throwawayKey()
+const VERSION = versionAt(1_796_225_574)
+
+/** Publish mirab-guest VERSION on the stand-in bucket, latest pointing at it;
+ *  `corrupt` swaps the rootfs for the same bytes and size gzipped
+ *  differently (only its sha256 tells). */
 async function publish(dir: string, corrupt = false) {
-  await mkdir(join(dir, platform), { recursive: true })
-  for (const [role, name] of Object.entries(names))
-    await writeFile(
-      join(dir, platform, `${name}.gz`),
-      gzipSync(contents[role]!),
-    )
-  await writeVmManifest(dir, { commit: 'abc123' })
-  if (corrupt)
-    await writeFile(
-      join(dir, platform, `${names.rootfs}.gz`),
-      sameBytesOtherStream(contents.rootfs!),
-    )
+  const files = await publishGuest(dir, {
+    version: VERSION,
+    key,
+    contents: { [platform]: contents },
+    tamper: async (d) => {
+      if (corrupt)
+        await writeFile(
+          join(d, platform, `${names.rootfs}.gz`),
+          sameBytesOtherStream(contents.rootfs!),
+        )
+    },
+  })
   serving = new Map()
   abandoned = []
   manifestGate = undefined
-  bucket = new Map([
-    [
-      `${MIRAB_RELEASE}/vm/manifest.json`,
-      await readFile(join(dir, 'manifest.json')),
-    ],
-  ])
-  for (const name of Object.values(names))
-    bucket.set(
-      `${MIRAB_RELEASE}/vm/${platform}/${name}.gz`,
-      await readFile(join(dir, platform, `${name}.gz`)),
-    )
+  bucket = new Map(files)
+  setLatest(bucket, VERSION)
 }
 
 /** A machine whose backend is ready, fetching from `from`. */
 const machine = (from: string, ready = true): ControlOptions['vm'] => ({
   base: from,
+  publicKey: key.publicPem,
   platform,
   backendReady: () => ready,
   available: () => true,
@@ -329,15 +331,35 @@ describe('mirab control', () => {
         backend: expect.any(String),
       })
 
-      // Installed: no network, no events, the same answer.
+      // Installed and latest: one small request, no download, no events.
       bucketRequests = []
       const again = await talk(
         [hello, { id: 2, op: 'prepare' }],
         config,
-        machine(offline),
+        machine(base),
       )
       expect(resultOf(again, 2)).toMatchObject({ available: true })
       expect(again.filter((f) => f.event)).toEqual([])
+      expect(bucketRequests).toEqual([POINTER])
+
+      // Installed and offline: the same answer, and a line saying it kept
+      // the installed image.
+      const offlineAgain = await talk(
+        [hello, { id: 2, op: 'prepare' }],
+        config,
+        machine(offline),
+      )
+      expect(resultOf(offlineAgain, 2)).toMatchObject({ available: true })
+      expect(offlineAgain.filter((f) => f.event)).toEqual([
+        {
+          event: 'prepare_log',
+          line: expect.stringMatching(
+            new RegExp(
+              `could not check for a newer VM image .*; keeping the installed mirab-guest ${VERSION}`,
+            ),
+          ),
+        },
+      ])
     } finally {
       await rm(root, { recursive: true, force: true })
     }
@@ -392,6 +414,7 @@ describe('mirab control', () => {
       const task = prepareVm(config, {
         want: true,
         base,
+        publicKey: key.publicPem,
         platform,
         backendReady: () => true,
       })
@@ -421,14 +444,24 @@ describe('mirab control', () => {
       await publish(join(root, 'bucket'))
       // The image as the other process installs it.
       const other = join(root, 'other')
-      await ensureVmImage({ configDir: other, base, platform })
+      await ensureVmImage({
+        configDir: other,
+        base,
+        platform,
+        publicKey: key.publicPem,
+      })
       const config = join(root, 'config')
       const paths = vmImagePaths(config)
       await mkdir(paths.dir, { recursive: true })
       await writeFile(join(paths.dir, '.lock'), `${holder.pid} other\n`)
       bucketRequests = []
       let settled = false
-      const waiting = ensureVmImage({ configDir: config, base, platform })
+      const waiting = ensureVmImage({
+        configDir: config,
+        base,
+        platform,
+        publicKey: key.publicPem,
+      })
       waiting.finally(() => (settled = true)).catch(() => {})
       await new Promise((r) => setTimeout(r, 300))
       expect(settled).toBe(false) // it waits on the live holder
@@ -454,7 +487,7 @@ describe('mirab control', () => {
     const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
     try {
       await publish(join(root, 'bucket'))
-      const rootfs = `${MIRAB_RELEASE}/vm/${platform}/${names.rootfs}.gz`
+      const rootfs = `${VERSION}/${platform}/${names.rootfs}.gz`
       serving.set(rootfs, 'hang')
       const gaveUp = new Promise<void>((r) => (onAbandon = r))
       const config = join(root, 'config')
@@ -596,7 +629,7 @@ describe('mirab control', () => {
     const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
     try {
       await publish(join(root, 'bucket'))
-      serving.set(`${MIRAB_RELEASE}/vm/${platform}/${names.rootfs}.gz`, 'cut')
+      serving.set(`${VERSION}/${platform}/${names.rootfs}.gz`, 'cut')
       const config = join(root, 'config')
       const out = await talk(
         [hello, { id: 2, op: 'prepare' }],
@@ -618,7 +651,7 @@ describe('mirab control', () => {
     const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
     try {
       await publish(join(root, 'bucket'))
-      const rootfs = `${MIRAB_RELEASE}/vm/${platform}/${names.rootfs}.gz`
+      const rootfs = `${VERSION}/${platform}/${names.rootfs}.gz`
       bucket.set(
         rootfs,
         Buffer.concat([bucket.get(rootfs)!, Buffer.alloc(64 * 1024)]),
@@ -645,6 +678,59 @@ describe('mirab control', () => {
         }
         expect(readdirSync(vmImagePaths(config).dir)).toEqual([])
       }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('image_info says what prepare would fetch; prepare takes a version, and says image_incompatible for one this mirab cannot run', async () => {
+    await mkdir(resolve('.tmp'), { recursive: true })
+    const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
+    try {
+      await publish(join(root, 'bucket'))
+      const NEWER = versionAt(1_796_311_974)
+      for (const [k, v] of await publishGuest(join(root, 'newer'), {
+        version: NEWER,
+        key,
+        contents: { [platform]: contents },
+        edit: (m) => void (m.min_mirab = '99.0.0'),
+      }))
+        bucket.set(k, v)
+      const config = join(root, 'config')
+      bucketRequests = []
+      const out = await talk(
+        [
+          hello,
+          { id: 2, op: 'image_info', params: {} },
+          { id: 3, op: 'prepare', params: { version: NEWER } },
+          { id: 4, op: 'prepare', params: { version: VERSION } },
+        ],
+        config,
+        machine(base),
+      )
+      // The answers are what the protocol says (checked before any matcher).
+      for (const id of [2, 3, 4]) {
+        const parsed = operations[
+          id === 2 ? 'image_info' : 'prepare'
+        ].result.safeParse(resultOf(out, id))
+        expect(parsed.error?.message).toBeUndefined()
+      }
+      expect(resultOf(out, 2)).toMatchObject({
+        version: VERSION,
+        compatible: true,
+        current: false,
+        download_bytes: expect.any(Number),
+        disk_bytes: Object.values(contents).reduce((n, b) => n + b.length, 0),
+      })
+      expect(resultOf(out, 3)).toMatchObject({
+        available: false,
+        reason: 'image_incompatible',
+        detail: expect.stringMatching(/needs mirab 99\.0\.0 or newer/),
+      })
+      expect(resultOf(out, 4)).toMatchObject({ available: true })
+      expect(
+        JSON.parse(await readFile(vmImagePaths(config).record, 'utf8')).version,
+      ).toBe(VERSION)
     } finally {
       await rm(root, { recursive: true, force: true })
     }

@@ -365,6 +365,25 @@ pub struct HelloResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageInfoParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageInfoResult {
+    pub version: String,
+    pub compatible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub download_bytes: i64,
+    pub disk_bytes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<String>,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub name: String,
     pub model: String,
@@ -496,7 +515,8 @@ pub struct PendingReachGatewaySecretsValue {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrepareParams {
-
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -520,6 +540,8 @@ pub enum PrepareResultReason {
     BackendUnavailable,
     #[serde(rename = "image_unavailable")]
     ImageUnavailable,
+    #[serde(rename = "image_incompatible")]
+    ImageIncompatible,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -754,6 +776,11 @@ impl Operation for AvailabilityParams {
 impl Operation for PrepareParams {
     const OP: &'static str = "prepare";
     type Result = PrepareResult;
+}
+
+impl Operation for ImageInfoParams {
+    const OP: &'static str = "image_info";
+    type Result = ImageInfoResult;
 }
 
 impl Operation for FilePutParams {

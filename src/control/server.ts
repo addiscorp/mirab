@@ -23,7 +23,7 @@ import {
   type VmConfig,
   type VmPlatform,
 } from '../isolation'
-import { vmPlatform } from '../isolation/image'
+import { guestImageInfo, vmPlatform, VmImageError } from '../isolation/image'
 import type { Isolation } from '../isolation/session'
 import type { SyncResult } from '../isolation/sync'
 import { stopSession } from '../spawn-attach'
@@ -65,6 +65,8 @@ export interface ControlOptions {
   vm?: {
     base?: string
     version?: string
+    /** The mirab-guest key the stand-in bucket signs with. */
+    publicKey?: string
     /** null: a machine with no published image. */
     platform?: VmPlatform | null
     backendReady?: (host: HostConfig) => boolean
@@ -120,10 +122,11 @@ export async function serveControl(o: ControlOptions): Promise<void> {
   const spawned = new Map<string, Socket>()
   const tasks = new Map<string, Task>()
   let ready = false
-  /** One `prepare` at a time on this connection: a second joins the first
-   *  (and its events aren't sent twice). The download itself is shared with
-   *  every other caller in ensureVmImage. */
-  let preparing: Promise<unknown> | undefined
+  /** One `prepare` per version asked for (none: latest) at a time on this
+   *  connection: a second for the same one joins the first (and its events
+   *  aren't sent twice). The download itself is shared with every other
+   *  caller in ensureVmImage. */
+  const preparing = new Map<string, Promise<unknown>>()
   /** Aborted when the client leaves: a `prepare` it started stops. */
   const gone = new AbortController()
 
@@ -226,41 +229,85 @@ export async function serveControl(o: ControlOptions): Promise<void> {
       return { protocol: CONTROL_PROTOCOL, version: o.version }
     },
     availability,
-    prepare: () =>
-      (preparing ??= (async () => {
-        const platform =
-          o.vm?.platform === undefined ? vmPlatform() : o.vm.platform
-        // No image is published for this machine: nothing to fetch, and
-        // availability says what there is (a hand-built image, or
-        // not_configured).
-        if (!platform) return availability()
-        const { vmUnavailable } = await prepareVm(o.configDir, {
-          want: true,
-          base: o.vm?.base,
-          version: o.vm?.version,
+    image_info: async ({ version }: { version?: string }) => {
+      const platform =
+        o.vm?.platform === undefined ? vmPlatform() : o.vm.platform
+      if (!platform)
+        throw new ControlError(
+          'bad_request',
+          `no VM image is published for ${process.platform}-${process.arch}`,
+        )
+      try {
+        const i = await guestImageInfo({
+          configDir: o.configDir,
+          version,
           platform,
-          backendReady: o.vm?.backendReady,
-          signal: gone.signal,
-          log: (line) => emit({ event: 'prepare_log', line }),
-          progress: (p) =>
-            emit({
-              event: 'prepare_progress',
-              file: p.role,
-              done: p.done,
-              total: p.total,
-              image_done: p.imageDone,
-              image_total: p.imageTotal,
-            }),
+          base: o.vm?.base,
+          publicKey: o.vm?.publicKey,
         })
-        if (vmUnavailable)
-          return {
-            available: false,
-            backend: vmBackend(),
-            reason: 'image_unavailable',
-            detail: vmUnavailable,
-          }
-        return availability()
-      })().finally(() => (preparing = undefined))),
+        return {
+          version: i.version,
+          compatible: i.compatible,
+          ...(i.detail ? { detail: i.detail } : {}),
+          download_bytes: i.downloadBytes,
+          disk_bytes: i.diskBytes,
+          ...(i.installed ? { installed: i.installed } : {}),
+          current: i.current,
+        }
+      } catch (e) {
+        if (e instanceof VmImageError)
+          throw new ControlError('failed', e.message)
+        throw e
+      }
+    },
+    prepare: ({ version }: { version?: string } = {}) =>
+      preparing.get(version ?? '') ??
+      (() => {
+        const p = (async () => {
+          const platform =
+            o.vm?.platform === undefined ? vmPlatform() : o.vm.platform
+          // No image is published for this machine: nothing to fetch, and
+          // availability says what there is (a hand-built image, or
+          // not_configured).
+          if (!platform) return availability()
+          const { vmUnavailable, vmIncompatible } = await prepareVm(
+            o.configDir,
+            {
+              want: true,
+              base: o.vm?.base,
+              version: version ?? o.vm?.version,
+              publicKey: o.vm?.publicKey,
+              // prepare rolls forward: a newer `latest` replaces the installed image.
+              update: true,
+              platform,
+              backendReady: o.vm?.backendReady,
+              signal: gone.signal,
+              log: (line) => emit({ event: 'prepare_log', line }),
+              progress: (p) =>
+                emit({
+                  event: 'prepare_progress',
+                  file: p.role,
+                  done: p.done,
+                  total: p.total,
+                  image_done: p.imageDone,
+                  image_total: p.imageTotal,
+                }),
+            },
+          )
+          if (vmUnavailable)
+            return {
+              available: false,
+              backend: vmBackend(),
+              reason: vmIncompatible
+                ? 'image_incompatible'
+                : 'image_unavailable',
+              detail: vmUnavailable,
+            }
+          return availability()
+        })().finally(() => preparing.delete(version ?? ''))
+        preparing.set(version ?? '', p)
+        return p
+      })(),
     file_put: async ({ session: id, path, content, mode }) => {
       const bytes = Buffer.from(content, 'base64')
       if (bytes.length > MAX_FILE)
