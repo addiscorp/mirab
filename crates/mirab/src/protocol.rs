@@ -30,6 +30,7 @@ pub struct AvailabilityResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum AvailabilityResultReason {
     #[serde(rename = "not_configured")]
     NotConfigured,
@@ -58,6 +59,7 @@ pub struct ControlError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ControlErrorCode {
     #[serde(rename = "bad_request")]
     BadRequest,
@@ -92,6 +94,7 @@ pub struct DecideResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Decision {
     #[serde(rename = "yes")]
     Yes,
@@ -101,6 +104,7 @@ pub enum Decision {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event")]
+#[non_exhaustive]
 pub enum Event {
     #[serde(rename = "message")]
     Message {
@@ -183,6 +187,18 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    #[serde(rename = "prepare_progress")]
+    PrepareProgress {
+        file: String,
+        done: i64,
+        total: i64,
+        image_done: i64,
+        image_total: i64,
+    },
+    #[serde(rename = "prepare_log")]
+    PrepareLog {
+        line: String,
+    },
     #[serde(rename = "spawn_exited")]
     SpawnExited {
         session: String,
@@ -201,6 +217,7 @@ pub enum EventSentStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum EventSpawnStateState {
     #[serde(rename = "busy")]
     Busy,
@@ -266,6 +283,7 @@ pub struct GuestEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum GuestEntryK {
     #[serde(rename = "f")]
     F,
@@ -321,6 +339,7 @@ pub struct HeldRequestKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum HeldStatus {
     #[serde(rename = "held")]
     Held,
@@ -376,6 +395,7 @@ pub struct ManifestGatewayRulesItem {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ManifestGatewayRulesItemEffect {
     #[serde(rename = "apply")]
     Apply,
@@ -457,6 +477,7 @@ pub struct PendingReachGatewayRulesItem {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum PendingReachGatewayRulesItemEffect {
     #[serde(rename = "apply")]
     Apply,
@@ -471,6 +492,34 @@ pub struct PendingReachGatewaySecretsValue {
     pub agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrepareParams {
+
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrepareResult {
+    pub available: bool,
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<PrepareResultReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum PrepareResultReason {
+    #[serde(rename = "not_configured")]
+    NotConfigured,
+    #[serde(rename = "image_missing")]
+    ImageMissing,
+    #[serde(rename = "backend_unavailable")]
+    BackendUnavailable,
+    #[serde(rename = "image_unavailable")]
+    ImageUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -618,6 +667,7 @@ pub struct SyncSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum TaskEndReason {
     #[serde(rename = "exited")]
     Exited,
@@ -651,6 +701,7 @@ pub struct TaskParams {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum TaskParamsRoute {
     #[serde(rename = "claude")]
     Claude,
@@ -698,6 +749,11 @@ impl Operation for HelloParams {
 impl Operation for AvailabilityParams {
     const OP: &'static str = "availability";
     type Result = AvailabilityResult;
+}
+
+impl Operation for PrepareParams {
+    const OP: &'static str = "prepare";
+    type Result = PrepareResult;
 }
 
 impl Operation for FilePutParams {

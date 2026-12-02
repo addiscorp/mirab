@@ -91,6 +91,49 @@
           ],
           "additionalProperties": false
         },
+        "prepare": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "available": {
+                  "type": "boolean"
+                },
+                "backend": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string",
+                  "enum": [
+                    "not_configured",
+                    "image_missing",
+                    "backend_unavailable",
+                    "image_unavailable"
+                  ]
+                },
+                "detail": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "available",
+                "backend"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "params",
+            "result"
+          ],
+          "additionalProperties": false
+        },
         "file_put": {
           "type": "object",
           "properties": {
@@ -751,6 +794,7 @@
       "required": [
         "hello",
         "availability",
+        "prepare",
         "file_put",
         "file_get",
         "file_list",
@@ -1658,6 +1702,64 @@
             "event",
             "session",
             "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "prepare_progress"
+            },
+            "file": {
+              "type": "string"
+            },
+            "done": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            "total": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            "image_done": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            "image_total": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "event",
+            "file",
+            "done",
+            "total",
+            "image_done",
+            "image_total"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "prepare_log"
+            },
+            "line": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "line"
           ],
           "additionalProperties": false
         },

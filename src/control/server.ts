@@ -8,7 +8,6 @@
 // When the client goes (its stdin closes, for any reason), every VM it started
 // is stopped, and what the agents changed comes back as usual.
 import { spawn as spawnProcess } from 'node:child_process'
-import { existsSync } from 'node:fs'
 import { createConnection, type Socket } from 'node:net'
 import { isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -16,7 +15,15 @@ import { requests as heldRequests, type Upstream } from 'rixse'
 import { pendingReach } from '../agent/approved'
 import type { Message } from '../channel/local'
 import { agentManifest, startDev, type Dev } from '../dev'
-import { loadHostConfig, vmAvailable, vmBackend } from '../isolation'
+import {
+  prepareVm,
+  vmBackend,
+  vmStatus,
+  type HostConfig,
+  type VmConfig,
+  type VmPlatform,
+} from '../isolation'
+import { vmPlatform } from '../isolation/image'
 import type { Isolation } from '../isolation/session'
 import type { SyncResult } from '../isolation/sync'
 import { stopSession } from '../spawn-attach'
@@ -54,6 +61,15 @@ export interface ControlOptions {
   opened?: (host: string) => Promise<Upstream>
   /** Tests: the VM a task runs in. */
   boot?: (workspace: string, vmDir: string) => Promise<Isolation>
+  /** Tests: where `prepare` fetches the image from, and what this machine runs. */
+  vm?: {
+    base?: string
+    version?: string
+    /** null: a machine with no published image. */
+    platform?: VmPlatform | null
+    backendReady?: (host: HostConfig) => boolean
+    available?: (vm: VmConfig) => boolean
+  }
 }
 
 interface Running {
@@ -104,6 +120,12 @@ export async function serveControl(o: ControlOptions): Promise<void> {
   const spawned = new Map<string, Socket>()
   const tasks = new Map<string, Task>()
   let ready = false
+  /** One `prepare` at a time on this connection: a second joins the first
+   *  (and its events aren't sent twice). The download itself is shared with
+   *  every other caller in ensureVmImage. */
+  let preparing: Promise<unknown> | undefined
+  /** Aborted when the client leaves: a `prepare` it started stops. */
+  const gone = new AbortController()
 
   const send = (frame: unknown) => o.write(JSON.stringify(frame) + '\n')
   const emit = (event: ControlEvent) => {
@@ -186,6 +208,11 @@ export async function serveControl(o: ControlOptions): Promise<void> {
       )
     })
 
+  const availability = async () => ({
+    backend: vmBackend(),
+    ...(await vmStatus(o.configDir, o.vm)),
+  })
+
   const handlers: {
     [K in Operation]: (params: any) => unknown | Promise<unknown>
   } = {
@@ -198,24 +225,42 @@ export async function serveControl(o: ControlOptions): Promise<void> {
       ready = true
       return { protocol: CONTROL_PROTOCOL, version: o.version }
     },
-    availability: async () => {
-      const backend = vmBackend()
-      const no = (
-        reason: 'not_configured' | 'image_missing' | 'backend_unavailable',
-        detail: string,
-      ) => ({ available: false, backend, reason, detail })
-      const { vm } = await loadHostConfig(o.configDir)
-      if (!vm)
-        return no(
-          'not_configured',
-          `no vm block in ${o.configDir}/isolation.json`,
-        )
-      for (const path of [vm.kernel, vm.rootfs])
-        if (!existsSync(path)) return no('image_missing', `${path} is missing`)
-      if (!vmAvailable(vm))
-        return no('backend_unavailable', `${backend} can't run here`)
-      return { available: true, backend }
-    },
+    availability,
+    prepare: () =>
+      (preparing ??= (async () => {
+        const platform =
+          o.vm?.platform === undefined ? vmPlatform() : o.vm.platform
+        // No image is published for this machine: nothing to fetch, and
+        // availability says what there is (a hand-built image, or
+        // not_configured).
+        if (!platform) return availability()
+        const { vmUnavailable } = await prepareVm(o.configDir, {
+          want: true,
+          base: o.vm?.base,
+          version: o.vm?.version,
+          platform,
+          backendReady: o.vm?.backendReady,
+          signal: gone.signal,
+          log: (line) => emit({ event: 'prepare_log', line }),
+          progress: (p) =>
+            emit({
+              event: 'prepare_progress',
+              file: p.role,
+              done: p.done,
+              total: p.total,
+              image_done: p.imageDone,
+              image_total: p.imageTotal,
+            }),
+        })
+        if (vmUnavailable)
+          return {
+            available: false,
+            backend: vmBackend(),
+            reason: 'image_unavailable',
+            detail: vmUnavailable,
+          }
+        return availability()
+      })().finally(() => (preparing = undefined))),
     file_put: async ({ session: id, path, content, mode }) => {
       const bytes = Buffer.from(content, 'base64')
       if (bytes.length > MAX_FILE)
@@ -237,6 +282,7 @@ export async function serveControl(o: ControlOptions): Promise<void> {
         project: root,
         configDir: o.configDir,
         log: o.log,
+        signal: gone.signal,
       })
       const pending = pendingReach(o.configDir, root)
       return { manifest, ...(pending ? { pending } : {}) }
@@ -251,6 +297,7 @@ export async function serveControl(o: ControlOptions): Promise<void> {
         cols: 120,
         rows: 40,
         auditLog: join(o.configDir, 'egress.log'),
+        signal: gone.signal,
         log: (line) => emit({ event: 'log', session: id, line }),
         upstream: o.upstream,
         opened: o.opened,
@@ -397,6 +444,7 @@ export async function serveControl(o: ControlOptions): Promise<void> {
         upstream: o.upstream,
         opened: o.opened,
         boot: o.boot,
+        signal: gone.signal,
       })
       tasks.set(task.id, task)
       void task.done.then((end) => {
@@ -497,8 +545,10 @@ export async function serveControl(o: ControlOptions): Promise<void> {
     const job: Promise<void> = answer(line).finally(() => inFlight.delete(job))
     inFlight.add(job)
   }
-  // The client is gone. A start still booting finishes first, so its VM is
-  // in the list below and gets stopped.
+  // The client is gone. A download it started stops (and its stage is
+  // removed); a start still booting finishes first, so its VM is in the list
+  // below and gets stopped.
+  gone.abort()
   await Promise.allSettled(inFlight)
   await Promise.allSettled([
     ...[...running.values()].map((r) => finish(r)),

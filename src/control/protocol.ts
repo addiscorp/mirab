@@ -160,20 +160,48 @@ const GuestEntry = z
   })
   .meta({ id: 'GuestEntry' })
 
+const availabilityFields = {
+  available: z.boolean(),
+  /** `vz` on macOS, `firecracker` on Linux. */
+  backend: z.string(),
+}
+
 /** Every operation: what it takes and what it answers. */
 export const operations = {
   hello: {
     params: z.object({ protocol: z.number().int() }),
     result: z.object({ protocol: z.number().int(), version: z.string() }),
   },
+  /** Whether a VM can boot here now. Downloads nothing. `image_missing`
+   *  for the published image means `prepare` fetches it. */
   availability: {
     params: Empty,
     result: z.object({
-      available: z.boolean(),
-      /** `vz` on macOS, `firecracker` on Linux. */
-      backend: z.string(),
+      ...availabilityFields,
       reason: z
         .enum(['not_configured', 'image_missing', 'backend_unavailable'])
+        .optional(),
+      detail: z.string().optional(),
+    }),
+  },
+  /** Fetches and verifies this mirab's published VM image into the config
+   *  directory if it isn't there (`prepare_progress` and `prepare_log`
+   *  events while it downloads), then answers as `availability` does.
+   *  Installed already: answers at once, with no network. */
+  prepare: {
+    params: Empty,
+    result: z.object({
+      ...availabilityFields,
+      /** `image_unavailable`: the image couldn't be fetched or was refused
+       *  (offline, not published, a sha256 that isn't the manifest's);
+       *  `detail` says which. Nothing was installed. */
+      reason: z
+        .enum([
+          'not_configured',
+          'image_missing',
+          'backend_unavailable',
+          'image_unavailable',
+        ])
         .optional(),
       detail: z.string().optional(),
     }),
@@ -384,6 +412,19 @@ export const eventSchema = z
       sync: Sync.optional(),
       note: z.string().optional(),
     }),
+    /** How far `prepare`'s download is, in compressed bytes: at most once
+     *  per whole percent of each file. Belongs to no session. */
+    event('prepare_progress', {
+      /** `kernel`, `rootfs`, `vz` (macOS) or `agent` (Apple silicon). */
+      file: z.string(),
+      done: z.number().int(),
+      total: z.number().int(),
+      /** Over every file of the image. */
+      image_done: z.number().int(),
+      image_total: z.number().int(),
+    }),
+    /** What `prepare` is doing, for a log. Belongs to no session. */
+    event('prepare_log', { line: z.string() }),
     event('spawn_exited', {
       session: z.string(),
       code: z.number().int().optional(),

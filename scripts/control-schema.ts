@@ -131,7 +131,10 @@ ${fields.join('\n')}
     const variants = (schema.enum as string[]).map(
       (v) => `    #[serde(rename = "${v}")]\n    ${pascal(v)},`,
     )
+    // Open to new values: a later mirab may add one (a new reason) without a
+    // breaking release of this crate.
     return `${comment(schema.description)}#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ${name} {
 ${variants.join('\n')}
 }
@@ -198,8 +201,10 @@ ${variants.join('\n')}
 ${fields.join('\n')}
     },`
     })
+    // Open to new variants (a new event) in the same way.
     return `${comment(schema.description)}#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "${tag}")]
+#[non_exhaustive]
 pub enum ${name} {
 ${variants.join('\n')}
 }

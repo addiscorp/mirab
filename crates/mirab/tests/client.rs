@@ -265,3 +265,44 @@ fn a_task_specs_secrets_never_show_in_debug() {
     );
     assert!(shown.contains("/root/.codex/auth.json"));
 }
+
+#[tokio::test]
+async fn prepare_s_progress_reaches_prepare_events_and_its_answer_its_caller() {
+    let script = format!(
+        r#"{HELLO}
+read -r line
+printf '{{"event":"prepare_log","line":"downloading the VM image"}}\n'
+printf '{{"event":"prepare_progress","file":"rootfs","done":5,"total":10,"image_done":7,"image_total":12}}\n'
+printf '{{"id":2,"ok":true,"result":{{"available":true,"backend":"firecracker"}}}}\n'
+read -r line"#
+    );
+    let client = timeout(LIMIT, Mirab::at(stand_in("prepare", &script)).connect())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut events = client.prepare_events().unwrap();
+    assert!(matches!(client.prepare_events(), Err(Error::EventsTaken)));
+    let prepared = timeout(LIMIT, client.prepare()).await.unwrap().unwrap();
+    assert!(prepared.available && prepared.reason.is_none());
+    let first = timeout(LIMIT, events.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, Event::PrepareLog { ref line } if line == "downloading the VM image"));
+    let second = timeout(LIMIT, events.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        second,
+        Event::PrepareProgress {
+            ref file,
+            done: 5,
+            total: 10,
+            image_done: 7,
+            image_total: 12
+        } if file == "rootfs"
+    ));
+}

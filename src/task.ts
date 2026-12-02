@@ -317,6 +317,8 @@ export interface TaskOptions {
   log?: (line: string) => void
   /** Tests: the VM. */
   boot?: (workspace: string, vmDir: string) => Promise<Isolation>
+  /** The caller left: an image download for this task's VM stops. */
+  signal?: AbortSignal
   /** Tests point the model route and opened hosts at stand-ins. */
   upstream?: string
   opened?: (host: string) => Promise<Upstream>
@@ -353,7 +355,10 @@ export async function startTask(o: TaskOptions): Promise<Task> {
     (async (workspace: string, dir: string) =>
       // No network device: the station is the only way out.
       startVm(
-        { ...(await requireVm(o.configDir, o.log)), egress: 'block' },
+        {
+          ...(await requireVm(o.configDir, o.log, undefined, o.signal)),
+          egress: 'block',
+        },
         workspace,
         dir,
         o.log,

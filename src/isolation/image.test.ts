@@ -28,6 +28,14 @@ import {
 } from './index'
 import { GUEST_PROTOCOL } from './session'
 
+/** The same gzip with another OS byte in its header: it unpacks to the same
+ *  bytes and has the same size, so only its sha256 differs. */
+const sameBytesOtherStream = (bytes: Buffer) => {
+  const gz = gzipSync(bytes)
+  gz[9] = gz[9] === 255 ? 0 : 255
+  return gz
+}
+
 const platform: VmPlatform = vmPlatform() ?? 'linux-x64'
 const roles = VM_PLATFORMS[platform] as Record<string, string>
 const contents: Record<string, Buffer> = Object.fromEntries(
@@ -206,12 +214,13 @@ describe('published VM image', () => {
   })
 
   test('a file whose sha256 is not the manifest one is refused and nothing is installed', async () => {
-    // Same unpacked bytes, different gzip stream: only the published sha256 can tell.
+    // Same unpacked bytes and size, different gzip stream: only the published
+    // sha256 can tell.
     await publish(MIRAB_RELEASE, async (dir) => {
       const name = roles.rootfs
       await writeFile(
         join(dir, platform, `${name}.gz`),
-        gzipSync(contents.rootfs!, { level: 1 }),
+        sameBytesOtherStream(contents.rootfs!),
       )
     })
     const dir = await configDir()

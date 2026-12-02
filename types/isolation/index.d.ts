@@ -3,11 +3,12 @@ import { type VmStartOptions } from './firecracker';
 import { type ColimaState } from './colima';
 import { type HostUserState } from './host-user';
 import { type Level, type Resolved } from './policy';
-import { type VmPlatform } from './image';
+import { type VmImageProgress, type VmPlatform } from './image';
 import type { Isolation } from './session';
 export * from './policy';
 export type { Isolation } from './session';
 export { vmImagePaths } from './image';
+export type { VmImageProgress, VmPlatform } from './image';
 /** `<config dir>/isolation.json`: what the owner set once on this host. */
 export declare const hostConfigSchema: (configDir: string) => z.ZodObject<{
     floor: z.ZodOptional<z.ZodEnum<{
@@ -66,6 +67,9 @@ export declare function loadHostConfig(configDir: string): Promise<HostConfig>;
 /** The level a run asks for, before availability: what decides whether the
  *  published VM image is worth fetching. */
 export declare const requestedLevel: (host: HostConfig, req: Request) => "container" | "host" | "none" | "vm" | undefined;
+/** The `vm` backend's own prerequisites (Firecracker, mke2fs and /dev/kvm;
+ *  or the hypervisor on a Mac), which no image download can supply. */
+export declare const vmHostReady: (host: HostConfig) => boolean;
 export interface PreparedVm {
     host: HostConfig;
     /** Why the published VM image could not be fetched; `vm` then falls to the next tier. */
@@ -84,10 +88,35 @@ export declare function prepareVm(configDir: string, o: {
     /** The mirab release whose image to use (default: this copy's own). A
      *  package that embeds mirab from git names the canary of that commit. */
     version?: string;
-    platform?: VmPlatform;
+    /** Default: this machine's; null: one with no published image. */
+    platform?: VmPlatform | null;
     /** The backend's own prerequisites (Firecracker, /dev/kvm) are present. */
     backendReady?: (host: HostConfig) => boolean;
+    /** The download's bytes as they arrive (ensureVmImage). */
+    progress?: (p: VmImageProgress) => void;
+    /** The caller no longer wants the image (ensureVmImage). */
+    signal?: AbortSignal;
 }): Promise<PreparedVm>;
+export type VmStatus = {
+    available: true;
+} | {
+    available: false;
+    reason: 'not_configured' | 'image_missing' | 'backend_unavailable';
+    detail: string;
+};
+/**
+ * Whether a VM can boot here right now, without downloading anything.
+ * `image_missing` with the published image means prepareVm (the control
+ * protocol's `prepare`) fetches it; the next VM would fetch it too.
+ */
+export declare function vmStatus(configDir: string, o?: {
+    version?: string;
+    /** Default: this machine's; null: one with no published image. */
+    platform?: VmPlatform | null;
+    backendReady?: (host: HostConfig) => boolean;
+    /** The backend runs this config (vmAvailable). */
+    available?: (vm: VmConfig) => boolean;
+}): Promise<VmStatus>;
 /** What this machine can do; tests pass their own. */
 export interface Probes {
     platform: NodeJS.Platform;
@@ -126,4 +155,6 @@ export declare function statusLines(host: HostConfig, requested?: Request, p?: P
 /** Called once before a session starts: one that cannot isolate does not start. */
 export declare function assertCanIsolate(host: HostConfig, flag?: Level, p?: Probes, vmUnavailable?: string): Resolved;
 /** The VM this machine runs (the published image, fetched on first use), or why not. */
-export declare function requireVm(configDir: string, log?: (line: string) => void, version?: string): Promise<VmConfig>;
+export declare function requireVm(configDir: string, log?: (line: string) => void, version?: string, 
+/** The caller no longer wants the VM: a download only it wanted stops. */
+signal?: AbortSignal): Promise<VmConfig>;
