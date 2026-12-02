@@ -6,6 +6,25 @@ export declare const MIRAB_VERSION: string;
  *  the release workflow stamps release.json into what it ships. From a
  *  checkout there is none, and the package version stands in. */
 export declare const MIRAB_RELEASE: string;
+/** The sha256 of each `<release>/vm/manifest.json` this copy of mirab
+ *  accepts, by release: the canary's and the stable one its promotion writes
+ *  (scripts/vm-release.ts `pins`). */
+export type VmManifestPins = Readonly<Record<string, string>>;
+/** What the release stamped into lib/release.json (`vm_manifest`), so the
+ *  archive Ava pins by sha256 also vouches for the VM manifest it fetches.
+ *  Undefined for a build with no stamp (a checkout, the npm library, a local
+ *  scripts/package.sh run): those trust the manifest as fetched. A stamp
+ *  whose pins are malformed pins nothing, so every manifest is refused. */
+export declare const VM_MANIFEST_PINS: VmManifestPins | undefined;
+/** The mirab-vz shipped in a packaged mirab for macOS (scripts/package.sh:
+ *  `libexec/mirab-vz`, next to Bun), which the app embedding mirab signs
+ *  with its own identity. Undefined outside a packaged mirab, or where there
+ *  is none (Linux). */
+export declare function bundledVz(): string | undefined;
+/** The vz helper `vm` runs when isolation.json names none: the one shipped
+ *  with mirab, else the published one in <config dir>/vm when it was
+ *  fetched, else `mirab-vz` on PATH (scripts/build-vz-helper.sh). */
+export declare function defaultVz(configDir: string, bundled?: string | undefined): string;
 /** Where the guest kernel, rootfs, (macOS) vz helper and macOS guest agent live, published or
  *  built by `bun run vm:image`; `vm` uses them when isolation.json names no
  *  other files. */
@@ -148,11 +167,19 @@ export declare class VmImageError extends Error {
 }
 /** What the next tier hint says when no image could be fetched. */
 export declare const VM_IMAGE_FALLBACK_HINT = "connect and retry, build the image yourself (docs/VM.md), or use --isolation container|host";
-/** The published image for this CLI version and platform is installed and intact (cheap: sizes). */
-export declare function releaseImageInstalled(configDir: string, version?: string, platform?: "darwin-arm64" | "darwin-x64" | "linux-x64" | undefined): boolean;
+/** Where the pins and the bundled helper come from; tests name their own. */
+export interface ReleaseTrust {
+    /** Default: this copy's stamp (VM_MANIFEST_PINS); null: unpinned. */
+    pins?: VmManifestPins | null;
+    /** Default: the mirab-vz shipped with mirab (bundledVz); null: none. */
+    bundledVz?: string | null;
+}
+/** The published image for this CLI version and platform is installed and intact (cheap: sizes).
+ *  A pinned mirab also wants it installed from the manifest it pins. */
+export declare function releaseImageInstalled(configDir: string, version?: string, platform?: "darwin-arm64" | "darwin-x64" | "linux-x64" | undefined, trust?: ReleaseTrust): boolean;
 /** `bun run vm:image` (or another hand build) owns <config dir>/vm: never overwrite it. */
 export declare const localImageInstalled: (configDir: string) => boolean;
-export interface EnsureOptions {
+export interface EnsureOptions extends ReleaseTrust {
     configDir: string;
     version?: string;
     /** Default: this machine's; null: a machine with no published image. */
