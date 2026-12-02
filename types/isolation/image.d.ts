@@ -155,13 +155,20 @@ export declare const localImageInstalled: (configDir: string) => boolean;
 export interface EnsureOptions {
     configDir: string;
     version?: string;
-    platform?: VmPlatform;
+    /** Default: this machine's; null: a machine with no published image. */
+    platform?: VmPlatform | null;
     /** The release root (cli/ on the bucket); tests point it at a fake. */
     base?: string;
     log?: (line: string) => void;
     /** Bytes as they arrive, for a progress bar: at most once per whole
-     *  percent of each file, and once when it is complete. */
+     *  percent of each file, and once when it is complete. A caller that joins
+     *  a download already under way sees it from that point on. */
     progress?: (p: VmImageProgress) => void;
+    /** This caller no longer wants the image (its client left). The download
+     *  stops, and its stage is removed, once no caller wants it. */
+    signal?: AbortSignal;
+    /** No byte for this long fails the download (default 60 s). */
+    idleMs?: number;
 }
 /** How far a download is, in compressed bytes (what crosses the network). */
 export interface VmImageProgress {
@@ -172,11 +179,16 @@ export interface VmImageProgress {
     imageDone: number;
     imageTotal: number;
 }
+type EnsureResult = 'installed' | 'downloaded' | 'local';
 /**
  * Make sure <config dir>/vm holds the published guest image for this mirab
  * version and platform: nothing to do when it is already there (offline is
  * fine), otherwise download, verify and install it. Throws VmImageError with
  * the reason and the fallback when it cannot.
+ *
+ * Callers at the same time share one download: in this process through
+ * `flights`, across processes through a lock file in <config dir>/vm, whose
+ * holder downloads while the others wait and then find the image installed.
  */
-export declare function ensureVmImage(o: EnsureOptions): Promise<'installed' | 'downloaded' | 'local'>;
+export declare function ensureVmImage(o: EnsureOptions): Promise<EnsureResult>;
 export {};

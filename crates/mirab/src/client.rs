@@ -319,8 +319,17 @@ impl Client {
     /// installed yet, then answers as [`Client::availability`] does, or with
     /// `image_unavailable` when the image couldn't be fetched. Installed
     /// already: answers at once, offline. Call it before the first
-    /// [`Client::task`] so the download doesn't run inside the task's start.
-    /// Its progress is on [`Client::prepare_events`].
+    /// [`Client::task`] so the download doesn't run inside the task's start,
+    /// and again after every mirab update: a new mirab needs its own image,
+    /// so availability says `image_missing` until it is fetched. A first
+    /// download is about 400 MB. Its progress is on
+    /// [`Client::prepare_events`]; a second `prepare` while one runs joins it
+    /// and sees its events from that point on.
+    ///
+    /// A mirab older than 0.2.3 has no `prepare`: it answers with an
+    /// [`Error::Control`] whose code is
+    /// [`ControlErrorCode::BadRequest`](crate::ControlErrorCode::BadRequest) and
+    /// whose message is `no operation prepare`.
     pub async fn prepare(&self) -> Result<PrepareResult, Error> {
         self.shared.call(&PrepareParams {}).await
     }

@@ -30,6 +30,7 @@ pub struct AvailabilityResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum AvailabilityResultReason {
     #[serde(rename = "not_configured")]
     NotConfigured,
@@ -58,6 +59,7 @@ pub struct ControlError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ControlErrorCode {
     #[serde(rename = "bad_request")]
     BadRequest,
@@ -92,6 +94,7 @@ pub struct DecideResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Decision {
     #[serde(rename = "yes")]
     Yes,
@@ -101,6 +104,7 @@ pub enum Decision {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event")]
+#[non_exhaustive]
 pub enum Event {
     #[serde(rename = "message")]
     Message {
@@ -213,6 +217,7 @@ pub enum EventSentStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum EventSpawnStateState {
     #[serde(rename = "busy")]
     Busy,
@@ -278,6 +283,7 @@ pub struct GuestEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum GuestEntryK {
     #[serde(rename = "f")]
     F,
@@ -333,6 +339,7 @@ pub struct HeldRequestKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum HeldStatus {
     #[serde(rename = "held")]
     Held,
@@ -388,6 +395,7 @@ pub struct ManifestGatewayRulesItem {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ManifestGatewayRulesItemEffect {
     #[serde(rename = "apply")]
     Apply,
@@ -469,6 +477,7 @@ pub struct PendingReachGatewayRulesItem {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum PendingReachGatewayRulesItemEffect {
     #[serde(rename = "apply")]
     Apply,
@@ -501,6 +510,7 @@ pub struct PrepareResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum PrepareResultReason {
     #[serde(rename = "not_configured")]
     NotConfigured,
@@ -657,6 +667,7 @@ pub struct SyncSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum TaskEndReason {
     #[serde(rename = "exited")]
     Exited,
@@ -690,6 +701,7 @@ pub struct TaskParams {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum TaskParamsRoute {
     #[serde(rename = "claude")]
     Claude,

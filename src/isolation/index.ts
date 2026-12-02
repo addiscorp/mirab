@@ -214,17 +214,20 @@ export async function prepareVm(
     /** The mirab release whose image to use (default: this copy's own). A
      *  package that embeds mirab from git names the canary of that commit. */
     version?: string
-    platform?: VmPlatform
+    /** Default: this machine's; null: one with no published image. */
+    platform?: VmPlatform | null
     /** The backend's own prerequisites (Firecracker, /dev/kvm) are present. */
     backendReady?: (host: HostConfig) => boolean
     /** The download's bytes as they arrive (ensureVmImage). */
     progress?: (p: VmImageProgress) => void
+    /** The caller no longer wants the image (ensureVmImage). */
+    signal?: AbortSignal
   },
 ): Promise<PreparedVm> {
   const host = await loadHostConfig(configDir)
   if (!o.want) return { host }
   if (ownImage(configDir, host.vm)) return { host } // theirs to manage
-  const platform = o.platform ?? vmPlatform()
+  const platform = o.platform === undefined ? vmPlatform() : o.platform
   const ready = o.backendReady ?? vmHostReady
   // No Firecracker, /dev/kvm or hypervisor: an image would not help; vmAvailable says what is missing.
   if (platform && !ready(host)) return { host }
@@ -236,6 +239,7 @@ export async function prepareVm(
       version: o.version,
       platform,
       progress: o.progress,
+      signal: o.signal,
     })
   } catch (e) {
     if (!(e instanceof VmImageError)) throw e

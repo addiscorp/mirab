@@ -23,6 +23,7 @@ import {
   type VmConfig,
   type VmPlatform,
 } from '../isolation'
+import { vmPlatform } from '../isolation/image'
 import type { Isolation } from '../isolation/session'
 import type { SyncResult } from '../isolation/sync'
 import { stopSession } from '../spawn-attach'
@@ -119,8 +120,12 @@ export async function serveControl(o: ControlOptions): Promise<void> {
   const spawned = new Map<string, Socket>()
   const tasks = new Map<string, Task>()
   let ready = false
-  /** One download at a time: a second `prepare` waits for the first. */
+  /** One `prepare` at a time on this connection: a second joins the first
+   *  (and its events aren't sent twice). The download itself is shared with
+   *  every other caller in ensureVmImage. */
   let preparing: Promise<unknown> | undefined
+  /** Aborted when the client leaves: a `prepare` it started stops. */
+  const gone = new AbortController()
 
   const send = (frame: unknown) => o.write(JSON.stringify(frame) + '\n')
   const emit = (event: ControlEvent) => {
@@ -223,12 +228,19 @@ export async function serveControl(o: ControlOptions): Promise<void> {
     availability,
     prepare: () =>
       (preparing ??= (async () => {
+        const platform =
+          o.vm?.platform === undefined ? vmPlatform() : o.vm.platform
+        // No image is published for this machine: nothing to fetch, and
+        // availability says what there is (a hand-built image, or
+        // not_configured).
+        if (!platform) return availability()
         const { vmUnavailable } = await prepareVm(o.configDir, {
           want: true,
           base: o.vm?.base,
           version: o.vm?.version,
-          platform: o.vm?.platform ?? undefined,
+          platform,
           backendReady: o.vm?.backendReady,
+          signal: gone.signal,
           log: (line) => emit({ event: 'prepare_log', line }),
           progress: (p) =>
             emit({
@@ -530,8 +542,10 @@ export async function serveControl(o: ControlOptions): Promise<void> {
     const job: Promise<void> = answer(line).finally(() => inFlight.delete(job))
     inFlight.add(job)
   }
-  // The client is gone. A start still booting finishes first, so its VM is
-  // in the list below and gets stopped.
+  // The client is gone. A download it started stops (and its stage is
+  // removed); a start still booting finishes first, so its VM is in the list
+  // below and gets stopped.
+  gone.abort()
   await Promise.allSettled(inFlight)
   await Promise.allSettled([
     ...[...running.values()].map((r) => finish(r)),

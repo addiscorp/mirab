@@ -95,10 +95,10 @@ try {
     },
     built: new Date().toISOString(),
   }
-  await writeFile(
-    join(configDir, 'vm', 'image.json'),
-    JSON.stringify(manifest, null, 2) + '\n',
-  )
+  // Written whole, then renamed: a cut record reads as no image at all.
+  const record = join(configDir, 'vm', 'image.json')
+  await writeFile(`${record}.tmp`, JSON.stringify(manifest, null, 2) + '\n')
+  await rename(`${record}.tmp`, record)
 
   // isolation.json: enable `vm` with the default paths unless the owner set it up already.
   const isolation = join(configDir, 'isolation.json')

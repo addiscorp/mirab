@@ -58,9 +58,32 @@ file against the release's manifest (sha256, compressed and unpacked) before
 it replaces anything, and then answers as `availability` does, or with
 `image_unavailable` when the image couldn't be fetched or was refused
 (`detail` says why; nothing was installed). Installed already, it answers at
-once with no network. Call it before the first `task`, so the download
-(about 300 MB) doesn't run inside the task's start. Two at once share one
-download.
+once with no network. On a platform with no published image it fetches
+nothing and answers as `availability` does (`not_configured`, or available
+with a hand-built image).
+
+Call it before the first `task`, so the download (about 400 MB, with Claude
+Code and Codex in the image) doesn't run inside the task's start, **and again
+after every mirab update**: each mirab version boots its own image, so after
+an update `availability` says `image_missing` until `prepare` fetches the new
+one.
+
+- **One download.** Every `prepare`, and every VM start (`task`, `start`,
+  `mirab spawn --vm`), shares one download: in one `mirab control` process,
+  and across processes on the same config dir (a lock file in
+  `<config dir>/vm`; the others wait and then find it installed). A second
+  `prepare` while one runs joins it and gets its events from that point on;
+  events carry no request id, so one progress bar is enough.
+- **Leaving cancels it.** When the client closes stdin (it quit, or was sent
+  SIGTERM), a download only it wanted stops and its partial files are
+  removed. A download that sends no bytes for 60 s fails with
+  `image_unavailable`. Partial files a killed process left are removed by the
+  next download.
+- **`image_unavailable` with "HTTP 404, no image was published for this
+  version"** is final for this mirab version (a checkout, or a canary whose
+  image job failed): retrying won't help until mirab is updated.
+- **A mirab older than 0.2.3** answers `prepare` with `bad_request` ("no
+  operation prepare").
 
 ```json
 {"id":3,"op":"prepare","params":{}}
@@ -74,7 +97,9 @@ download.
 `prepare_progress` counts compressed bytes (what crosses the network), at
 most once per whole percent of each file; `image_done` / `image_total` cover
 every file, for one bar. `file` is `kernel`, `rootfs`, `vz` or `agent`.
-Neither event belongs to a session, and both come before the answer.
+`done` never passes `total`: a file longer than the manifest says is refused
+at its first extra byte. Neither event belongs to a session, and both come
+before the answer.
 
 ## A contained task
 

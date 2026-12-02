@@ -25,6 +25,29 @@ opens the next section.
 
 ## 0.2.3
 
+### Breaking
+
+- **The `mirab` crate: `Event` and every generated string enum are
+  `#[non_exhaustive]`** (`AvailabilityResultReason`, `PrepareResultReason`,
+  `TaskEndReason`, `ControlErrorCode`, `Decision`, `HeldStatus`,
+  `TaskParamsRoute` and the rest in `protocol.rs`). 0.2.2 already gained
+  variants in 0.2.3 (`TaskOutput`, `TaskRequest`, `TaskExited`,
+  `PrepareProgress`, `PrepareLog`), which breaks a `match` with no wildcard;
+  from now on new events and reasons arrive without breaking. Affects code
+  that matches on these without a `_` arm:
+  ```diff
+   match event {
+       Event::Message { .. } => …,
+  -    Event::Exited { .. } => …,
+  +    Event::Exited { .. } => …,
+  +    _ => {}
+   }
+  ```
+
+### Changed
+
+- **`mirab control`: `availability` on a machine that has never run a VM** (no `vm` block in `isolation.json`) now answers `image_missing` ("… prepare fetches and verifies it") when this platform has a published image and the VM backend is ready, and `backend_unavailable` when the backend isn't (no hypervisor; no Firecracker, mke2fs or `/dev/kvm`). It answered `not_configured` for both, so a client never started the first task, whose start would have fetched the image. `not_configured` now means: no published image for this platform and no `vm` block. With the published image installed and no `vm` block, it answers `available: true` (that is the VM `task` boots). It still downloads nothing.
+
 ### Added
 
 - **`mirab control`: `task` and `task_stop`**, a contained task: one command
@@ -44,12 +67,22 @@ opens the next section.
 - **`task`: `secret_files` and `secret_env`**, for a program that must hold its own sign-in (a subscription CLI signed in as the person who runs it). The files are written into the VM at launch (absolute guest paths outside `/workspace`, so they never sync back; mode 0600 or less; at most 8 secrets of 64 KiB each), and the variables are given to the program. Both go with the VM. Neither appears in any event, log or audit line, and their bytes are replaced with `[secret]` in every line the program prints and in a failure's note. The station's proxy variables are still set last, so a secret can't move the program off the station.
 - **`task`'s time limit is held on the host too:** 5 s after `timeout_ms` the host ends the VM itself, whatever the guest says (a process that leaves its group, or a stopped guest agent, can't keep a VM alive past its limit). A secret file's path must already be normalised (`//workspace/x`, `/./workspace/x` and a trailing `/` are refused).
 - **The `mirab` crate: `Client::task`, `TaskSpec`, `Task`, `TaskStopper`**, `SecretFile` and `SecretValue` (whose `Debug` never shows the value), and the `TaskRequest`, `TaskEndReason` and `TaskParamsRoute` types.
-- **`mirab control`: `prepare`** fetches and sha256-verifies this mirab's published VM image into `<config dir>/vm` if it isn't installed, so a client can do the first download (about 300 MB) before its first `task` rather than inside the task's start. It answers as `availability` does, or with reason `image_unavailable` (offline, not published, a file that isn't the manifest's; `detail` says which, and nothing is installed). While it downloads it sends `prepare_progress` (`file`, `done`, `total`, `image_done`, `image_total`, compressed bytes) and `prepare_log` events, which belong to no session. Installed already, it answers at once with no network. Two at once share one download. The protocol number stays 1. The `mirab` crate: `Client::prepare`, `Client::prepare_events`, `PrepareResult`, `PrepareResultReason`; `Event` gains `PrepareProgress` and `PrepareLog`.
+- **`mirab control`: `prepare`** fetches and sha256-verifies this mirab's published VM image into `<config dir>/vm` if it isn't installed, so a client can do the first download (about 400 MB with Claude Code and Codex in the image) before its first `task` rather than inside the task's start. Call it again after every mirab update: a new version boots its own image, and `availability` says `image_missing` until it is fetched. It answers as `availability` does, or with reason `image_unavailable` (offline, not published, a file that isn't the manifest's or is longer than it says, no bytes for 60 s; `detail` says which, and nothing is installed). While it downloads it sends `prepare_progress` (`file`, `done`, `total`, `image_done`, `image_total`, compressed bytes; `done` never passes `total`) and `prepare_log` events, which belong to no session. Installed already, it answers at once with no network; on a platform with no published image it answers as `availability` does. Every caller shares one download: `prepare`, a `task`'s or `start`'s VM, and `mirab spawn --vm`, in one process and, through a lock file in `<config dir>/vm`, across processes. A client that leaves (stdin closed, SIGTERM) stops a download only it wanted, and its partial files are removed; partial files a killed process left are removed by the next download. The protocol number stays 1. The `mirab` crate: `Client::prepare`, `Client::prepare_events`, `PrepareResult`, `PrepareResultReason`; `Event` gains `PrepareProgress` and `PrepareLog`.
 - **Guest image component inventory and update checker (`guest-agent/components.json`, `scripts/guest-components.ts`, `scripts/check-updates.ts`)**: single machine-readable inventory of the microVM guest image (Ubuntu 24.04 pinned by OCI image digest, Linux kernel, `mirab-guest-agent`, Bun across guest and host packages, Node.js, and Claude Code on its `stable` channel). `guest-agent/rootfs.Dockerfile`, `scripts/build-vm-guest.sh`, `scripts/build-vm-image.ts`, `scripts/package.sh` (replacing `scripts/bun.json`), and the release/promote workflows all read from it; releases publish `<version>/components.json` immutably to `mirab-releases.addis.gg`. Split read/write detect-and-propose workflows (`check-updates-hourly.yml`, `check-updates-daily.yml`) check upstream releases with strict release-version validation, conditional requests, and per-fetch timeouts.
 
-### Changed
+### Fixed
 
-- **`mirab control`: `availability` on a machine that has never run a VM** (no `vm` block in `isolation.json`) now answers `image_missing` ("… prepare fetches and verifies it") when this platform has a published image and the VM backend is ready, and `backend_unavailable` when the backend isn't (no hypervisor; no Firecracker, mke2fs or `/dev/kvm`). It answered `not_configured` for both, so a client never started the first task, whose start would have fetched the image. `not_configured` now means: no published image for this platform and no `vm` block. With the published image installed and no `vm` block, it answers `available: true` (that is the VM `task` boots). It still downloads nothing.
+- **An unreadable `<config dir>/vm/image.json` no longer counts as a
+  hand-built image.** A record cut short or emptied (a power cut or a kill
+  during an install) made `availability` say `available: true` with half an
+  image, and nothing repaired it. Such a record now reads as no image:
+  `availability` says `image_missing`, and `prepare` (or the next VM start)
+  installs it again. The record is written whole and renamed into place,
+  after every file (the old record is removed first), and `bun run vm:image`
+  writes its record the same way.
+- **A hand-built image (`bun run vm:image`) on a platform with no published
+  image (linux-arm64) boots:** a `task`'s VM start no longer stops at "no VM
+  image is published" before seeing it.
 
 ## 0.2.2
 
