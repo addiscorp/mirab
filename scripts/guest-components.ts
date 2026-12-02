@@ -355,7 +355,11 @@ export function toolSpecs(inventory: GuestComponents): ToolSpec[] {
 /** The tool's files agree with its inventory entry: package.json names
  *  exactly the inventory's version and trusted packages, bun.lock resolves
  *  that, and the inventory lists every package the lockfile has. */
-export function checkToolFiles(root: string, t: ToolSpec): void {
+export function checkToolFiles(
+  root: string,
+  t: ToolSpec,
+  registries: string[] = NPM_REGISTRIES,
+): void {
   const dir = join(root, t.install.dir)
   const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
     dependencies?: Record<string, string>
@@ -389,14 +393,13 @@ export function checkToolFiles(root: string, t: ToolSpec): void {
     )
   }
   const lockText = readFileSync(join(dir, 'bun.lock'), 'utf8')
-  const lock = parseBunLock(lockText)
-  const lockDeps = JSON.stringify(lock.workspaces['']?.dependencies ?? {})
-  if (lockDeps !== deps) {
-    throw new Error(
-      `${t.install.dir}/bun.lock was made for ${lockDeps}, not package.json's ${deps}: regenerate it (bun install --lockfile-only)`,
-    )
-  }
-  checkLockedSet(lockText, t.package, t.install.dir)
+  checkToolLock(
+    lockText,
+    readFileSync(join(dir, 'package.json'), 'utf8'),
+    t.package,
+    t.install.dir,
+    registries,
+  )
   const listed = JSON.stringify(t.install.packages)
   const locked = JSON.stringify(lockedPackages(lockText, t.package))
   if (listed !== locked) {
@@ -492,6 +495,57 @@ export function lockedBinPath(lockText: string, pkg: string, bin: string) {
  * 1.4.0 wrote no libc, and a glibc image then installed the musl build too).
  * A release that adds any other package fails here, until a person looks.
  */
+/** A tool's bun.lock is the one for its package.json: made for exactly its
+ *  dependencies, every package resolved from the registry (`""`, or that
+ *  registry's own tarball path; no other URL, git or file source) at a plain version with a sha512 integrity, and only
+ *  the tool and its platform packages (checkLockedSet). The inventory check
+ *  and the updater both check a lockfile with this. */
+export const NPM_REGISTRIES = ['https://registry.npmjs.org']
+
+export function checkToolLock(
+  lockText: string,
+  packageJson: string,
+  pkg: string,
+  where: string,
+  registries: string[] = NPM_REGISTRIES,
+) {
+  const lock = parseBunLock(lockText)
+  const deps = JSON.stringify(
+    (JSON.parse(packageJson) as { dependencies?: Record<string, string> })
+      .dependencies ?? {},
+  )
+  const lockDeps = JSON.stringify(lock.workspaces['']?.dependencies ?? {})
+  if (lockDeps !== deps) {
+    throw new Error(
+      `${where}/bun.lock was made for ${lockDeps}, not package.json's ${deps}: regenerate it (bun install --lockfile-only)`,
+    )
+  }
+  for (const [name, entry] of Object.entries(lock.packages)) {
+    const [resolved, registry, , integrity] = entry as unknown[]
+    const at = typeof resolved === 'string' ? resolved.lastIndexOf('@') : -1
+    const version = at > 0 ? (resolved as string).slice(at + 1) : ''
+    const resolvedName = at > 0 ? (resolved as string).slice(0, at) : ''
+    // "" is the default registry; a URL must be a registry's own tarball path.
+    const tarball = `${resolvedName}/-/${resolvedName.split('/').pop()}-${version}.tgz`
+    const fromRegistry =
+      registry === '' ||
+      registries.some((r) => registry === `${r.replace(/\/$/, '')}/${tarball}`)
+    if (
+      !fromRegistry ||
+      !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(
+        version,
+      ) ||
+      typeof integrity !== 'string' ||
+      !integrity.startsWith('sha512-')
+    ) {
+      throw new Error(
+        `${where}/bun.lock: ${name} resolves to ${JSON.stringify(resolved)} from ${JSON.stringify(registry)}; only registry packages at a plain version with a sha512 integrity are allowed`,
+      )
+    }
+  }
+  checkLockedSet(lockText, pkg, where)
+}
+
 export function checkLockedSet(lockText: string, pkg: string, where: string) {
   const lock = parseBunLock(lockText)
   const top = lock.packages[pkg]
@@ -725,7 +779,11 @@ function shQuote(value: string): string {
 }
 
 /** Validate that components.json agrees with guest-agent/Cargo.toml and rootfs.Dockerfile. */
-export function checkConsistency(root = ROOT): void {
+/** `registries`: where a lockfile may resolve from (tests add their stand-in). */
+export function checkConsistency(
+  root = ROOT,
+  registries: string[] = NPM_REGISTRIES,
+): void {
   const inventory = loadGuestComponents(
     join(root, 'guest-agent/components.json'),
   )
@@ -780,7 +838,7 @@ export function checkConsistency(root = ROOT): void {
   // The agent CLIs: lockfiles agree with the inventory, and the Dockerfile
   // installs from them. Every guest-agent/tools/<name> is an inventory tool.
   const tools = toolSpecs(inventory)
-  for (const t of tools) checkToolFiles(root, t)
+  for (const t of tools) checkToolFiles(root, t, registries)
   checkToolDockerfile(
     dockerfile,
     tools,

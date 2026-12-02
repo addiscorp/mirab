@@ -1,12 +1,21 @@
 # Daily guest component update check (APS 29 §4 & §6): covers every component
 # in guest-agent/components.json (hourly ones included) at 09:00 UTC (02:00 MST).
-# Detect-and-propose only, in three jobs: check fetches upstreams with no
-# write token; relock regenerates an agent CLI's guest-agent/tools/<id>/bun.lock
-# with the Bun the PR leaves pinned (possibly a new, unreviewed release), with
-# no write token; propose, with the mirab-updater App's token and the Bun
-# pinned on main, opens or updates at most one PR on
-# guest-agent/components.json + CHANGELOG.md (+ those lockfiles) and never
-# merges or publishes.
+# Detect-and-propose only, in three jobs, and no GitHub artifact or Actions
+# cache between them (outputs only, each re-checked by sha256):
+# - check (Bun pinned on main, read token): fetches upstreams, filters what
+#   this lane may carry (other lane, rejected, main), and plans the exact
+#   inventory propose will commit (scripts/check-updates.ts laneTarget);
+# - relock (Bun pinned on main, no token): relocks the tools that plan moves
+#   with the Bun the plan pins, which may be a new, unreviewed release; that
+#   Bun runs only in a container seeing nothing but a scratch dir and the
+#   registry (containerRelock), fetched from GitHub and checked against the
+#   sha256 in the plan;
+# - propose (Bun pinned on main, the mirab-updater App's token): commits
+#   exactly that plan with those lockfiles (checked again, checkToolLock), or
+#   stops when the lane changed in between; opens or updates at most one PR
+#   and never merges or publishes.
+# Every setup-bun has no-cache: nothing restored from the Actions cache runs
+# here. Each check is a plain GET per source (no ETag cache to restore).
 name: Check guest updates (daily)
 
 on:
@@ -38,6 +47,10 @@ jobs:
     outputs:
       has_updates: ${{ steps.check.outputs.has_updates }}
       needs_refresh: ${{ steps.check.outputs.needs_refresh }}
+      proposal: ${{ steps.check.outputs.proposal }}
+      proposal_sha256: ${{ steps.check.outputs.proposal_sha256 }}
+      plan: ${{ steps.check.outputs.plan }}
+      plan_sha256: ${{ steps.check.outputs.plan_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -50,15 +63,9 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ steps.bun-version.outputs.version }}
+          no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts
-      - name: Restore conditional-request cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: .cache/update-check-daily.json
-          key: mirab-updater-daily-${{ github.run_id }}
-          restore-keys: |
-            mirab-updater-daily-
-      - name: Check upstream sources
+      - name: Check upstream sources, and plan the lane
         id: check
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -67,94 +74,69 @@ jobs:
           set -uo pipefail
           bun scripts/check-updates.ts \
             --lane daily \
-            --cache .cache/update-check-daily.json \
-            --write-proposal .cache/proposal-daily.json \
-            --check-pr-state .cache/plan-daily.json \
-            --save-cache-if-noop
+            --write-proposal .cache/proposal.json \
+            --check-pr-state .cache/plan.json
           rc=$?
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os
-          plan_path = '.cache/plan-daily.json'
-          prop_path = '.cache/proposal-daily.json'
-          if os.path.exists(plan_path):
-              plan = json.load(open(plan_path))
-              hu = 'true' if plan.get('hasUpdates') else 'false'
-              nr = 'true' if plan.get('needsRefresh') else 'false'
-          else:
-              hu = 'true' if os.path.exists(prop_path) and len(json.load(open(prop_path)).get('updates', [])) > 0 else 'false'
-              nr = 'false'
-          print(f'has_updates={hu}')
-          print(f'needs_refresh={nr}')
+          import base64, hashlib, json, os
+          def out(name, path):
+              raw = open(path, 'rb').read() if os.path.exists(path) else b''
+              print(f'{name}={base64.b64encode(raw).decode()}')
+              print(f'{name}_sha256={hashlib.sha256(raw).hexdigest()}')
+          plan = json.load(open('.cache/plan.json')) if os.path.exists('.cache/plan.json') else {}
+          print('has_updates=' + ('true' if plan.get('hasUpdates') else 'false'))
+          print('needs_refresh=' + ('true' if plan.get('needsRefresh') else 'false'))
+          out('proposal', '.cache/proposal.json')
+          out('plan', '.cache/plan.json')
           PY
           exit "$rc"
-      - name: Upload update proposal
-        if: (success() || failure()) && (steps.check.outputs.has_updates == 'true' || steps.check.outputs.needs_refresh == 'true')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: guest-update-proposal-daily
-          path: .cache/proposal-daily.json
-          retention-days: 1
-          if-no-files-found: error
-      - name: Save conditional-request cache (up-to-date run only)
-        if: success() && steps.check.outputs.has_updates == 'false' && steps.check.outputs.needs_refresh == 'false'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: .cache/update-check-daily.json
-          key: mirab-updater-daily-${{ github.run_id }}
 
-  # The Bun a proposal moves to is a release nobody has reviewed: it runs
-  # here, in its own job (its own VM) with a read-only token kept out of its
-  # steps and no Bun cache saved, never in the job holding the updater App's
-  # token. An agent CLI's lockfile is relocked with it (relockTools refuses
-  # any other); the lockfiles go to the propose job as an artifact.
   relock:
-    name: Relock daily guest tools (no write token)
+    name: Relock daily guest tools (no token; the plan's Bun in a container)
     needs: [check]
     if: ${{ !cancelled() && (needs.check.result == 'success' || needs.check.result == 'failure') && (needs.check.outputs.has_updates == 'true' || needs.check.outputs.needs_refresh == 'true') }}
     runs-on: ${{ vars.HOST_RUNNERS == 'true' && 'host-linux-x64' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: read
+    outputs:
+      locks: ${{ steps.locks.outputs.locks }}
+      locks_sha256: ${{ steps.locks.outputs.locks_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Download update proposal
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: guest-update-proposal-daily
-          path: .cache
-      # The only step given a token, and it runs no Bun.
-      - name: List open PRs
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh pr list --state open --limit 200 --json number,title,headRefName,isCrossRepository,state,body > .cache/open-prs.json
-      - name: Read Bun version (the proposal's, else the inventory's)
+      - name: Read Bun version from inventory (main's)
         id: bun-version
         run: |
-          v="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; ups=json.load(open('.cache/proposal-daily.json'))['updates']; print(next((u['toVersion'] for u in ups if u['id']=='bun'), next(c['version'] for c in cs if c['id']=='bun')))")"
+          v="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; print(next(c['version'] for c in cs if c['id']=='bun'))")"
           echo "version=${v}" >> "$GITHUB_OUTPUT"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ steps.bun-version.outputs.version }}
-          # Nothing this Bun could touch is saved for another job.
           no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts
-      - name: Relock the tools the proposal moves
+      - name: The check job's plan
+        env:
+          PLAN: ${{ needs.check.outputs.plan }}
+          PLAN_SHA256: ${{ needs.check.outputs.plan_sha256 }}
         run: |
-          bun scripts/check-updates.ts \
-            --prepare-locks .cache/proposal-daily.json \
-            --open-prs .cache/open-prs.json \
-            --out .cache/locks-daily.json
-      - name: Upload lockfiles
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: guest-update-locks-daily
-          path: .cache/locks-daily.json
-          retention-days: 1
-          if-no-files-found: error
+          set -euo pipefail
+          mkdir -p .cache
+          printf '%s' "$PLAN" | base64 -d > .cache/plan.json
+          echo "${PLAN_SHA256}  .cache/plan.json" | sha256sum -c -
+      - name: Relock (the plan's Bun runs only in a container)
+        run: bun scripts/check-updates.ts --prepare-locks .cache/plan.json --out .cache/locks.json
+      - name: Lockfiles for propose
+        id: locks
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import base64, hashlib
+          raw = open('.cache/locks.json', 'rb').read()
+          print(f'locks={base64.b64encode(raw).decode()}')
+          print(f'locks_sha256={hashlib.sha256(raw).hexdigest()}')
+          PY
 
   propose:
     name: Propose daily guest update PR
@@ -188,18 +170,8 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token }}
           fetch-depth: 0
-      - name: Download update proposal
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: guest-update-proposal-daily
-          path: .cache
-      - name: Download lockfiles
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: guest-update-locks-daily
-          path: .cache
       # The Bun pinned on main, the one reviewed: this job holds the App token,
-      # so it runs no proposed release. The lockfiles come from the relock job.
+      # so it runs no proposed release and nothing from the Actions cache.
       - name: Read Bun version from inventory (main's)
         id: bun-version
         run: |
@@ -208,7 +180,23 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ steps.bun-version.outputs.version }}
+          no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Proposal, plan and lockfiles from the jobs before (sha256-checked)
+        env:
+          PROPOSAL: ${{ needs.check.outputs.proposal }}
+          PROPOSAL_SHA256: ${{ needs.check.outputs.proposal_sha256 }}
+          PLAN: ${{ needs.check.outputs.plan }}
+          PLAN_SHA256: ${{ needs.check.outputs.plan_sha256 }}
+          LOCKS: ${{ needs.relock.outputs.locks }}
+          LOCKS_SHA256: ${{ needs.relock.outputs.locks_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p .cache
+          printf '%s' "$PROPOSAL" | base64 -d > .cache/proposal.json
+          printf '%s' "$PLAN" | base64 -d > .cache/plan.json
+          printf '%s' "$LOCKS" | base64 -d > .cache/locks.json
+          printf '%s  %s\n' "$PROPOSAL_SHA256" .cache/proposal.json "$PLAN_SHA256" .cache/plan.json "$LOCKS_SHA256" .cache/locks.json | sha256sum -c -
       - name: Open or update lane PR
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -223,13 +211,7 @@ jobs:
           git config user.name "${UPDATER_BOT_LOGIN}"
           git config user.email "${git_email}"
           bun scripts/check-updates.ts \
-            --apply-proposal .cache/proposal-daily.json \
-            --locks .cache/locks-daily.json \
-            --cache .cache/update-check-daily.json \
+            --apply-proposal .cache/proposal.json \
+            --plan .cache/plan.json \
+            --locks .cache/locks.json \
             --updater-bot "${UPDATER_BOT_LOGIN}"
-      - name: Save conditional-request cache (after push on clean run only)
-        if: success() && needs.check.result == 'success'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: .cache/update-check-daily.json
-          key: mirab-updater-daily-${{ github.run_id }}

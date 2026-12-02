@@ -131,6 +131,8 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ needs.resolve.outputs.bun_version }}
+          # Nothing from the Actions cache runs in a job that holds keys.
+          no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts
       # A Mac host runner builds Linux images in Colima's Linux VM. Colima is
       # off by default on [simien] (its RAM runs a local model): start it if
@@ -194,6 +196,8 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ needs.resolve.outputs.bun_version }}
+          # Nothing from the Actions cache runs in a job that holds keys.
+          no-cache: true
       - run: scripts/build-vz-helper.sh "out/${{ matrix.platform }}/mirab-vz"
       - run: gzip -n -9 "out/${{ matrix.platform }}/mirab-vz"
       # macOS guests (Apple silicon only) run this guest agent;
@@ -227,6 +231,8 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ needs.resolve.outputs.bun_version }}
+          # Nothing from the Actions cache runs in a job that holds keys.
+          no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Write it from the staged VM files, and stage it
         env:
@@ -259,6 +265,8 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ needs.resolve.outputs.bun_version }}
+          # Nothing from the Actions cache runs in a job that holds keys.
+          no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts
       # The manifest the archive pins, and on a Mac the mirab-vz it ships
       # (package.sh checks it against the manifest).
@@ -309,6 +317,8 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ needs.resolve.outputs.bun_version }}
+          # Nothing from the Actions cache runs in a job that holds keys.
+          no-cache: true
       - name: Fetch the tarball from R2 staging
         env:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
@@ -365,6 +375,8 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ needs.resolve.outputs.bun_version }}
+          # Nothing from the Actions cache runs in a job that holds keys.
+          no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts
       # Every build's part, each file checked against the sha256 its build
       # recorded; one that differs stops the release here, before R2's
