@@ -1,7 +1,8 @@
-# Daily guest component update check (APS 29 §4 & §6): base OS package index,
-# kernel, Node and other daily components (09:00 UTC = 02:00 MST).
-# Detect-and-propose only: opens or updates at most one PR on
-# guest-agent/components.json and never merges or publishes.
+# Daily guest component update check (APS 29 §4 & §6): covers every component
+# in guest-agent/components.json (hourly ones included) at 09:00 UTC (02:00 MST).
+# Detect-and-propose only: read job fetches upstreams with no write token; write
+# job opens or updates at most one PR on guest-agent/components.json + CHANGELOG.md
+# and never merges or publishes.
 name: Check guest updates (daily)
 
 on:
@@ -10,9 +11,7 @@ on:
   # schedule:
   #   - cron: '0 9 * * *'
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: check-updates-daily
@@ -23,11 +22,21 @@ jobs:
     name: Check daily guest components
     # Public repo: ordinary CI runner (APS 11 as amended in AGENTS.md).
     runs-on: ${{ vars.HOST_RUNNERS == 'true' && 'host-linux-x64' || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      has_updates: ${{ steps.check.outputs.has_updates }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
+      - name: Read Bun version from inventory
+        id: bun-version
+        run: |
+          v="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; print(next(c['version'] for c in cs if c['id']=='bun'))")"
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.bun-version.outputs.version }}
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Restore conditional-request cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -36,17 +45,90 @@ jobs:
           key: mirab-updater-daily-${{ github.run_id }}
           restore-keys: |
             mirab-updater-daily-
-      - name: Check upstream sources and propose PR
+      - name: Check upstream sources
+        id: check
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          bun scripts/check-updates.ts \
+            --lane daily \
+            --cache .cache/update-check-daily.json \
+            --write-proposal .cache/proposal-daily.json \
+            --save-cache-if-noop
+          rc=$?
+          has_updates="$(python3 -c "import json, os; p='.cache/proposal-daily.json'; print('true' if os.path.exists(p) and len(json.load(open(p)).get('updates', [])) > 0 else 'false')")"
+          echo "has_updates=${has_updates}" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+      - name: Upload update proposal
+        if: (success() || failure()) && steps.check.outputs.has_updates == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-update-proposal-daily
+          path: .cache/proposal-daily.json
+          retention-days: 1
+          if-no-files-found: error
+      - name: Save conditional-request cache (up-to-date run only)
+        if: success() && steps.check.outputs.has_updates == 'false'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/update-check-daily.json
+          key: mirab-updater-daily-${{ github.run_id }}
+
+  propose:
+    name: Propose daily guest update PR
+    needs: [check]
+    if: (needs.check.result == 'success' || needs.check.result == 'failure') && needs.check.outputs.has_updates == 'true'
+    runs-on: ${{ vars.HOST_RUNNERS == 'true' && 'host-linux-x64' || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check updater GitHub App credentials
+        env:
+          APP_ID: ${{ secrets.MIRAB_UPDATER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.MIRAB_UPDATER_PRIVATE_KEY }}
+        run: |
+          if [ -z "$APP_ID" ] || [ -z "$PRIVATE_KEY" ]; then
+            echo "::error::Needs Sami: a GitHub App for addiscorp/mirab with contents+pull-requests write, its id and key as MIRAB_UPDATER_APP_ID and MIRAB_UPDATER_PRIVATE_KEY"
+            exit 1
+          fi
+      - name: Create updater GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.MIRAB_UPDATER_APP_ID }}
+          private-key: ${{ secrets.MIRAB_UPDATER_PRIVATE_KEY }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+      - name: Read Bun version from inventory
+        id: bun-version
+        run: |
+          v="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; print(next(c['version'] for c in cs if c['id']=='bun'))")"
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.bun-version.outputs.version }}
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Download update proposal
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest-update-proposal-daily
+          path: .cache
+      - name: Open or update lane PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          bun scripts/check-updates.ts --lane daily --cache .cache/update-check-daily.json --open-pr
-      - name: Save conditional-request cache
-        if: always()
+          bun scripts/check-updates.ts \
+            --apply-proposal .cache/proposal-daily.json \
+            --cache .cache/update-check-daily.json
+      - name: Save conditional-request cache (after push on clean run only)
+        if: success() && needs.check.result == 'success'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/update-check-daily.json

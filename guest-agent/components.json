@@ -23,12 +23,10 @@
         "ripgrep",
         "xz-utils"
       ],
-      "indexSnapshot": {
-        "date": "2026-12-02T07:20:41Z",
-        "sha256": {
-          "x64": "234b05f992e84a9641087ea8fe86ae0c76f41d2861a974386be3e33345733445",
-          "arm64": "4ab7f3c03f1812490d4a866e9316fe740ace93b001e294ea96413ae9f254f50b"
-        }
+      "sha256": {
+        "index": "261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2",
+        "x64": "b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486",
+        "arm64": "0441d7a15b4d567b3e581c598cea45bd2f38cb2834c3b706550c8bebf075064f"
       },
       "license": "NOASSERTION",
       "licenseNote": "Ubuntu 24.04 LTS base distribution; individual packages carry their own open-source licences.",
@@ -36,12 +34,11 @@
       "repositoryUrl": "https://launchpad.net/ubuntu/noble",
       "lane": "daily",
       "upstream": {
-        "type": "apt-index",
-        "url": "https://archive.ubuntu.com/ubuntu/dists/noble-updates/InRelease",
-        "entries": {
-          "x64": "main/binary-amd64/Packages.xz",
-          "arm64": "main/binary-arm64/Packages.xz"
-        }
+        "type": "oci-image",
+        "registry": "https://registry-1.docker.io",
+        "tokenUrl": "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/ubuntu:pull",
+        "repository": "library/ubuntu",
+        "tag": "24.04"
       }
     },
     {
@@ -85,7 +82,9 @@
       "version": "1.4.3",
       "sha256": {
         "x64": "3e730528d89775f03f87f05c06787c4df4099d0a37f3f252e7b829cb23816e18",
-        "arm64": "efa9813da5ed72423bf847f916e8d2c47c0d776add972354026a75e10da9aa21"
+        "arm64": "efa9813da5ed72423bf847f916e8d2c47c0d776add972354026a75e10da9aa21",
+        "darwin-x64": "62660e6438eb872278877acca77e1152d5d031324df368d4a81b428211489d2d",
+        "darwin-arm64": "80afd4c069b46a6fa8f3ec520bebc750a7843e4a8d5b9583d29ad436c00a3403"
       },
       "license": "MIT",
       "releaseUrl": "https://github.com/oven-sh/bun/releases",
@@ -97,7 +96,9 @@
         "tagPrefix": "bun-v",
         "assets": {
           "x64": "bun-linux-x64.zip",
-          "arm64": "bun-linux-aarch64.zip"
+          "arm64": "bun-linux-aarch64.zip",
+          "darwin-x64": "bun-darwin-x64.zip",
+          "darwin-arm64": "bun-darwin-aarch64.zip"
         },
         "checksumAsset": "SHASUMS256.txt"
       }
@@ -142,6 +143,7 @@
       "upstream": {
         "type": "claude-manifest",
         "baseUrl": "https://downloads.claude.ai/claude-code-releases",
+        "channel": "stable",
         "platforms": {
           "x64": "linux-x64",
           "arm64": "linux-arm64"

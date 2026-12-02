@@ -50,7 +50,6 @@ permissions:
 
 env:
   R2_BUCKET_RELEASES: mirab-releases
-  BUN_VERSION: 1.4.3
   STAGING_R2_BUCKET: mirab-staging
   STAGING: ${{ github.run_id }}
 
@@ -62,6 +61,7 @@ jobs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
       base_version: ${{ steps.resolve.outputs.base_version }}
+      bun_version: ${{ steps.resolve.outputs.bun_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: The ref is a canary of this commit and this version
@@ -88,10 +88,12 @@ jobs:
             echo "::error::${TAG} names commit ${SHA7} but this ref is $(git rev-parse --short=7 HEAD)."
             exit 1
           fi
+          BUN_VERSION="$(python3 -c "import json; cs=json.load(open('guest-agent/components.json'))['components']; print(next(c['version'] for c in cs if c['id']=='bun'))")"
           {
             echo "tag=${TAG}"
             echo "version=${TAG#v}"
             echo "base_version=${BASE_VERSION}"
+            echo "bun_version=${BUN_VERSION}"
           } >> "$GITHUB_OUTPUT"
 
   images:
@@ -117,7 +119,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: ${{ env.BUN_VERSION }}
+          bun-version: ${{ needs.resolve.outputs.bun_version }}
       - run: bun install --frozen-lockfile --ignore-scripts
       # A Mac host runner builds Linux images in Colima's Linux VM. Colima is
       # off by default on [simien] (its RAM runs a local model): start it if
@@ -169,7 +171,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: ${{ env.BUN_VERSION }}
+          bun-version: ${{ needs.resolve.outputs.bun_version }}
       - run: scripts/build-vz-helper.sh "out/${{ matrix.platform }}/mirab-vz"
       - run: gzip -n -9 "out/${{ matrix.platform }}/mirab-vz"
       # macOS guests (Apple silicon only) run this guest agent;
@@ -203,7 +205,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: ${{ env.BUN_VERSION }}
+          bun-version: ${{ needs.resolve.outputs.bun_version }}
       - run: scripts/package.sh ${{ matrix.platform }} "${{ needs.resolve.outputs.version }}" dist
       - name: Stage on R2
         env:
@@ -239,7 +241,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: ${{ env.BUN_VERSION }}
+          bun-version: ${{ needs.resolve.outputs.bun_version }}
       - name: Fetch the tarball from R2 staging
         env:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
@@ -284,7 +286,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: ${{ env.BUN_VERSION }}
+          bun-version: ${{ needs.resolve.outputs.bun_version }}
       - run: bun install --frozen-lockfile --ignore-scripts
       # Every build's part, each file checked against the sha256 its build
       # recorded; one that differs stops the release here, before R2's

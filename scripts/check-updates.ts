@@ -1,26 +1,44 @@
 // Detect-and-propose upstream update checker for mirab's guest image
 // (guest-agent/components.json, APS 29 §4 & §6).
 //
+// Read phase (no write token):
 //   bun scripts/check-updates.ts --lane hourly|daily [--inventory <path>]
-//                                [--cache <path>] [--write] [--open-pr] [--json]
+//                                [--cache <path>] [--write-proposal <path>]
+//                                [--save-cache-if-noop] [--json]
+//
+// Write phase (propose job, GitHub App token):
+//   bun scripts/check-updates.ts --apply-proposal <path> [--inventory <path>]
+//                                [--cache <path>] [--json]
+//
+// Combined local mode:
+//   bun scripts/check-updates.ts --lane hourly|daily [--cache <path>] [--write | --open-pr] [--json]
 //
 // Reads each component's upstream source with conditional requests
 // (ETag / If-Modified-Since), at most one check request per source per run,
-// identifying itself as `mirab-updater (+https://github.com/addiscorp/mirab)`.
+// identifying itself as `mirab-updater (+https://mirab.addis.gg/inside)`.
 // Never publishes or merges; at most opens or updates ONE PR per lane.
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import {
   DEFAULT_INVENTORY_PATH,
   guestComponentsSchema,
   loadGuestComponents,
+  PEP440_FINAL_RE,
+  PLAIN_SEMVER_RE,
   type GuestComponent,
   type GuestComponents,
   type UpdateLane,
 } from './guest-components'
 
-export const USER_AGENT = 'mirab-updater (+https://github.com/addiscorp/mirab)'
+export const USER_AGENT = 'mirab-updater (+https://mirab.addis.gg/inside)'
+export const DEFAULT_FETCH_TIMEOUT_MS = 30_000
 
 export interface HttpCacheEntry {
   etag?: string
@@ -33,11 +51,10 @@ export interface ComponentUpdate {
   name: string
   fromVersion: string
   toVersion: string
+  /** Optional human-readable labels (used for digest-only updates like base-os). */
+  fromLabel?: string
+  toLabel?: string
   sha256?: Record<string, string>
-  indexSnapshot?: {
-    date: string
-    sha256: Record<string, string>
-  }
   digestSource: 'upstream' | 'downloaded'
   digestNotes: string[]
 }
@@ -56,7 +73,10 @@ export interface CheckSummary {
   skippedLocal: string[]
   updates: ComponentUpdate[]
   errors: ComponentError[]
+  /** Safe validators for unchanged components (already up to date). */
   cache: HttpCache
+  /** Validators for updated components; merged into `cache` only after PR push succeeds. */
+  pendingCache: HttpCache
 }
 
 export class UpstreamError extends Error {
@@ -80,23 +100,41 @@ export interface CheckOptions {
   githubToken?: string
   fetchImpl?: typeof fetch
   verifyDownloads?: boolean
+  timeoutMs?: number
 }
 
 const HEX64 = /^[0-9a-f]{64}$/i
+const NUMERIC_VERSION_RE = /^\d+(?:\.\d+)+$/
 
-/** Compare dotted numeric versions (e.g. 2.1.310 vs 2.1.334, 6.12.99 vs 6.12.112). */
+/** Validate and parse a plain release version (rejects pre-releases and non-versions). */
+export function parseReleaseVersion(
+  raw: string,
+  style: 'semver' | 'pep440' = 'semver',
+): number[] {
+  const trimmed = raw.trim()
+  const pattern = style === 'pep440' ? PEP440_FINAL_RE : PLAIN_SEMVER_RE
+  if (!pattern.test(trimmed)) {
+    throw new UpstreamError(
+      `rejecting non-release version '${raw}' (expected ${style === 'pep440' ? 'plain numeric PEP 440 final release' : 'plain X.Y.Z release'})`,
+    )
+  }
+  return trimmed.split('.').map((part) => Number(part))
+}
+
+/** Compare two plain numeric release versions strictly numerically. */
 export function compareVersions(a: string, b: string): number {
-  const pa = a.split(/[.-]/).map((s) => (/^\d+$/.test(s) ? Number(s) : s))
-  const pb = b.split(/[.-]/).map((s) => (/^\d+$/.test(s) ? Number(s) : s))
+  if (!NUMERIC_VERSION_RE.test(a) || !NUMERIC_VERSION_RE.test(b)) {
+    throw new UpstreamError(
+      `cannot compare non-release versions '${a}' and '${b}'`,
+    )
+  }
+  const pa = a.split('.').map(Number)
+  const pb = b.split('.').map(Number)
   const len = Math.max(pa.length, pb.length)
   for (let i = 0; i < len; i++) {
     const va = pa[i] ?? 0
     const vb = pb[i] ?? 0
-    if (va === vb) continue
-    if (typeof va === 'number' && typeof vb === 'number') {
-      return va < vb ? -1 : 1
-    }
-    return String(va) < String(vb) ? -1 : 1
+    if (va !== vb) return va < vb ? -1 : 1
   }
   return 0
 }
@@ -115,48 +153,10 @@ export function parseSha256Sums(text: string): Map<string, string> {
   return map
 }
 
-/** Parse an APT InRelease / Release file for Date and SHA256 entries. */
-export function parseAptInRelease(text: string): {
-  date: string
-  sha256: Map<string, string>
-} {
-  let dateRaw: string | undefined
-  let inSha256 = false
-  const sha256 = new Map<string, string>()
-
-  for (const raw of text.split('\n')) {
-    const line = raw.replace(/\r$/, '')
-    if (!inSha256) {
-      const dm = /^Date:\s*(.+)$/.exec(line)
-      if (dm) dateRaw = dm[1]!.trim()
-      if (line === 'SHA256:') inSha256 = true
-      continue
-    }
-    if (!line.startsWith(' ') && !line.startsWith('\t')) {
-      inSha256 = false
-      continue
-    }
-    const m = /^\s+([0-9a-f]{64})\s+\d+\s+(.+)$/i.exec(line)
-    if (m) sha256.set(m[2]!.trim(), m[1]!.toLowerCase())
-  }
-  if (!dateRaw) {
-    throw new UpstreamError('APT InRelease is missing Date header')
-  }
-  const parsedDate = new Date(dateRaw)
-  if (Number.isNaN(parsedDate.getTime())) {
-    throw new UpstreamError(`APT InRelease has unparseable Date: ${dateRaw}`)
-  }
-  return {
-    date: parsedDate.toISOString().replace(/\.\d{3}Z$/, 'Z'),
-    sha256,
-  }
-}
-
-function isGitHubApiUrl(url: string, configuredBase?: string): boolean {
-  if (configuredBase && url.startsWith(configuredBase)) return true
+export function isGitHubApiUrl(url: string): boolean {
   try {
-    const host = new URL(url).hostname
-    return host === 'api.github.com'
+    const parsed = new URL(url)
+    return parsed.protocol === 'https:' && parsed.hostname === 'api.github.com'
   } catch {
     return false
   }
@@ -165,6 +165,24 @@ function isGitHubApiUrl(url: string, configuredBase?: string): boolean {
 interface ConditionalResponse {
   notModified: boolean
   response?: Response
+  validator?: HttpCacheEntry
+}
+
+interface SingleCheckResult {
+  update: ComponentUpdate | null
+  validator?: { url: string; entry: HttpCacheEntry }
+}
+
+function formatFetchError(
+  url: string,
+  err: unknown,
+  timeoutMs: number,
+): string {
+  const e = err as { name?: string; message?: string }
+  if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
+    return `request to ${url} timed out after ${timeoutMs}ms`
+  }
+  return `request to ${url} failed: ${e?.message ?? String(err)}`
 }
 
 async function conditionalGet(
@@ -172,6 +190,7 @@ async function conditionalGet(
   cache: HttpCache,
   seenCheckUrls: Set<string>,
   fetchImpl: typeof fetch,
+  timeoutMs: number,
   extraHeaders: Record<string, string> = {},
 ): Promise<ConditionalResponse> {
   if (seenCheckUrls.has(url)) {
@@ -191,9 +210,12 @@ async function conditionalGet(
 
   let res: Response
   try {
-    res = await fetchImpl(url, { headers })
+    res = await fetchImpl(url, {
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    })
   } catch (e) {
-    throw new UpstreamError(`request to ${url} failed: ${(e as Error).message}`)
+    throw new UpstreamError(formatFetchError(url, e, timeoutMs))
   }
   if (res.status === 304) return { notModified: true }
   if (!res.ok) {
@@ -201,18 +223,20 @@ async function conditionalGet(
   }
   const etag = res.headers.get('etag') ?? undefined
   const lastModified = res.headers.get('last-modified') ?? undefined
-  if (etag || lastModified) {
-    cache[url] = {
-      ...(etag ? { etag } : {}),
-      ...(lastModified ? { lastModified } : {}),
-    }
-  }
-  return { notModified: false, response: res }
+  const validator =
+    etag || lastModified
+      ? {
+          ...(etag ? { etag } : {}),
+          ...(lastModified ? { lastModified } : {}),
+        }
+      : undefined
+  return { notModified: false, response: res, validator }
 }
 
 async function plainGet(
   url: string,
   fetchImpl: typeof fetch,
+  timeoutMs: number,
   extraHeaders: Record<string, string> = {},
 ): Promise<Response> {
   let res: Response
@@ -222,9 +246,10 @@ async function plainGet(
         'User-Agent': USER_AGENT,
         ...extraHeaders,
       },
+      signal: AbortSignal.timeout(timeoutMs),
     })
   } catch (e) {
-    throw new UpstreamError(`request to ${url} failed: ${(e as Error).message}`)
+    throw new UpstreamError(formatFetchError(url, e, timeoutMs))
   }
   if (!res.ok) {
     throw new UpstreamError(`GET ${url} returned HTTP ${res.status}`)
@@ -235,9 +260,10 @@ async function plainGet(
 async function downloadAndHash(
   url: string,
   fetchImpl: typeof fetch,
+  timeoutMs: number,
   extraHeaders: Record<string, string> = {},
 ): Promise<{ sha256: string; sha512Base64: string; sha1: string }> {
-  const res = await plainGet(url, fetchImpl, extraHeaders)
+  const res = await plainGet(url, fetchImpl, timeoutMs, extraHeaders)
   const h256 = new Bun.CryptoHasher('sha256')
   const h512 = new Bun.CryptoHasher('sha512')
   const h1 = new Bun.CryptoHasher('sha1')
@@ -259,6 +285,8 @@ interface GitHubAsset {
 }
 interface GitHubRelease {
   tag_name?: string
+  prerelease?: boolean
+  draft?: boolean
   assets?: GitHubAsset[]
 }
 
@@ -267,47 +295,77 @@ async function checkGitHubRelease(
   cache: HttpCache,
   seen: Set<string>,
   fetchImpl: typeof fetch,
+  timeoutMs: number,
   githubToken?: string,
   verifyDownloads?: boolean,
-): Promise<ComponentUpdate | null> {
-  if (c.upstream.type !== 'github-release') return null
-  const base = (c.upstream.apiBaseUrl ?? 'https://api.github.com').replace(
-    /\/$/,
-    '',
-  )
-  const url = `${base}/repos/${c.upstream.repo}/releases/latest`
+): Promise<SingleCheckResult> {
+  if (c.upstream.type !== 'github-release') return { update: null }
+  const url = `https://api.github.com/repos/${c.upstream.repo}/releases/latest`
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
   }
-  if (githubToken && isGitHubApiUrl(url, c.upstream.apiBaseUrl)) {
+  if (githubToken && isGitHubApiUrl(url)) {
     headers.Authorization = `Bearer ${githubToken}`
   }
 
-  const cond = await conditionalGet(url, cache, seen, fetchImpl, headers)
-  if (cond.notModified || !cond.response) return null
+  const cond = await conditionalGet(
+    url,
+    cache,
+    seen,
+    fetchImpl,
+    timeoutMs,
+    headers,
+  )
+  const validator = cond.validator ? { url, entry: cond.validator } : undefined
+  if (cond.notModified || !cond.response) return { update: null }
 
   const release = (await cond.response.json()) as GitHubRelease
   if (!release.tag_name) {
     throw new UpstreamError(`GitHub release at ${url} is missing tag_name`)
   }
-  const prefix = c.upstream.tagPrefix ?? ''
-  const latest =
-    prefix && release.tag_name.startsWith(prefix)
-      ? release.tag_name.slice(prefix.length)
-      : release.tag_name.replace(/^v/, '')
+  if (release.draft || release.prerelease) {
+    throw new UpstreamError(
+      `GitHub release ${release.tag_name} of ${c.upstream.repo} is marked draft/prerelease`,
+    )
+  }
 
-  if (compareVersions(latest, c.version) <= 0) return null
+  const prefix = c.upstream.tagPrefix
+  let latest: string
+  if (prefix) {
+    if (!release.tag_name.startsWith(prefix)) {
+      throw new UpstreamError(
+        `GitHub tag '${release.tag_name}' of ${c.upstream.repo} does not start with required prefix '${prefix}'`,
+      )
+    }
+    latest = release.tag_name.slice(prefix.length)
+  } else if (/^v\d+\.\d+\.\d+$/.test(release.tag_name)) {
+    latest = release.tag_name.slice(1)
+  } else {
+    latest = release.tag_name
+  }
+  parseReleaseVersion(latest, 'semver')
+
+  if (compareVersions(latest, c.version) <= 0) {
+    return { update: null, validator }
+  }
 
   const assets = release.assets ?? []
   const upstream = c.upstream
   let sumFileMap: Map<string, string> | undefined
   if (upstream.checksumAsset) {
     const sumAsset = assets.find((a) => a.name === upstream.checksumAsset)
-    if (sumAsset) {
-      const sumRes = await plainGet(sumAsset.browser_download_url, fetchImpl)
-      sumFileMap = parseSha256Sums(await sumRes.text())
+    if (!sumAsset) {
+      throw new UpstreamError(
+        `release ${release.tag_name} of ${upstream.repo} is missing required checksum asset ${upstream.checksumAsset}`,
+      )
     }
+    const sumRes = await plainGet(
+      sumAsset.browser_download_url,
+      fetchImpl,
+      timeoutMs,
+    )
+    sumFileMap = parseSha256Sums(await sumRes.text())
   }
 
   const nextSha: Record<string, string> = {}
@@ -335,6 +393,11 @@ async function checkGitHubRelease(
     }
 
     const fileDigest = sumFileMap?.get(assetName)
+    if (upstream.checksumAsset && !fileDigest) {
+      throw new UpstreamError(
+        `${upstream.checksumAsset} in ${release.tag_name} of ${upstream.repo} is missing checksum for ${assetName}`,
+      )
+    }
     if (apiDigest && fileDigest && apiDigest !== fileDigest) {
       throw new DigestMismatchError(
         `${c.id} (${assetName}): GitHub asset digest ${apiDigest} disagrees with ${c.upstream.checksumAsset} ${fileDigest}`,
@@ -347,6 +410,7 @@ async function checkGitHubRelease(
         const hashed = await downloadAndHash(
           asset.browser_download_url,
           fetchImpl,
+          timeoutMs,
         )
         if (hashed.sha256 !== published) {
           throw new DigestMismatchError(
@@ -359,6 +423,7 @@ async function checkGitHubRelease(
       const hashed = await downloadAndHash(
         asset.browser_download_url,
         fetchImpl,
+        timeoutMs,
       )
       nextSha[arch] = hashed.sha256
       digestSource = 'downloaded'
@@ -369,13 +434,16 @@ async function checkGitHubRelease(
   }
 
   return {
-    id: c.id,
-    name: c.name,
-    fromVersion: c.version,
-    toVersion: latest,
-    sha256: nextSha,
-    digestSource,
-    digestNotes: notes,
+    update: {
+      id: c.id,
+      name: c.name,
+      fromVersion: c.version,
+      toVersion: latest,
+      sha256: nextSha,
+      digestSource,
+      digestNotes: notes,
+    },
+    validator,
   }
 }
 
@@ -384,22 +452,32 @@ async function checkClaudeManifest(
   cache: HttpCache,
   seen: Set<string>,
   fetchImpl: typeof fetch,
+  timeoutMs: number,
   verifyDownloads?: boolean,
-): Promise<ComponentUpdate | null> {
-  if (c.upstream.type !== 'claude-manifest') return null
+): Promise<SingleCheckResult> {
+  if (c.upstream.type !== 'claude-manifest') return { update: null }
   const base = c.upstream.baseUrl.replace(/\/$/, '')
-  const latestUrl = `${base}/latest`
-  const cond = await conditionalGet(latestUrl, cache, seen, fetchImpl)
-  if (cond.notModified || !cond.response) return null
+  const channelUrl = `${base}/${c.upstream.channel}`
+  const cond = await conditionalGet(
+    channelUrl,
+    cache,
+    seen,
+    fetchImpl,
+    timeoutMs,
+  )
+  const validator = cond.validator
+    ? { url: channelUrl, entry: cond.validator }
+    : undefined
+  if (cond.notModified || !cond.response) return { update: null }
 
   const latest = (await cond.response.text()).trim()
-  if (!/^\d+\.\d+\.\d+/.test(latest)) {
-    throw new UpstreamError(`unexpected version '${latest}' from ${latestUrl}`)
+  parseReleaseVersion(latest, 'semver')
+  if (compareVersions(latest, c.version) <= 0) {
+    return { update: null, validator }
   }
-  if (compareVersions(latest, c.version) <= 0) return null
 
   const manifestUrl = `${base}/${latest}/manifest.json`
-  const mRes = await plainGet(manifestUrl, fetchImpl)
+  const mRes = await plainGet(manifestUrl, fetchImpl, timeoutMs)
   const manifest = (await mRes.json()) as {
     version?: string
     platforms?: Record<string, { binary?: string; checksum?: string }>
@@ -430,7 +508,7 @@ async function checkClaudeManifest(
       const published = entry.checksum.toLowerCase()
       if (verifyDownloads) {
         const binUrl = `${base}/${latest}/${platformKey}/${entry.binary ?? 'claude'}`
-        const hashed = await downloadAndHash(binUrl, fetchImpl)
+        const hashed = await downloadAndHash(binUrl, fetchImpl, timeoutMs)
         if (hashed.sha256 !== published) {
           throw new DigestMismatchError(
             `${c.id} (${platformKey}): downloaded sha256 ${hashed.sha256} does not match manifest ${published}`,
@@ -440,7 +518,7 @@ async function checkClaudeManifest(
       nextSha[arch] = published
     } else {
       const binUrl = `${base}/${latest}/${platformKey}/${entry.binary ?? 'claude'}`
-      const hashed = await downloadAndHash(binUrl, fetchImpl)
+      const hashed = await downloadAndHash(binUrl, fetchImpl, timeoutMs)
       nextSha[arch] = hashed.sha256
       digestSource = 'downloaded'
       notes.push(
@@ -450,13 +528,16 @@ async function checkClaudeManifest(
   }
 
   return {
-    id: c.id,
-    name: c.name,
-    fromVersion: c.version,
-    toVersion: latest,
-    sha256: nextSha,
-    digestSource,
-    digestNotes: notes,
+    update: {
+      id: c.id,
+      name: c.name,
+      fromVersion: c.version,
+      toVersion: latest,
+      sha256: nextSha,
+      digestSource,
+      digestNotes: notes,
+    },
+    validator,
   }
 }
 
@@ -465,26 +546,41 @@ async function checkNodeDist(
   cache: HttpCache,
   seen: Set<string>,
   fetchImpl: typeof fetch,
-): Promise<ComponentUpdate | null> {
-  if (c.upstream.type !== 'nodejs-dist') return null
-  const cond = await conditionalGet(c.upstream.url, cache, seen, fetchImpl)
-  if (cond.notModified || !cond.response) return null
+  timeoutMs: number,
+): Promise<SingleCheckResult> {
+  if (c.upstream.type !== 'nodejs-dist') return { update: null }
+  const cond = await conditionalGet(
+    c.upstream.url,
+    cache,
+    seen,
+    fetchImpl,
+    timeoutMs,
+  )
+  const validator = cond.validator
+    ? { url: c.upstream.url, entry: cond.validator }
+    : undefined
+  if (cond.notModified || !cond.response) return { update: null }
 
   const releases = (await cond.response.json()) as { version?: string }[]
   if (!Array.isArray(releases)) {
     throw new UpstreamError(`expected array from ${c.upstream.url}`)
   }
-  const prefix = `v${c.upstream.major}.`
+  const majorRe = new RegExp(`^v(${c.upstream.major}\\.\\d+\\.\\d+)$`)
   let latest: string | undefined
   for (const r of releases) {
-    if (!r.version?.startsWith(prefix)) continue
-    const v = r.version.slice(1)
+    const m = r.version ? majorRe.exec(r.version) : null
+    if (!m) continue
+    const v = m[1]!
     if (!latest || compareVersions(v, latest) > 0) latest = v
   }
-  if (!latest || compareVersions(latest, c.version) <= 0) return null
+  if (!latest || compareVersions(latest, c.version) <= 0) {
+    return { update: null, validator }
+  }
 
   const sumUrl = c.upstream.checksumUrlTemplate.replaceAll('{version}', latest)
-  const sums = parseSha256Sums(await (await plainGet(sumUrl, fetchImpl)).text())
+  const sums = parseSha256Sums(
+    await (await plainGet(sumUrl, fetchImpl, timeoutMs)).text(),
+  )
   const nextSha: Record<string, string> = {}
   for (const [arch, template] of Object.entries(c.upstream.assets)) {
     const assetName = template.replaceAll('{version}', latest)
@@ -495,13 +591,16 @@ async function checkNodeDist(
     nextSha[arch] = digest
   }
   return {
-    id: c.id,
-    name: c.name,
-    fromVersion: c.version,
-    toVersion: latest,
-    sha256: nextSha,
-    digestSource: 'upstream',
-    digestNotes: [],
+    update: {
+      id: c.id,
+      name: c.name,
+      fromVersion: c.version,
+      toVersion: latest,
+      sha256: nextSha,
+      digestSource: 'upstream',
+      digestNotes: [],
+    },
+    validator,
   }
 }
 
@@ -510,10 +609,20 @@ async function checkKernelOrg(
   cache: HttpCache,
   seen: Set<string>,
   fetchImpl: typeof fetch,
-): Promise<ComponentUpdate | null> {
-  if (c.upstream.type !== 'kernel-org') return null
-  const cond = await conditionalGet(c.upstream.url, cache, seen, fetchImpl)
-  if (cond.notModified || !cond.response) return null
+  timeoutMs: number,
+): Promise<SingleCheckResult> {
+  if (c.upstream.type !== 'kernel-org') return { update: null }
+  const cond = await conditionalGet(
+    c.upstream.url,
+    cache,
+    seen,
+    fetchImpl,
+    timeoutMs,
+  )
+  const validator = cond.validator
+    ? { url: c.upstream.url, entry: cond.validator }
+    : undefined
+  if (cond.notModified || !cond.response) return { update: null }
 
   const data = (await cond.response.json()) as {
     releases?: { version?: string }[]
@@ -521,16 +630,19 @@ async function checkKernelOrg(
   if (!Array.isArray(data.releases)) {
     throw new UpstreamError(`expected releases array from ${c.upstream.url}`)
   }
-  const prefix = `${c.upstream.series}.`
+  const seriesEscaped = c.upstream.series.replace('.', '\\.')
+  const seriesRe = new RegExp(`^${seriesEscaped}\\.\\d+$`)
   let latest: string | undefined
   for (const r of data.releases) {
-    if (!r.version?.startsWith(prefix)) continue
+    if (!r.version || !seriesRe.test(r.version)) continue
     if (!latest || compareVersions(r.version, latest) > 0) latest = r.version
   }
-  if (!latest || compareVersions(latest, c.version) <= 0) return null
+  if (!latest || compareVersions(latest, c.version) <= 0) {
+    return { update: null, validator }
+  }
 
   const sums = parseSha256Sums(
-    await (await plainGet(c.upstream.checksumUrl, fetchImpl)).text(),
+    await (await plainGet(c.upstream.checksumUrl, fetchImpl, timeoutMs)).text(),
   )
   const assetName = c.upstream.assetTemplate.replaceAll('{version}', latest)
   const digest = sums.get(assetName)
@@ -540,13 +652,16 @@ async function checkKernelOrg(
     )
   }
   return {
-    id: c.id,
-    name: c.name,
-    fromVersion: c.version,
-    toVersion: latest,
-    sha256: { source: digest },
-    digestSource: 'upstream',
-    digestNotes: [],
+    update: {
+      id: c.id,
+      name: c.name,
+      fromVersion: c.version,
+      toVersion: latest,
+      sha256: { source: digest },
+      digestSource: 'upstream',
+      digestNotes: [],
+    },
+    validator,
   }
 }
 
@@ -555,15 +670,17 @@ async function checkNpm(
   cache: HttpCache,
   seen: Set<string>,
   fetchImpl: typeof fetch,
-): Promise<ComponentUpdate | null> {
-  if (c.upstream.type !== 'npm') return null
+  timeoutMs: number,
+): Promise<SingleCheckResult> {
+  if (c.upstream.type !== 'npm') return { update: null }
   const base = (c.upstream.registryUrl ?? 'https://registry.npmjs.org').replace(
     /\/$/,
     '',
   )
   const url = `${base}/${encodeURIComponent(c.upstream.package)}/latest`
-  const cond = await conditionalGet(url, cache, seen, fetchImpl)
-  if (cond.notModified || !cond.response) return null
+  const cond = await conditionalGet(url, cache, seen, fetchImpl, timeoutMs)
+  const validator = cond.validator ? { url, entry: cond.validator } : undefined
+  if (cond.notModified || !cond.response) return { update: null }
 
   const pkg = (await cond.response.json()) as {
     version?: string
@@ -572,14 +689,17 @@ async function checkNpm(
   if (!pkg.version) {
     throw new UpstreamError(`npm response at ${url} is missing version`)
   }
-  if (compareVersions(pkg.version, c.version) <= 0) return null
+  parseReleaseVersion(pkg.version, 'semver')
+  if (compareVersions(pkg.version, c.version) <= 0) {
+    return { update: null, validator }
+  }
   if (!pkg.dist?.tarball) {
     throw new UpstreamError(
       `npm ${c.upstream.package}@${pkg.version} is missing dist.tarball`,
     )
   }
 
-  const hashed = await downloadAndHash(pkg.dist.tarball, fetchImpl)
+  const hashed = await downloadAndHash(pkg.dist.tarball, fetchImpl, timeoutMs)
   if (pkg.dist.integrity) {
     const [algo, expected] = pkg.dist.integrity.split('-', 2)
     if (algo === 'sha512' && expected !== hashed.sha512Base64) {
@@ -603,15 +723,18 @@ async function checkNpm(
   }
 
   return {
-    id: c.id,
-    name: c.name,
-    fromVersion: c.version,
-    toVersion: pkg.version,
-    sha256: { tarball: hashed.sha256 },
-    digestSource: 'downloaded',
-    digestNotes: [
-      `tarball: downloaded from npm and computed sha256 locally${pkg.dist.integrity || pkg.dist.shasum ? ' (verified against npm dist integrity/shasum)' : ' (upstream published no digest)'}`,
-    ],
+    update: {
+      id: c.id,
+      name: c.name,
+      fromVersion: c.version,
+      toVersion: pkg.version,
+      sha256: { tarball: hashed.sha256 },
+      digestSource: 'downloaded',
+      digestNotes: [
+        `tarball: downloaded from npm and computed sha256 locally${pkg.dist.integrity || pkg.dist.shasum ? ' (verified against npm dist integrity/shasum)' : ' (upstream published no digest)'}`,
+      ],
+    },
+    validator,
   }
 }
 
@@ -620,13 +743,15 @@ async function checkPypi(
   cache: HttpCache,
   seen: Set<string>,
   fetchImpl: typeof fetch,
+  timeoutMs: number,
   verifyDownloads?: boolean,
-): Promise<ComponentUpdate | null> {
-  if (c.upstream.type !== 'pypi') return null
+): Promise<SingleCheckResult> {
+  if (c.upstream.type !== 'pypi') return { update: null }
   const base = (c.upstream.baseUrl ?? 'https://pypi.org').replace(/\/$/, '')
   const url = `${base}/pypi/${encodeURIComponent(c.upstream.package)}/json`
-  const cond = await conditionalGet(url, cache, seen, fetchImpl)
-  if (cond.notModified || !cond.response) return null
+  const cond = await conditionalGet(url, cache, seen, fetchImpl, timeoutMs)
+  const validator = cond.validator ? { url, entry: cond.validator } : undefined
+  if (cond.notModified || !cond.response) return { update: null }
 
   const data = (await cond.response.json()) as {
     info?: { version?: string }
@@ -641,7 +766,10 @@ async function checkPypi(
   if (!latest) {
     throw new UpstreamError(`PyPI response at ${url} is missing info.version`)
   }
-  if (compareVersions(latest, c.version) <= 0) return null
+  parseReleaseVersion(latest, 'pep440')
+  if (compareVersions(latest, c.version) <= 0) {
+    return { update: null, validator }
+  }
 
   const wantType = c.upstream.packagetype ?? 'sdist'
   const file =
@@ -664,7 +792,7 @@ async function checkPypi(
     }
     digest = file.digests.sha256.toLowerCase()
     if (verifyDownloads && file.url) {
-      const hashed = await downloadAndHash(file.url, fetchImpl)
+      const hashed = await downloadAndHash(file.url, fetchImpl, timeoutMs)
       if (hashed.sha256 !== digest) {
         throw new DigestMismatchError(
           `${c.id} (${file.filename}): downloaded sha256 ${hashed.sha256} does not match PyPI digest ${digest}`,
@@ -672,7 +800,7 @@ async function checkPypi(
       }
     }
   } else if (file.url) {
-    const hashed = await downloadAndHash(file.url, fetchImpl)
+    const hashed = await downloadAndHash(file.url, fetchImpl, timeoutMs)
     digest = hashed.sha256
     digestSource = 'downloaded'
     notes.push(
@@ -685,65 +813,149 @@ async function checkPypi(
   }
 
   return {
-    id: c.id,
-    name: c.name,
-    fromVersion: c.version,
-    toVersion: latest,
-    sha256: { source: digest },
-    digestSource,
-    digestNotes: notes,
+    update: {
+      id: c.id,
+      name: c.name,
+      fromVersion: c.version,
+      toVersion: latest,
+      sha256: { source: digest },
+      digestSource,
+      digestNotes: notes,
+    },
+    validator,
   }
 }
 
-async function checkAptIndex(
+function parseSha256Prefixed(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const m = /^sha256:([0-9a-f]{64})$/i.exec(raw.trim())
+  return m ? m[1]!.toLowerCase() : null
+}
+
+async function checkOciImage(
   c: GuestComponent,
   cache: HttpCache,
   seen: Set<string>,
   fetchImpl: typeof fetch,
-): Promise<ComponentUpdate | null> {
-  if (c.upstream.type !== 'apt-index') return null
-  const cond = await conditionalGet(c.upstream.url, cache, seen, fetchImpl)
-  if (cond.notModified || !cond.response) return null
-
-  const parsed = parseAptInRelease(await cond.response.text())
-  const nextSha: Record<string, string> = {}
-  for (const [arch, entryPath] of Object.entries(c.upstream.entries)) {
-    const digest = parsed.sha256.get(entryPath)
-    if (!digest) {
+  timeoutMs: number,
+): Promise<SingleCheckResult> {
+  if (c.upstream.type !== 'oci-image') return { update: null }
+  const extraHeaders: Record<string, string> = {
+    Accept:
+      'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json',
+  }
+  if (c.upstream.tokenUrl) {
+    const tokRes = await plainGet(c.upstream.tokenUrl, fetchImpl, timeoutMs)
+    const tokBody = (await tokRes.json()) as {
+      token?: string
+      access_token?: string
+    }
+    const token = tokBody.token ?? tokBody.access_token
+    if (!token) {
       throw new UpstreamError(
-        `APT InRelease at ${c.upstream.url} is missing SHA256 for ${entryPath}`,
+        `OCI token endpoint ${c.upstream.tokenUrl} returned no token`,
       )
     }
-    nextSha[arch] = digest
+    extraHeaders.Authorization = `Bearer ${token}`
   }
 
-  const prev = c.indexSnapshot
+  const registry = c.upstream.registry.replace(/\/$/, '')
+  const manifestUrl = `${registry}/v2/${c.upstream.repository}/manifests/${encodeURIComponent(c.upstream.tag)}`
+  const cond = await conditionalGet(
+    manifestUrl,
+    cache,
+    seen,
+    fetchImpl,
+    timeoutMs,
+    extraHeaders,
+  )
+  const validator = cond.validator
+    ? { url: manifestUrl, entry: cond.validator }
+    : undefined
+  if (cond.notModified || !cond.response) return { update: null }
+
+  const rawBytes = new Uint8Array(await cond.response.arrayBuffer())
+  const computedIndex = new Bun.CryptoHasher('sha256')
+    .update(rawBytes)
+    .digest('hex')
+  const headerDigest = cond.response.headers.get('docker-content-digest')
+  if (headerDigest) {
+    const parsedHeader = parseSha256Prefixed(headerDigest)
+    if (!parsedHeader || parsedHeader !== computedIndex) {
+      throw new DigestMismatchError(
+        `${c.id}: Docker-Content-Digest '${headerDigest}' disagrees with manifest sha256:${computedIndex}`,
+      )
+    }
+  }
+
+  let doc: {
+    manifests?: {
+      digest?: string
+      platform?: { os?: string; architecture?: string; variant?: string }
+    }[]
+  }
+  try {
+    doc = JSON.parse(new TextDecoder().decode(rawBytes))
+  } catch (e) {
+    throw new UpstreamError(
+      `OCI manifest at ${manifestUrl} is not valid JSON: ${(e as Error).message}`,
+    )
+  }
+  const manifests = doc.manifests ?? []
+  const x64Entry = manifests.find(
+    (m) => m.platform?.os === 'linux' && m.platform?.architecture === 'amd64',
+  )
+  const arm64Entry = manifests.find(
+    (m) => m.platform?.os === 'linux' && m.platform?.architecture === 'arm64',
+  )
+  const x64Digest = parseSha256Prefixed(x64Entry?.digest)
+  const arm64Digest = parseSha256Prefixed(arm64Entry?.digest)
+  if (!x64Digest || !arm64Digest) {
+    throw new UpstreamError(
+      `OCI index at ${manifestUrl} is missing linux/amd64 or linux/arm64 digest`,
+    )
+  }
+
+  const nextSha = {
+    index: computedIndex,
+    x64: x64Digest,
+    arm64: arm64Digest,
+  }
+  const prev = c.sha256
   const changed =
     !prev ||
-    Object.entries(nextSha).some(([arch, h]) => prev.sha256[arch] !== h)
-  if (!changed) return null
-  if (prev && new Date(parsed.date) <= new Date(prev.date)) return null
+    prev.index !== nextSha.index ||
+    prev.x64 !== nextSha.x64 ||
+    prev.arm64 !== nextSha.arm64
+  if (!changed) return { update: null, validator }
 
+  const prevShort = prev?.index ? prev.index.slice(0, 12) : 'unpinned'
+  const nextShort = nextSha.index.slice(0, 12)
   return {
-    id: c.id,
-    name: c.name,
-    fromVersion: prev ? `${c.version} (${prev.date})` : c.version,
-    toVersion: `${c.version} (${parsed.date})`,
-    indexSnapshot: {
-      date: parsed.date,
+    update: {
+      id: c.id,
+      name: c.name,
+      fromVersion: c.version,
+      toVersion: c.version,
+      fromLabel: `${c.version} (sha256:${prevShort})`,
+      toLabel: `${c.version} (sha256:${nextShort})`,
       sha256: nextSha,
+      digestSource: 'upstream',
+      digestNotes: [],
     },
-    digestSource: 'upstream',
-    digestNotes: [],
+    validator,
   }
 }
 
-/** Check all components belonging to `options.lane` against their upstream sources. */
+/** Check components for `options.lane` (`daily` covers every component, hourly ones included). */
 export async function checkUpdates(
   options: CheckOptions,
 ): Promise<CheckSummary> {
   const fetchImpl = options.fetchImpl ?? fetch
-  const cache: HttpCache = structuredClone(options.cache ?? {})
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS
+  const inputCache: HttpCache = structuredClone(options.cache ?? {})
+  const safeCache: HttpCache = structuredClone(inputCache)
+  const pendingCache: HttpCache = {}
   const seenCheckUrls = new Set<string>()
   const checked: string[] = []
   const upToDate: string[] = []
@@ -751,9 +963,10 @@ export async function checkUpdates(
   const updates: ComponentUpdate[] = []
   const errors: ComponentError[] = []
 
-  const targets = options.inventory.components.filter(
-    (c) => c.lane === options.lane,
-  )
+  const targets =
+    options.lane === 'daily'
+      ? options.inventory.components
+      : options.inventory.components.filter((c) => c.lane === 'hourly')
 
   for (const c of targets) {
     if (c.upstream.type === 'local') {
@@ -762,51 +975,87 @@ export async function checkUpdates(
     }
     checked.push(c.id)
     try {
-      let update: ComponentUpdate | null = null
+      let result: SingleCheckResult = { update: null }
       switch (c.upstream.type) {
         case 'github-release':
-          update = await checkGitHubRelease(
+          result = await checkGitHubRelease(
             c,
-            cache,
+            inputCache,
             seenCheckUrls,
             fetchImpl,
+            timeoutMs,
             options.githubToken,
             options.verifyDownloads,
           )
           break
         case 'claude-manifest':
-          update = await checkClaudeManifest(
+          result = await checkClaudeManifest(
             c,
-            cache,
+            inputCache,
             seenCheckUrls,
             fetchImpl,
+            timeoutMs,
             options.verifyDownloads,
           )
           break
         case 'nodejs-dist':
-          update = await checkNodeDist(c, cache, seenCheckUrls, fetchImpl)
-          break
-        case 'kernel-org':
-          update = await checkKernelOrg(c, cache, seenCheckUrls, fetchImpl)
-          break
-        case 'npm':
-          update = await checkNpm(c, cache, seenCheckUrls, fetchImpl)
-          break
-        case 'pypi':
-          update = await checkPypi(
+          result = await checkNodeDist(
             c,
-            cache,
+            inputCache,
             seenCheckUrls,
             fetchImpl,
+            timeoutMs,
+          )
+          break
+        case 'kernel-org':
+          result = await checkKernelOrg(
+            c,
+            inputCache,
+            seenCheckUrls,
+            fetchImpl,
+            timeoutMs,
+          )
+          break
+        case 'npm':
+          result = await checkNpm(
+            c,
+            inputCache,
+            seenCheckUrls,
+            fetchImpl,
+            timeoutMs,
+          )
+          break
+        case 'pypi':
+          result = await checkPypi(
+            c,
+            inputCache,
+            seenCheckUrls,
+            fetchImpl,
+            timeoutMs,
             options.verifyDownloads,
           )
           break
-        case 'apt-index':
-          update = await checkAptIndex(c, cache, seenCheckUrls, fetchImpl)
+        case 'oci-image':
+          result = await checkOciImage(
+            c,
+            inputCache,
+            seenCheckUrls,
+            fetchImpl,
+            timeoutMs,
+          )
           break
       }
-      if (update) updates.push(update)
-      else upToDate.push(c.id)
+      if (result.update) {
+        updates.push(result.update)
+        if (result.validator) {
+          pendingCache[result.validator.url] = result.validator.entry
+        }
+      } else {
+        upToDate.push(c.id)
+        if (result.validator) {
+          safeCache[result.validator.url] = result.validator.entry
+        }
+      }
     } catch (e) {
       const kind =
         e instanceof DigestMismatchError ? 'digest-mismatch' : 'upstream-error'
@@ -826,7 +1075,8 @@ export async function checkUpdates(
     skippedLocal,
     updates,
     errors,
-    cache,
+    cache: safeCache,
+    pendingCache,
   }
 }
 
@@ -841,9 +1091,6 @@ export function applyUpdates(
     components: inventory.components.map((c) => {
       const u = byId.get(c.id)
       if (!u) return c
-      if (u.indexSnapshot) {
-        return { ...c, indexSnapshot: u.indexSnapshot }
-      }
       return {
         ...c,
         version: u.toVersion,
@@ -860,6 +1107,14 @@ export function laneBranchPrefix(lane: UpdateLane): string {
 
 export function formatPrTitle(ids: string[]): string {
   return `Guest: update ${ids.join(', ')}`
+}
+
+function updateFromText(u: ComponentUpdate): string {
+  return u.fromLabel ?? u.fromVersion
+}
+
+function updateToText(u: ComponentUpdate): string {
+  return u.toLabel ?? u.toVersion
 }
 
 export function formatPrBody(
@@ -881,7 +1136,7 @@ export function formatPrBody(
         ? 'upstream published digest'
         : 'downloaded & hashed locally'
     lines.push(
-      `| ${u.name} (\`${u.id}\`) | \`${u.fromVersion}\` | \`${u.toVersion}\` | ${source} |`,
+      `| ${u.name} (\`${u.id}\`) | \`${updateFromText(u)}\` | \`${updateToText(u)}\` | ${source} |`,
     )
   }
 
@@ -903,10 +1158,114 @@ export function formatPrBody(
   return lines.join('\n') + '\n'
 }
 
+/** Append a new update run section to an existing PR body so earlier warnings are preserved. */
+export function mergePrBody(existingBody: string, nextBody: string): string {
+  const prev = existingBody.trim()
+  const next = nextBody.trim()
+  if (!prev) return `${next}\n`
+  return `${prev}\n\n---\n\n${next}\n`
+}
+
+/** Insert a guest-component bump bullet under `## <mirabVersion>` -> `### Changed` in CHANGELOG.md. */
+export function updateChangelog(
+  changelogText: string,
+  mirabVersion: string,
+  updates: Pick<
+    ComponentUpdate,
+    'id' | 'name' | 'fromVersion' | 'toVersion' | 'fromLabel' | 'toLabel'
+  >[],
+): string {
+  if (updates.length === 0) return changelogText
+  const items = updates.map(
+    (u) =>
+      `${u.name} (\`${u.fromLabel ?? u.fromVersion}\` -> \`${u.toLabel ?? u.toVersion}\`)`,
+  )
+  const bullet = `- **Guest image (\`guest-agent/components.json\`)**: updated ${items.join(', ')}.`
+
+  const lines = changelogText.split('\n')
+  const escaped = mirabVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const versionRe = new RegExp(`^## v?${escaped}(\\s.*)?$`)
+  const sectionStart = lines.findIndex((l) => versionRe.test(l.trimEnd()))
+  if (sectionStart < 0) {
+    throw new Error(`CHANGELOG.md has no "## ${mirabVersion}" section`)
+  }
+  let sectionEnd = lines.findIndex((l, i) => i > sectionStart && /^## /.test(l))
+  if (sectionEnd < 0) sectionEnd = lines.length
+
+  const changedIdx = lines.findIndex(
+    (l, i) => i > sectionStart && i < sectionEnd && l.trim() === '### Changed',
+  )
+
+  if (changedIdx >= 0) {
+    let insertAt = changedIdx + 1
+    while (
+      insertAt < sectionEnd &&
+      !/^### /.test(lines[insertAt] ?? '') &&
+      !/^## /.test(lines[insertAt] ?? '')
+    ) {
+      insertAt++
+    }
+    while (insertAt > changedIdx + 1 && lines[insertAt - 1]?.trim() === '') {
+      insertAt--
+    }
+    lines.splice(insertAt, 0, bullet)
+  } else {
+    let insertAt = sectionStart + 1
+    while (insertAt < sectionEnd && lines[insertAt]?.trim() === '') {
+      insertAt++
+    }
+    lines.splice(insertAt, 0, '### Changed', '', bullet, '')
+  }
+  return lines.join('\n')
+}
+
+export function formatStepSummary(
+  summary: CheckSummary,
+  prResult?: SyncPrResult,
+): string {
+  const lines: string[] = [
+    `## Guest update check (\`${summary.lane}\` lane)`,
+    '',
+    `- Checked: ${summary.checked.length > 0 ? summary.checked.map((id) => `\`${id}\``).join(', ') : '_none_'}`,
+    `- Up to date: ${summary.upToDate.length}`,
+    `- Updates proposed: ${summary.updates.length}`,
+    `- Errors: ${summary.errors.length}`,
+  ]
+  if (summary.updates.length > 0) {
+    lines.push(
+      '',
+      '### Updates',
+      '',
+      '| Component | From | To | Digest source |',
+      '|---|---|---|---|',
+    )
+    for (const u of summary.updates) {
+      lines.push(
+        `| ${u.name} (\`${u.id}\`) | \`${updateFromText(u)}\` | \`${updateToText(u)}\` | ${u.digestSource} |`,
+      )
+    }
+  }
+  if (summary.errors.length > 0) {
+    lines.push('', '### Errors', '')
+    for (const err of summary.errors) {
+      lines.push(`- **${err.id}** (\`${err.kind}\`): ${err.reason}`)
+    }
+  }
+  if (prResult) {
+    lines.push(
+      '',
+      `- Pull request: **${prResult.action}**${prResult.pr ? ` (${prResult.pr})` : ''}`,
+    )
+  }
+  return lines.join('\n') + '\n'
+}
+
 export interface OpenPrInfo {
   number: number
   title: string
   headRefName: string
+  isCrossRepository: boolean
+  body?: string
 }
 
 export function findLanePr(
@@ -914,7 +1273,9 @@ export function findLanePr(
   lane: UpdateLane,
 ): OpenPrInfo | undefined {
   const prefix = laneBranchPrefix(lane)
-  return openPrs.find((pr) => pr.headRefName.startsWith(prefix))
+  return openPrs.find(
+    (pr) => pr.isCrossRepository === false && pr.headRefName.startsWith(prefix),
+  )
 }
 
 function runCmd(argv: string[], cwd: string): string {
@@ -931,33 +1292,52 @@ function runCmd(argv: string[], cwd: string): string {
   return r.stdout.trim()
 }
 
-function diffUpdatedIds(
+function diffComponents(
   baseInventory: GuestComponents,
   headInventory: GuestComponents,
-): string[] {
+): ComponentUpdate[] {
   const baseById = new Map(baseInventory.components.map((c) => [c.id, c]))
-  const changed: string[] = []
+  const changed: ComponentUpdate[] = []
   for (const c of headInventory.components) {
     const b = baseById.get(c.id)
     if (!b) continue
-    if (
-      b.version !== c.version ||
-      JSON.stringify(b.sha256 ?? null) !== JSON.stringify(c.sha256 ?? null) ||
-      JSON.stringify(b.indexSnapshot ?? null) !==
-        JSON.stringify(c.indexSnapshot ?? null)
-    ) {
-      changed.push(c.id)
-    }
+    const versionChanged = b.version !== c.version
+    const shaChanged =
+      JSON.stringify(b.sha256 ?? null) !== JSON.stringify(c.sha256 ?? null)
+    if (!versionChanged && !shaChanged) continue
+    const baseIndex = b.sha256?.index?.slice(0, 12)
+    const headIndex = c.sha256?.index?.slice(0, 12)
+    changed.push({
+      id: c.id,
+      name: c.name,
+      fromVersion: b.version,
+      toVersion: c.version,
+      ...(!versionChanged && baseIndex && headIndex
+        ? {
+            fromLabel: `${b.version} (sha256:${baseIndex})`,
+            toLabel: `${c.version} (sha256:${headIndex})`,
+          }
+        : {}),
+      ...(c.sha256 ? { sha256: c.sha256 } : {}),
+      digestSource: 'upstream',
+      digestNotes: [],
+    })
   }
   return changed
 }
 
+export interface SyncPrResult {
+  action: 'created' | 'updated' | 'noop'
+  branch?: string
+  pr?: string
+}
+
 /** Open or add to the single open update PR for `lane` (never force-pushes). */
-function syncUpdatePr(
+export function syncUpdatePr(
   root: string,
   inventoryPath: string,
   summary: CheckSummary,
-): { action: 'created' | 'updated' | 'noop'; branch?: string; pr?: string } {
+): SyncPrResult {
   if (summary.updates.length === 0) return { action: 'noop' }
 
   const openPrs = JSON.parse(
@@ -968,8 +1348,10 @@ function syncUpdatePr(
         'list',
         '--state',
         'open',
+        '--limit',
+        '200',
         '--json',
-        'number,title,headRefName',
+        'number,title,headRefName,isCrossRepository,body',
       ],
       root,
     ),
@@ -982,6 +1364,15 @@ function syncUpdatePr(
       runCmd(['git', 'show', 'origin/main:guest-agent/components.json'], root),
     ),
   )
+  const mainChangelog = runCmd(
+    ['git', 'show', 'origin/main:CHANGELOG.md'],
+    root,
+  )
+  const pkgVersion = (
+    JSON.parse(runCmd(['git', 'show', 'origin/main:package.json'], root)) as {
+      version: string
+    }
+  ).version
 
   let branch: string
   if (existing) {
@@ -1004,19 +1395,31 @@ function syncUpdatePr(
   const merged = applyUpdates(branchInventory, summary.updates)
   writeFileSync(inventoryPath, JSON.stringify(merged, null, 2) + '\n')
 
-  const status = runCmd(
+  const invStatus = runCmd(
     ['git', 'status', '--porcelain', '--', 'guest-agent/components.json'],
     root,
   )
-  if (!status) return { action: 'noop', branch }
+  if (!invStatus) return { action: 'noop', branch }
 
-  const allUpdatedIds = diffUpdatedIds(mainInventory, merged)
-  const title = formatPrTitle(
-    allUpdatedIds.length > 0 ? allUpdatedIds : summary.updates.map((u) => u.id),
+  const cumulative = diffComponents(mainInventory, merged)
+  const allUpdatedIds =
+    cumulative.length > 0
+      ? cumulative.map((u) => u.id)
+      : summary.updates.map((u) => u.id)
+
+  const changelogPath = join(root, 'CHANGELOG.md')
+  const updatedChangelog = updateChangelog(
+    mainChangelog,
+    pkgVersion,
+    cumulative.length > 0 ? cumulative : summary.updates,
   )
-  const body = formatPrBody(summary.lane, summary.updates, summary.errors)
+  writeFileSync(changelogPath, updatedChangelog)
 
-  runCmd(['git', 'add', 'guest-agent/components.json'], root)
+  const title = formatPrTitle(allUpdatedIds)
+  const runBody = formatPrBody(summary.lane, summary.updates, summary.errors)
+  const body = existing ? mergePrBody(existing.body ?? '', runBody) : runBody
+
+  runCmd(['git', 'add', 'guest-agent/components.json', 'CHANGELOG.md'], root)
   runCmd(['git', 'commit', '-m', title], root)
   runCmd(['git', 'push', '-u', 'origin', branch], root)
 
@@ -1064,10 +1467,16 @@ function loadCache(path?: string): HttpCache {
   }
 }
 
-function saveCache(path: string | undefined, cache: HttpCache): void {
+export function saveCache(path: string | undefined, cache: HttpCache): void {
   if (!path) return
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, JSON.stringify(cache, null, 2) + '\n')
+}
+
+function writeStepSummary(markdown: string): void {
+  const file = process.env.GITHUB_STEP_SUMMARY
+  if (!file) return
+  appendFileSync(file, markdown)
 }
 
 if (import.meta.main) {
@@ -1078,16 +1487,42 @@ if (import.meta.main) {
   }
   const has = (name: string) => argv.includes(name)
 
+  const inventoryPath = resolve(arg('--inventory') ?? DEFAULT_INVENTORY_PATH)
+  const cachePath = arg('--cache') ? resolve(arg('--cache')!) : undefined
+  const applyProposalPath = arg('--apply-proposal')
+
+  if (applyProposalPath) {
+    const proposal = JSON.parse(
+      readFileSync(resolve(applyProposalPath), 'utf8'),
+    ) as CheckSummary
+    const prResult = syncUpdatePr(
+      resolve(import.meta.dir, '..'),
+      inventoryPath,
+      proposal,
+    )
+    // Store ETags for updated components ONLY after push + PR succeeded, and NEVER on a failed run.
+    if (proposal.errors.length === 0) {
+      saveCache(cachePath, { ...proposal.cache, ...proposal.pendingCache })
+    }
+    writeStepSummary(formatStepSummary(proposal, prResult))
+    if (has('--json')) {
+      console.log(JSON.stringify({ ...proposal, prResult }, null, 2))
+    } else {
+      console.log(
+        `pr: ${prResult.action}${prResult.pr ? ` ${prResult.pr}` : ''}`,
+      )
+    }
+    process.exit(0)
+  }
+
   const lane = arg('--lane')
   if (lane !== 'hourly' && lane !== 'daily') {
     console.error(
-      'usage: check-updates.ts --lane hourly|daily [--inventory <path>] [--cache <path>] [--write] [--open-pr] [--json]',
+      'usage: check-updates.ts --lane hourly|daily [--inventory <path>] [--cache <path>] [--write-proposal <path>] [--save-cache-if-noop] [--write] [--open-pr] [--json] | --apply-proposal <path> [--cache <path>]',
     )
     process.exit(1)
   }
 
-  const inventoryPath = resolve(arg('--inventory') ?? DEFAULT_INVENTORY_PATH)
-  const cachePath = arg('--cache') ? resolve(arg('--cache')!) : undefined
   const inventory = loadGuestComponents(inventoryPath)
   const cache = loadCache(cachePath)
 
@@ -1097,23 +1532,38 @@ if (import.meta.main) {
     cache,
     githubToken: process.env.GITHUB_TOKEN,
   })
-  saveCache(cachePath, summary.cache)
+
+  const writeProposalPath = arg('--write-proposal')
+  if (writeProposalPath) {
+    const outPath = resolve(writeProposalPath)
+    mkdirSync(dirname(outPath), { recursive: true })
+    writeFileSync(outPath, JSON.stringify(summary, null, 2) + '\n')
+  }
 
   if (has('--write') && summary.updates.length > 0 && !has('--open-pr')) {
     const next = applyUpdates(inventory, summary.updates)
     writeFileSync(inventoryPath, JSON.stringify(next, null, 2) + '\n')
   }
 
-  let prResult:
-    | { action: 'created' | 'updated' | 'noop'; branch?: string; pr?: string }
-    | undefined
+  let prResult: SyncPrResult | undefined
   if (has('--open-pr')) {
     prResult = syncUpdatePr(
       resolve(import.meta.dir, '..'),
       inventoryPath,
       summary,
     )
+    if (summary.errors.length === 0) {
+      saveCache(cachePath, { ...summary.cache, ...summary.pendingCache })
+    }
+  } else if (
+    has('--save-cache-if-noop') &&
+    summary.errors.length === 0 &&
+    summary.updates.length === 0
+  ) {
+    saveCache(cachePath, summary.cache)
   }
+
+  writeStepSummary(formatStepSummary(summary, prResult))
 
   if (has('--json')) {
     console.log(JSON.stringify({ ...summary, prResult }, null, 2))
@@ -1123,7 +1573,7 @@ if (import.meta.main) {
     )
     for (const u of summary.updates) {
       console.log(
-        `  update ${u.id}: ${u.fromVersion} -> ${u.toVersion} (${u.digestSource})`,
+        `  update ${u.id}: ${updateFromText(u)} -> ${updateToText(u)} (${u.digestSource})`,
       )
     }
     for (const err of summary.errors) {
@@ -1134,5 +1584,9 @@ if (import.meta.main) {
         `  pr: ${prResult.action}${prResult.pr ? ` ${prResult.pr}` : ''}`,
       )
     }
+  }
+
+  if (summary.errors.length > 0) {
+    process.exit(1)
   }
 }

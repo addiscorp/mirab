@@ -17,7 +17,8 @@ size=${2:-3G}
 # Every pinned version and sha256 comes from guest-agent/components.json via
 # scripts/guest-components.ts (APS 29), so the Dockerfile and build script
 # cannot drift.
-eval "$(bun "$here/scripts/guest-components.ts" --shell)"
+guest_env=$(bun "$here/scripts/guest-components.ts" --shell)
+eval "$guest_env"
 tag="mirab-guest-$$"
 src=''
 cleanup() {
