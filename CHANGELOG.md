@@ -173,6 +173,10 @@ opens the next section.
 
 ### Fixed
 
+- **Release staging survives a failed download** (`scripts/r2.ts`). Two release runs on 2 Dec failed with only `r2.ts: an unexpected error has occurred`, Bun's S3 client's whole message, after one staged file had come down fine.
+  - Every staging upload, check and download is now retried three times with backoff (2 s, 8 s, 30 s).
+  - Each attempt's bytes are checked. An object whose size in the bucket isn't what stage recorded, or bytes that come down whole with the wrong sha256, fail at once, since a retry can't fix a bad stage.
+  - Errors are logged in full, with name, code, status and cause, and the file they belong to.
 - **Codex can use its tools in a `task`** (`guest-agent/rootfs.Dockerfile`,
   `guest-agent/components.json`, avacanada/ava#128). Codex 0.173.0 runs every
   tool call through a second program, `codex-code-mode-host`, which the image

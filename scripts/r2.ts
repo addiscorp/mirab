@@ -52,6 +52,55 @@ function prefixOf(p: string): string {
   return p
 }
 
+/** Everything an S3 error says (Bun's own message alone can be just "an
+ *  unexpected error has occurred"): its name, code, HTTP status and cause. */
+export function explain(e: unknown): string {
+  if (!(e instanceof Error)) return String(e)
+  const o = e as Error & {
+    code?: unknown
+    status?: unknown
+    statusCode?: unknown
+    path?: unknown
+    cause?: unknown
+  }
+  const parts = [`${o.name}: ${o.message}`]
+  for (const k of ['code', 'status', 'statusCode', 'path'] as const)
+    if (o[k] !== undefined && o[k] !== '') parts.push(`${k}=${String(o[k])}`)
+  if (o.cause !== undefined) parts.push(`cause: ${explain(o.cause)}`)
+  return parts.join('; ')
+}
+
+/** Waits before each retry; a test sets them to zero. */
+export const RETRY_DELAYS_MS = [2_000, 8_000, 30_000]
+
+/** A failure a retry can't fix (the bytes came down whole and are wrong). */
+export class Final extends Error {}
+
+/** `work`, retried after each delay in `RETRY_DELAYS_MS` when it throws
+ *  (except `Final`); every failure is logged with what it was, and the last
+ *  one is thrown. */
+export async function retried<T>(
+  what: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await work()
+    } catch (e) {
+      if (e instanceof Final) throw e
+      const delay = RETRY_DELAYS_MS[attempt]
+      if (delay === undefined)
+        throw new Error(
+          `${what}: ${explain(e)} (after ${attempt + 1} attempts)`,
+        )
+      console.error(
+        `${what}: attempt ${attempt + 1} failed (${explain(e)}); retrying in ${delay / 1000} s`,
+      )
+      await Bun.sleep(delay)
+    }
+  }
+}
+
 export async function sha256(file: string): Promise<string> {
   const h = new Bun.CryptoHasher('sha256')
   for await (const chunk of Bun.file(file).stream()) h.update(chunk)
@@ -93,18 +142,22 @@ export async function stage(
       size: Bun.file(from).size,
       sha256: await sha256(from),
     }
-    await s3.write(prefix + path, Bun.file(from), {
-      type: 'application/octet-stream',
-    })
+    await retried(`staging ${prefix}${path}`, () =>
+      s3.write(prefix + path, Bun.file(from), {
+        type: 'application/octet-stream',
+      }),
+    )
     staged.push(entry)
     console.log(
       `staged ${from} → ${prefix}${path} (${entry.size} bytes, sha256 ${entry.sha256})`,
     )
   }
   // Last, so a fetch never sees a manifest whose files aren't all there yet.
-  await s3.write(prefix + MANIFEST, JSON.stringify(staged, null, 2) + '\n', {
-    type: 'application/json',
-  })
+  await retried(`staging ${prefix}${MANIFEST}`, () =>
+    s3.write(prefix + MANIFEST, JSON.stringify(staged, null, 2) + '\n', {
+      type: 'application/json',
+    }),
+  )
   return staged
 }
 
@@ -127,18 +180,32 @@ export async function fetchStaged(
     const to = join(dir, f.path)
     mkdirSync(dirname(to), { recursive: true })
     const object = s3.file(prefix + f.path)
-    if (!(await object.exists()))
+    if (!(await retried(`checking ${prefix}${f.path}`, () => object.exists())))
       throw new Error(
         `${prefix}${f.path} is listed in ${MANIFEST} but isn't there`,
       )
-    await Bun.write(to, object)
-    const size = Bun.file(to).size
-    const got = await sha256(to)
-    if (size !== f.size || got !== f.sha256) {
+    // An object that isn't the size stage recorded is a bad stage, not bad
+    // luck: no retry. Otherwise a download cut short, or a transient error
+    // mid-stream, is retried, and each attempt's bytes are checked; bytes that
+    // come down whole (the right size) with the wrong sha256 aren't retried.
+    const stored = (
+      await retried(`checking ${prefix}${f.path}`, () => object.stat())
+    ).size
+    if (stored !== f.size)
       throw new Error(
-        `${prefix}${f.path} doesn't match what was staged: ${size} bytes, sha256 ${got}; expected ${f.size} bytes, sha256 ${f.sha256}`,
+        `${prefix}${f.path} doesn't match what was staged: it is ${stored} bytes in the bucket; expected ${f.size} bytes, sha256 ${f.sha256}`,
       )
-    }
+    const got = await retried(`fetching ${prefix}${f.path}`, async () => {
+      await Bun.write(to, object)
+      const size = Bun.file(to).size
+      const sum = await sha256(to)
+      if (size !== f.size || sum !== f.sha256) {
+        throw new (size === f.size ? Final : Error)(
+          `${prefix}${f.path} doesn't match what was staged: ${size} bytes, sha256 ${sum}; expected ${f.size} bytes, sha256 ${f.sha256}`,
+        )
+      }
+      return sum
+    })
     console.log(`fetched ${prefix}${f.path} → ${to} (sha256 ${got}, matches)`)
   }
   return staged
@@ -164,7 +231,7 @@ if (import.meta.main) {
         'usage: r2.ts stage <dir> <prefix/> | fetch <prefix/> <dir> | clean <prefix/>',
       )
   } catch (e) {
-    console.error(`r2.ts: ${(e as Error).message}`)
+    console.error(`r2.ts: ${explain(e)}`)
     process.exit(1)
   }
 }

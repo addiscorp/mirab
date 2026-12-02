@@ -15,7 +15,9 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   MANIFEST,
+  RETRY_DELAYS_MS,
   clean,
+  explain,
   fetchStaged,
   sha256,
   stage,
@@ -24,6 +26,8 @@ import {
 
 const BUCKET = 'mirab-staging'
 const objects = new Map<string, Uint8Array>()
+/** GETs of a key still to fail: 'cut' serves half the bytes, 'error' a 500. */
+const failing = new Map<string, { times: number; how: 'cut' | 'error' }>()
 let server: ReturnType<typeof Bun.serve>
 let s3: S3Client
 let env: Record<string, string>
@@ -80,6 +84,18 @@ beforeAll(() => {
         })
       const headers = { 'content-length': String(body.length), etag: '"0"' }
       if (req.method === 'HEAD') return new Response(null, { headers })
+      const fail = failing.get(key)
+      if (fail && fail.times > 0) {
+        fail.times--
+        if (fail.how === 'error')
+          return new Response('<Error><Code>InternalError</Code></Error>', {
+            status: 500,
+          })
+        const half = body.slice(0, Math.floor(body.length / 2))
+        return new Response(half, {
+          headers: { 'content-length': String(half.length), etag: '"0"' },
+        })
+      }
       return new Response(body, { headers })
     },
   })
@@ -102,7 +118,75 @@ beforeAll(() => {
 })
 
 afterAll(() => server.stop(true))
-beforeEach(() => objects.clear())
+beforeEach(() => {
+  objects.clear()
+  failing.clear()
+  // No waiting between retries in tests.
+  RETRY_DELAYS_MS.splice(0, RETRY_DELAYS_MS.length, 0, 0, 0)
+})
+
+describe('a staged file that fails to come down at first', () => {
+  test('a cut-short download is retried, and only matching bytes are kept', async () => {
+    const src = buildOutput()
+    await stage(s3, src, 'staging/r/vm-x64/')
+    failing.set('staging/r/vm-x64/linux-x64/vmlinux.gz', {
+      times: 2,
+      how: 'cut',
+    })
+    const dest = mkdtempSync(join(tmpRoot, 'r2-fetch-'))
+    await fetchStaged(s3, 'staging/r/vm-x64/', dest)
+    expect(readFileSync(join(dest, 'linux-x64', 'vmlinux.gz'))).toEqual(
+      readFileSync(join(src, 'linux-x64', 'vmlinux.gz')),
+    )
+    expect(failing.get('staging/r/vm-x64/linux-x64/vmlinux.gz')!.times).toBe(0)
+  })
+
+  test('a server error is retried too', async () => {
+    const src = buildOutput()
+    await stage(s3, src, 'staging/s/vm-x64/')
+    failing.set('staging/s/vm-x64/linux-x64/rootfs.ext4.gz', {
+      times: 3,
+      how: 'error',
+    })
+    const dest = mkdtempSync(join(tmpRoot, 'r2-fetch-'))
+    await fetchStaged(s3, 'staging/s/vm-x64/', dest)
+    expect(await sha256(join(dest, 'linux-x64', 'rootfs.ext4.gz'))).toBe(
+      await sha256(join(src, 'linux-x64', 'rootfs.ext4.gz')),
+    )
+  })
+
+  test('one that never comes down whole fails after every attempt, saying which file and why', async () => {
+    const src = buildOutput()
+    await stage(s3, src, 'staging/t/vm-x64/')
+    failing.set('staging/t/vm-x64/linux-x64/vmlinux.gz', {
+      times: 99,
+      how: 'cut',
+    })
+    const dest = mkdtempSync(join(tmpRoot, 'r2-fetch-'))
+    const err = await fetchStaged(s3, 'staging/t/vm-x64/', dest).catch(
+      (e: Error) => e,
+    )
+    expect(err).toBeInstanceOf(Error)
+    expect((err as Error).message).toContain(
+      'fetching staging/t/vm-x64/linux-x64/vmlinux.gz',
+    )
+    expect((err as Error).message).toContain("doesn't match what was staged")
+    expect((err as Error).message).toContain(
+      `after ${RETRY_DELAYS_MS.length + 1} attempts`,
+    )
+  })
+
+  test('an error is explained in full, not just its message', () => {
+    const e = Object.assign(new Error('an unexpected error has occurred'), {
+      code: 'ERR_S3_UNKNOWN',
+      status: 500,
+      cause: new Error('socket hang up'),
+    })
+    expect(explain(e)).toBe(
+      'Error: an unexpected error has occurred; code=ERR_S3_UNKNOWN; status=500; cause: Error: socket hang up',
+    )
+  })
+})
 
 /** A build job's out/ folder: nested files, one of them binary. */
 function buildOutput(): string {
