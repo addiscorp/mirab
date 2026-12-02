@@ -77,7 +77,11 @@ jobs:
   propose:
     name: Propose hourly guest update PR
     needs: [check]
-    if: (needs.check.result == 'success' || needs.check.result == 'failure') && needs.check.outputs.has_updates == 'true'
+    if: ${{ !cancelled() && (needs.check.result == 'success' || needs.check.result == 'failure') && needs.check.outputs.has_updates == 'true' }}
+    # Serialize PR creation/updates across hourly and daily lanes (09:00 UTC overlap).
+    concurrency:
+      group: check-updates-propose
+      cancel-in-progress: false
     runs-on: ${{ vars.HOST_RUNNERS == 'true' && 'host-linux-x64' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:

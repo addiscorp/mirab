@@ -13,14 +13,19 @@ import { join } from 'node:path'
 import { changelogProblem } from './changelog'
 import {
   applyUpdates,
+  buildSafeSavedCache,
   checkUpdates,
+  combinePendingAndNewUpdates,
   compareVersions,
+  filterUpdatesCoveredByOtherLane,
   findLanePr,
   formatPrBody,
   formatPrTitle,
   formatStepSummary,
+  isBotIdentity,
   isGitHubApiUrl,
   mergePrBody,
+  parseCheckSummary,
   parseReleaseVersion,
   parseSha256Sums,
   syncUpdatePr,
@@ -992,8 +997,15 @@ describe('PR lane matching, CHANGELOG updates, and syncUpdatePr', () => {
 
       git(['init', '--bare', '-b', 'main', originBare], dir)
       git(['clone', originBare, work], dir)
-      git(['config', 'user.name', 'Test Bot'], work)
-      git(['config', 'user.email', 'bot@example.com'], work)
+      git(['config', 'user.name', 'github-actions[bot]'], work)
+      git(
+        [
+          'config',
+          'user.email',
+          '41898282+github-actions[bot]@users.noreply.github.com',
+        ],
+        work,
+      )
 
       mkdirSync(join(work, 'guest-agent'), { recursive: true })
       const baseInv = makeInventory(baseUrl)
@@ -1169,6 +1181,684 @@ process.exit(1)
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  function setupBareRepoWithFakeGh(
+    prefix: string,
+    initialPrs: {
+      number: number
+      title: string
+      headRefName: string
+      isCrossRepository: boolean
+      body?: string
+    }[] = [],
+  ) {
+    mkdirSync(tmpRoot, { recursive: true })
+    const dir = mkdtempSync(join(tmpRoot, prefix))
+    const originBare = join(dir, 'origin.git')
+    const work = join(dir, 'work')
+    const binDir = join(dir, 'bin')
+    const ghStateFile = join(dir, 'gh-state.json')
+    const ghLogFile = join(dir, 'gh-calls.log')
+    mkdirSync(binDir, { recursive: true })
+
+    const git = (args: string[], cwd: string) => {
+      const r = spawnSync('git', args, { cwd, encoding: 'utf8' })
+      if (r.status !== 0) {
+        throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`)
+      }
+      return r.stdout.trim()
+    }
+
+    git(['init', '--bare', '-b', 'main', originBare], dir)
+    git(['clone', originBare, work], dir)
+    git(['config', 'user.name', 'github-actions[bot]'], work)
+    git(
+      [
+        'config',
+        'user.email',
+        '41898282+github-actions[bot]@users.noreply.github.com',
+      ],
+      work,
+    )
+
+    mkdirSync(join(work, 'guest-agent'), { recursive: true })
+    const baseInv = makeInventory(baseUrl)
+    writeFileSync(
+      join(work, 'guest-agent/components.json'),
+      JSON.stringify(baseInv, null, 2) + '\n',
+    )
+    writeFileSync(
+      join(work, 'package.json'),
+      JSON.stringify({ name: 'mirab', version: '0.2.3' }, null, 2) + '\n',
+    )
+    writeFileSync(
+      join(work, 'CHANGELOG.md'),
+      '# Changelog\n\n## 0.2.3\n\n### Added\n\n- Initial.\n',
+    )
+    git(['add', '.'], work)
+    git(['commit', '-m', 'initial'], work)
+    git(['push', '-u', 'origin', 'main'], work)
+
+    writeFileSync(ghStateFile, JSON.stringify(initialPrs, null, 2))
+    const fakeGh = join(binDir, 'gh')
+    writeFileSync(
+      fakeGh,
+      `#!/usr/bin/env bun
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(ghLogFile)}, JSON.stringify(args) + '\\n')
+const statePath = ${JSON.stringify(ghStateFile)}
+const prs = JSON.parse(readFileSync(statePath, 'utf8'))
+if (args[0] === 'pr' && args[1] === 'list') {
+  console.log(JSON.stringify(prs))
+  process.exit(0)
+}
+if (args[0] === 'pr' && args[1] === 'create') {
+  const head = args[args.indexOf('--head') + 1]
+  const title = args[args.indexOf('--title') + 1]
+  const body = args[args.indexOf('--body') + 1]
+  const num = prs.length + 100
+  prs.push({ number: num, title, headRefName: head, isCrossRepository: false, body })
+  writeFileSync(statePath, JSON.stringify(prs, null, 2))
+  console.log('https://github.com/addiscorp/mirab/pull/' + num)
+  process.exit(0)
+}
+if (args[0] === 'pr' && args[1] === 'edit') {
+  const num = Number(args[2])
+  const pr = prs.find((p) => p.number === num)
+  if (!pr) process.exit(1)
+  pr.title = args[args.indexOf('--title') + 1]
+  pr.body = args[args.indexOf('--body') + 1]
+  writeFileSync(statePath, JSON.stringify(prs, null, 2))
+  process.exit(0)
+}
+process.exit(1)
+`,
+    )
+    chmodSync(fakeGh, 0o755)
+    return { dir, originBare, work, binDir, ghStateFile, ghLogFile, git }
+  }
+
+  test('prevents duplicate PRs across hourly and daily lanes (and vice versa) without poisoning cache', () => {
+    const { dir, work, binDir, ghStateFile } =
+      setupBareRepoWithFakeGh('cross-lane-dedup-')
+    const origPath = process.env.PATH ?? ''
+    try {
+      process.env.PATH = `${binDir}:${origPath}`
+      const invPath = join(work, 'guest-agent/components.json')
+      const claudeUrl = `${baseUrl}/claude/stable`
+      const nodeUrl = `${baseUrl}/node/index.json`
+
+      const claudeUpdate = {
+        id: 'claude',
+        name: 'Claude Code',
+        fromVersion: '2.1.310',
+        toVersion: '2.1.331',
+        sha256: { x64: CLAUDE_X64_SHA, arm64: CLAUDE_ARM64_SHA },
+        digestSource: 'upstream' as const,
+        digestNotes: [],
+        cacheUrl: claudeUrl,
+      }
+      const nodeUpdate = {
+        id: 'node',
+        name: 'Node.js',
+        fromVersion: '24.21.0',
+        toVersion: '24.22.0',
+        sha256: { x64: NODE_X64_SHA, arm64: NODE_ARM64_SHA },
+        digestSource: 'upstream' as const,
+        digestNotes: [],
+        cacheUrl: nodeUrl,
+      }
+
+      // 1. Hourly lane opens PR #100 for Claude 2.1.331.
+      const hourlyRes = syncUpdatePr(work, invPath, {
+        lane: 'hourly',
+        checked: ['claude'],
+        upToDate: [],
+        skippedLocal: [],
+        updates: [claudeUpdate],
+        errors: [],
+        cache: {},
+        pendingCache: { [claudeUrl]: { etag: '"claude-2.1.331"' } },
+      })
+      expect(hourlyRes.action).toBe('created')
+      expect(hourlyRes.pr).toContain('/pull/100')
+
+      // 2. Daily runs at 09:00 UTC before PR #100 is merged and finds the same Claude update.
+      //    Must skip Claude and NOT open a second PR.
+      const dailyDupSummary: CheckSummary = {
+        lane: 'daily',
+        checked: ['claude'],
+        upToDate: [],
+        skippedLocal: [],
+        updates: [claudeUpdate],
+        errors: [],
+        cache: { 'https://example.test/ok': { etag: '"ok"' } },
+        pendingCache: { [claudeUrl]: { etag: '"claude-2.1.331"' } },
+      }
+      const dailyDupRes = syncUpdatePr(work, invPath, dailyDupSummary)
+      expect(dailyDupRes.action).toBe('noop')
+      expect(dailyDupRes.skippedDuplicates).toEqual(['claude'])
+      const prsAfterDup = JSON.parse(readFileSync(ghStateFile, 'utf8')) as {
+        number: number
+        title: string
+      }[]
+      expect(prsAfterDup.length).toBe(1)
+
+      // Cache saved for daily must NOT include the skipped Claude ETag.
+      const savedAfterDup = buildSafeSavedCache(dailyDupSummary, dailyDupRes)
+      expect(savedAfterDup[claudeUrl]).toBeUndefined()
+      expect(savedAfterDup['https://example.test/ok']?.etag).toBe('"ok"')
+
+      // 3. Daily runs with Claude (already in hourly PR #100) AND Node (not in hourly PR).
+      //    Must open daily PR #101 carrying ONLY Node, skipping Claude.
+      const dailyMixedSummary: CheckSummary = {
+        lane: 'daily',
+        checked: ['claude', 'node'],
+        upToDate: [],
+        skippedLocal: [],
+        updates: [claudeUpdate, nodeUpdate],
+        errors: [],
+        cache: {},
+        pendingCache: {
+          [claudeUrl]: { etag: '"claude-2.1.331"' },
+          [nodeUrl]: { etag: '"node-22"' },
+        },
+      }
+      const dailyMixedRes = syncUpdatePr(work, invPath, dailyMixedSummary)
+      expect(dailyMixedRes.action).toBe('created')
+      expect(dailyMixedRes.skippedDuplicates).toEqual(['claude'])
+      const prsAfterMixed = JSON.parse(readFileSync(ghStateFile, 'utf8')) as {
+        number: number
+        title: string
+        body: string
+      }[]
+      expect(prsAfterMixed.length).toBe(2)
+      const pr101 = prsAfterMixed.find((p) => p.number === 101)!
+      expect(pr101.title).toBe('Guest: update node')
+      expect(pr101.body).not.toContain('Claude Code')
+      const dailyBranchInv = JSON.parse(
+        readFileSync(invPath, 'utf8'),
+      ) as GuestComponents
+      expect(
+        dailyBranchInv.components.find((c) => c.id === 'node')?.version,
+      ).toBe('24.22.0')
+      expect(
+        dailyBranchInv.components.find((c) => c.id === 'claude')?.version,
+      ).toBe('2.1.310')
+
+      // Cache saved for daily keeps Node's ETag but still omits skipped Claude's ETag.
+      const savedAfterMixed = buildSafeSavedCache(
+        dailyMixedSummary,
+        dailyMixedRes,
+      )
+      expect(savedAfterMixed[nodeUrl]?.etag).toBe('"node-22"')
+      expect(savedAfterMixed[claudeUrl]).toBeUndefined()
+
+      // 4. Vice versa: if daily PR already carries bun 1.5.1, hourly skips bun 1.5.0 (older) and 1.5.1 (same).
+      const bunInDaily = {
+        id: 'bun',
+        name: 'Bun',
+        fromVersion: '1.4.3',
+        toVersion: '1.5.1',
+        sha256: {
+          x64: BUN_X64_SHA,
+          arm64: BUN_ARM64_SHA,
+          'darwin-x64': BUN_DX64_SHA,
+          'darwin-arm64': BUN_DARM64_SHA,
+        },
+        digestSource: 'upstream' as const,
+        digestNotes: [],
+      }
+      const dailyBunRes = syncUpdatePr(work, invPath, {
+        lane: 'daily',
+        checked: ['bun'],
+        upToDate: [],
+        skippedLocal: [],
+        updates: [bunInDaily],
+        errors: [],
+        cache: {},
+        pendingCache: {},
+      })
+      expect(dailyBunRes.action).toBe('updated')
+      expect(dailyBunRes.pr).toBe('#101')
+
+      // Hourly tries to propose bun 1.5.0 (older than daily's 1.5.1) -> skipped!
+      const hourlyOldBunRes = syncUpdatePr(work, invPath, {
+        lane: 'hourly',
+        checked: ['bun'],
+        upToDate: [],
+        skippedLocal: [],
+        updates: [{ ...bunInDaily, toVersion: '1.5.0' }],
+        errors: [],
+        cache: {},
+        pendingCache: {},
+      })
+      expect(hourlyOldBunRes.action).toBe('noop')
+      expect(hourlyOldBunRes.skippedDuplicates).toEqual(['bun'])
+
+      // Digest-only dedup helper (ubuntu OCI digest).
+      const ubuntuUpd = {
+        id: 'ubuntu',
+        name: 'Ubuntu',
+        fromVersion: '24.04',
+        toVersion: '24.04',
+        sha256: {
+          index: UBUNTU_INDEX_V2_SHA,
+          x64: UBUNTU_X64_V2,
+          arm64: UBUNTU_ARM64_V2,
+        },
+        digestSource: 'upstream' as const,
+        digestNotes: [],
+      }
+      const digestFiltered = filterUpdatesCoveredByOtherLane(
+        [ubuntuUpd],
+        [ubuntuUpd],
+      )
+      expect(digestFiltered.kept).toEqual([])
+      expect(digestFiltered.skipped.map((u) => u.id)).toEqual(['ubuntu'])
+    } finally {
+      process.env.PATH = origPath
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('recovers from CHANGELOG.md conflict by regenerating from main, preserves main updates, and refuses to force-push over non-bot commits', () => {
+    const { dir, originBare, work, binDir, ghStateFile, git } =
+      setupBareRepoWithFakeGh('changelog-conflict-')
+    const origPath = process.env.PATH ?? ''
+    try {
+      process.env.PATH = `${binDir}:${origPath}`
+      const invPath = join(work, 'guest-agent/components.json')
+
+      // 1. Hourly opens PR #100 updating Bun (adds `### Changed` to CHANGELOG.md).
+      const run1 = syncUpdatePr(work, invPath, {
+        lane: 'hourly',
+        checked: ['bun'],
+        upToDate: [],
+        skippedLocal: [],
+        updates: [
+          {
+            id: 'bun',
+            name: 'Bun',
+            fromVersion: '1.4.3',
+            toVersion: '1.5.0',
+            sha256: {
+              x64: BUN_X64_SHA,
+              arm64: BUN_ARM64_SHA,
+              'darwin-x64': BUN_DX64_SHA,
+              'darwin-arm64': BUN_DARM64_SHA,
+            },
+            digestSource: 'downloaded',
+            digestNotes: [
+              'x64: downloaded bun-linux-x64.zip and hashed locally',
+            ],
+          },
+        ],
+        errors: [],
+        cache: {},
+        pendingCache: {},
+      })
+      expect(run1.action).toBe('created')
+      const laneBranch = run1.branch!
+
+      // 2. A human merges a PR onto main that ALSO adds `### Changed` under `## 0.2.3`
+      //    in CHANGELOG.md (the exact conflict that broke `git merge origin/main`),
+      //    AND bumps Node on main to 24.22.0.
+      const humanClone = join(dir, 'human')
+      git(['clone', originBare, humanClone], dir)
+      git(['config', 'user.name', 'Sami Fouad'], humanClone)
+      git(['config', 'user.email', 'sami@addis.gg'], humanClone)
+      const humanChangelog = [
+        '# Changelog',
+        '',
+        '## 0.2.3',
+        '',
+        '### Added',
+        '',
+        '- Initial.',
+        '',
+        '### Changed',
+        '',
+        '- **CLI**: human edit on main.',
+        '',
+      ].join('\n')
+      writeFileSync(join(humanClone, 'CHANGELOG.md'), humanChangelog)
+      const mainInv = JSON.parse(
+        readFileSync(join(humanClone, 'guest-agent/components.json'), 'utf8'),
+      ) as GuestComponents
+      const nodeComp = mainInv.components.find((c) => c.id === 'node')!
+      nodeComp.version = '24.22.0'
+      nodeComp.sha256 = { x64: NODE_X64_SHA, arm64: NODE_ARM64_SHA }
+      writeFileSync(
+        join(humanClone, 'guest-agent/components.json'),
+        JSON.stringify(mainInv, null, 2) + '\n',
+      )
+      git(['add', 'CHANGELOG.md', 'guest-agent/components.json'], humanClone)
+      git(['commit', '-m', 'human changelog + node update on main'], humanClone)
+      git(['push', 'origin', 'main'], humanClone)
+      const newMainSha = git(['rev-parse', 'HEAD'], humanClone)
+
+      // 3. Hourly Run 2 proposes Claude 2.1.331 while PR #100 is open and conflicted with main.
+      //    Must recover by regenerating from current main, re-applying Bun + Claude,
+      //    preserving main's human CHANGELOG entry AND Node 24.22.0.
+      const run2 = syncUpdatePr(work, invPath, {
+        lane: 'hourly',
+        checked: ['claude'],
+        upToDate: [],
+        skippedLocal: [],
+        updates: [
+          {
+            id: 'claude',
+            name: 'Claude Code',
+            fromVersion: '2.1.310',
+            toVersion: '2.1.331',
+            sha256: { x64: CLAUDE_X64_SHA, arm64: CLAUDE_ARM64_SHA },
+            digestSource: 'upstream',
+            digestNotes: [],
+          },
+        ],
+        errors: [],
+        cache: {},
+        pendingCache: {},
+      })
+      expect(run2.action).toBe('updated')
+      expect(run2.pr).toBe('#100')
+
+      // Regenerated branch is based directly on newMainSha (clean single commit, no conflict).
+      git(['fetch', 'origin', laneBranch], work)
+      const parentSha = git(['rev-parse', `origin/${laneBranch}^`], work)
+      expect(parentSha).toBe(newMainSha)
+
+      const regeneratedInv = JSON.parse(
+        git(['show', `origin/${laneBranch}:guest-agent/components.json`], work),
+      ) as GuestComponents
+      expect(
+        regeneratedInv.components.find((c) => c.id === 'bun')?.version,
+      ).toBe('1.5.0')
+      expect(
+        regeneratedInv.components.find((c) => c.id === 'claude')?.version,
+      ).toBe('2.1.331')
+      // Main's concurrent Node update was NOT reverted!
+      expect(
+        regeneratedInv.components.find((c) => c.id === 'node')?.version,
+      ).toBe('24.22.0')
+
+      const regeneratedChangelog = git(
+        ['show', `origin/${laneBranch}:CHANGELOG.md`],
+        work,
+      )
+      expect(regeneratedChangelog).toContain('- **CLI**: human edit on main.')
+      expect(regeneratedChangelog).toContain('Bun (`1.4.3` -> `1.5.0`)')
+      expect(regeneratedChangelog).toContain(
+        'Claude Code (`2.1.310` -> `2.1.331`)',
+      )
+      expect(
+        changelogProblem({
+          changed: ['guest-agent/components.json', 'CHANGELOG.md'],
+          version: '0.2.3',
+          before: humanChangelog,
+          after: regeneratedChangelog,
+        }),
+      ).toBeUndefined()
+
+      const prsAfterRun2 = JSON.parse(readFileSync(ghStateFile, 'utf8')) as {
+        number: number
+        title: string
+        body: string
+      }[]
+      expect(prsAfterRun2[0]?.title).toBe('Guest: update bun, claude')
+      expect(prsAfterRun2[0]?.body).toContain(
+        'downloaded bun-linux-x64.zip and hashed locally',
+      )
+      expect(prsAfterRun2[0]?.body).toContain('Claude Code')
+
+      // 4. Now a human pushes a commit onto the open lane branch.
+      git(['fetch', 'origin', laneBranch], humanClone)
+      git(['checkout', '-B', laneBranch, `origin/${laneBranch}`], humanClone)
+      writeFileSync(join(humanClone, 'HUMAN_NOTE.txt'), 'do not overwrite\n')
+      git(['add', 'HUMAN_NOTE.txt'], humanClone)
+      git(['commit', '-m', 'human tweak on lane branch'], humanClone)
+      git(['push', 'origin', laneBranch], humanClone)
+      const humanTipSha = git(['rev-parse', 'HEAD'], humanClone)
+
+      // 5. Hourly Run 3 tries to add Codex -> MUST stop and report, NEVER force-push!
+      const run3Summary: CheckSummary = {
+        lane: 'hourly',
+        checked: ['codex'],
+        upToDate: [],
+        skippedLocal: [],
+        updates: [
+          {
+            id: 'codex',
+            name: 'Codex CLI',
+            fromVersion: '0.41.0',
+            toVersion: '0.42.0',
+            sha256: { tarball: NPM_SHA256 },
+            digestSource: 'downloaded',
+            digestNotes: [],
+          },
+        ],
+        errors: [],
+        cache: {},
+        pendingCache: {},
+      }
+      const run3 = syncUpdatePr(work, invPath, run3Summary)
+      expect(run3.action).toBe('blocked')
+      expect(run3.branch).toBe(laneBranch)
+      expect(run3.pr).toBe('#100')
+      expect(run3.reason).toContain('non-bot commit')
+      expect(run3.nonBotCommits?.length).toBe(1)
+      expect(run3.nonBotCommits?.[0]?.sha).toBe(humanTipSha)
+      expect(run3.nonBotCommits?.[0]?.authorName).toBe('Sami Fouad')
+
+      // Origin branch was NOT force-pushed or modified at all.
+      git(['fetch', 'origin', laneBranch], work)
+      expect(git(['rev-parse', `origin/${laneBranch}`], work)).toBe(humanTipSha)
+      expect(git(['show', `origin/${laneBranch}:HUMAN_NOTE.txt`], work)).toBe(
+        'do not overwrite',
+      )
+      const prsAfterRun3 = JSON.parse(readFileSync(ghStateFile, 'utf8')) as {
+        number: number
+        title: string
+      }[]
+      expect(prsAfterRun3[0]?.title).toBe('Guest: update bun, claude')
+
+      // Step summary reports the blocked non-bot commit clearly.
+      const md = formatStepSummary(run3Summary, run3)
+      expect(md).toContain('**blocked**')
+      expect(md).toContain('Non-bot commits blocking branch regeneration')
+      expect(md).toContain('Sami Fouad')
+      expect(md).toContain(humanTipSha.slice(0, 12))
+    } finally {
+      process.env.PATH = origPath
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('bot identity check accepts GitHub bot identities and rejects humans', () => {
+    expect(
+      isBotIdentity(
+        'github-actions[bot]',
+        '41898282+github-actions[bot]@users.noreply.github.com',
+      ),
+    ).toBe(true)
+    expect(
+      isBotIdentity(
+        'mirab-updater[bot]',
+        '999999+mirab-updater[bot]@users.noreply.github.com',
+      ),
+    ).toBe(true)
+    expect(isBotIdentity('Sami Fouad', 'sami@addis.gg')).toBe(false)
+    expect(isBotIdentity('github-actions[bot]', 'spoofed@example.com')).toBe(
+      false,
+    )
+    expect(
+      isBotIdentity(
+        'Sami Fouad',
+        '41898282+github-actions[bot]@users.noreply.github.com',
+      ),
+    ).toBe(false)
+  })
+
+  test('combinePendingAndNewUpdates drops pending updates already superseded by main', () => {
+    const mainInv = makeInventory(baseUrl)
+    mainInv.components.find((c) => c.id === 'bun')!.version = '1.5.0'
+    const combined = combinePendingAndNewUpdates(
+      mainInv,
+      [
+        {
+          id: 'bun',
+          name: 'Bun',
+          fromVersion: '1.4.3',
+          toVersion: '1.5.0',
+          digestSource: 'upstream',
+          digestNotes: [],
+        },
+      ],
+      [
+        {
+          id: 'claude',
+          name: 'Claude Code',
+          fromVersion: '2.1.310',
+          toVersion: '2.1.331',
+          digestSource: 'upstream',
+          digestNotes: [],
+        },
+      ],
+    )
+    expect(combined.map((u) => u.id)).toEqual(['claude'])
+  })
+})
+
+describe('workflow propose job condition and proposal schema validation', () => {
+  /**
+   * Evaluate a GitHub Actions job `if:` expression with GitHub's exact rule:
+   * when no status check function (`always()`, `cancelled()`, `success()`,
+   * `failure()`) appears in the expression, GitHub implicitly wraps it in
+   * `success() && (...)`, which evaluates to `false` whenever any `needs` job
+   * failed.
+   */
+  function evaluateProposeIf(
+    rawIf: string,
+    ctx: {
+      checkResult: 'success' | 'failure' | 'cancelled'
+      cancelled: boolean
+      hasUpdates: boolean
+    },
+  ): boolean {
+    const expr = rawIf
+      .trim()
+      .replace(/^\$\{\{\s*/, '')
+      .replace(/\s*\}\}$/, '')
+    const hasStatusFn = /\b(?:always|cancelled|success|failure)\(\)/.test(expr)
+    const implicitSuccess = ctx.checkResult === 'success' && !ctx.cancelled
+    if (!hasStatusFn && !implicitSuccess) return false
+
+    const js = expr
+      .replaceAll('!cancelled()', String(!ctx.cancelled))
+      .replaceAll('cancelled()', String(ctx.cancelled))
+      .replaceAll('always()', 'true')
+      .replaceAll('success()', String(implicitSuccess))
+      .replaceAll('failure()', String(ctx.checkResult === 'failure'))
+      .replaceAll('needs.check.result', JSON.stringify(ctx.checkResult))
+      .replaceAll(
+        'needs.check.outputs.has_updates',
+        JSON.stringify(ctx.hasUpdates ? 'true' : 'false'),
+      )
+    return Boolean(new Function(`return (${js})`)())
+  }
+
+  for (const file of [
+    '.github/workflows/check-updates-hourly.yml',
+    '.github/workflows/check-updates-daily.yml',
+  ]) {
+    test(`${file}: propose runs when check fails with healthy updates, skips when cancelled or no updates, and keeps schedule commented out`, () => {
+      const text = readFileSync(join(ROOT, file), 'utf8')
+      // Schedule stays commented out until Sami's GitHub App is configured.
+      expect(text).not.toMatch(/^\s+schedule:/m)
+
+      const proposeSection = text.slice(text.indexOf('\n  propose:'))
+      // Hourly and daily propose jobs share a non-cancelling concurrency group
+      // so the 09:00 UTC overlap cannot race gh pr list / gh pr create.
+      expect(proposeSection).toContain('group: check-updates-propose')
+      expect(proposeSection).toContain('cancel-in-progress: false')
+      const m = /^\s+if:\s*(.+)$/m.exec(proposeSection)
+      expect(m).not.toBeNull()
+      const rawIf = m![1]!
+
+      // Must explicitly use !cancelled() (a status check function) so GitHub
+      // does not prepend implicit success() and skip propose when one source fails.
+      expect(rawIf).toContain('!cancelled()')
+      expect(
+        evaluateProposeIf(rawIf, {
+          checkResult: 'failure',
+          cancelled: false,
+          hasUpdates: true,
+        }),
+      ).toBe(true)
+      expect(
+        evaluateProposeIf(rawIf, {
+          checkResult: 'success',
+          cancelled: false,
+          hasUpdates: true,
+        }),
+      ).toBe(true)
+      expect(
+        evaluateProposeIf(rawIf, {
+          checkResult: 'failure',
+          cancelled: true,
+          hasUpdates: true,
+        }),
+      ).toBe(false)
+      expect(
+        evaluateProposeIf(rawIf, {
+          checkResult: 'failure',
+          cancelled: false,
+          hasUpdates: false,
+        }),
+      ).toBe(false)
+    })
+  }
+
+  test('parseCheckSummary validates proposal-*.json strictly in the write job', () => {
+    const valid: CheckSummary = {
+      lane: 'hourly',
+      checked: ['claude'],
+      upToDate: [],
+      skippedLocal: [],
+      updates: [
+        {
+          id: 'claude',
+          name: 'Claude Code',
+          fromVersion: '2.1.310',
+          toVersion: '2.1.331',
+          sha256: { x64: CLAUDE_X64_SHA, arm64: CLAUDE_ARM64_SHA },
+          digestSource: 'upstream',
+          digestNotes: [],
+        },
+      ],
+      errors: [],
+      cache: {},
+      pendingCache: {},
+    }
+    expect(parseCheckSummary(valid).lane).toBe('hourly')
+    // Rejects invalid lane, pre-release version, bad sha256, missing fields.
+    expect(() => parseCheckSummary({ ...valid, lane: 'weekly' })).toThrow()
+    expect(() =>
+      parseCheckSummary({
+        ...valid,
+        updates: [{ ...valid.updates[0]!, toVersion: '2.2.0-beta.1' }],
+      }),
+    ).toThrow(/plain release version/)
+    expect(() =>
+      parseCheckSummary({
+        ...valid,
+        updates: [{ ...valid.updates[0]!, sha256: { x64: 'not-a-sha' } }],
+      }),
+    ).toThrow(/sha256/)
+    expect(() => parseCheckSummary({ lane: 'hourly' })).toThrow()
+  })
 })
 
 describe('check-updates CLI error exit, step summary, and cache safety', () => {
@@ -1262,6 +1952,31 @@ describe('check-updates CLI error exit, step summary, and cache safety', () => {
       expect(existsSync(cachePath)).toBe(true)
       const saved = JSON.parse(readFileSync(cachePath, 'utf8')) as HttpCache
       expect(saved[`${baseUrl}/claude/stable`]?.etag).toBe('"claude-2.1.310"')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('CLI --apply-proposal rejects malformed proposal JSON before touching git or gh', async () => {
+    mkdirSync(tmpRoot, { recursive: true })
+    const dir = mkdtempSync(join(tmpRoot, 'cli-bad-proposal-'))
+    try {
+      const proposalPath = join(dir, 'proposal.json')
+      writeFileSync(
+        proposalPath,
+        JSON.stringify({
+          lane: 'invalid-lane',
+          checked: [],
+          upToDate: [],
+          skippedLocal: [],
+          updates: [],
+          errors: [],
+          cache: {},
+          pendingCache: {},
+        }),
+      )
+      const res = await runCli(['--apply-proposal', proposalPath])
+      expect(res.status).not.toBe(0)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

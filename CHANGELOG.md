@@ -46,6 +46,10 @@ opens the next section.
 - **The `mirab` crate: `Client::task`, `TaskSpec`, `Task`, `TaskStopper`**, `SecretFile` and `SecretValue` (whose `Debug` never shows the value), and the `TaskRequest`, `TaskEndReason` and `TaskParamsRoute` types.
 - **Guest image component inventory and update checker (`guest-agent/components.json`, `scripts/guest-components.ts`, `scripts/check-updates.ts`)**: single machine-readable inventory of the microVM guest image (Ubuntu 24.04 pinned by OCI image digest, Linux kernel, `mirab-guest-agent`, Bun across guest and host packages, Node.js, and Claude Code on its `stable` channel). `guest-agent/rootfs.Dockerfile`, `scripts/build-vm-guest.sh`, `scripts/build-vm-image.ts`, `scripts/package.sh` (replacing `scripts/bun.json`), and the release/promote workflows all read from it; releases publish `<version>/components.json` immutably to `mirab-releases.addis.gg`. Split read/write detect-and-propose workflows (`check-updates-hourly.yml`, `check-updates-daily.yml`) check upstream releases with strict release-version validation, conditional requests, and per-fetch timeouts.
 
+### Fixed
+
+- **Guest update checker lanes (`scripts/check-updates.ts`, `.github/workflows/check-updates-hourly.yml`, `.github/workflows/check-updates-daily.yml`)**: prevented duplicate PRs across hourly and daily lanes (each lane skips components already covered by the other lane's open PR at the same or newer version/digest, omits skipped components from saved ETag caches, and serializes `propose` jobs via a shared concurrency group); recovered from `CHANGELOG.md` conflicts by regenerating bot-only lane branches from current `origin/main` with `--force-with-lease` while refusing and reporting if any non-bot commit exists on the branch; fixed `propose` job `if:` conditions with `!cancelled()` so one broken upstream source no longer blocks proposals for healthy sources; and added strict Zod validation of `proposal-*.json` in `--apply-proposal`.
+
 ## 0.2.2
 
 ### Added
