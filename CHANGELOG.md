@@ -161,7 +161,10 @@ opens the next section.
   `guest.yml`); `scripts/vm-release.ts` is now `build | version | manifest |
   sign | verify | check-latest | install | floor`. guest.yml publishes only
   from main, boots the new version by name (the live VM tests) before any
-  pointer moves, and moves a pointer only forward in time and history.
+  pointer moves (`vm-release.ts install` turns `vm` on in the config dir's
+  isolation.json, as `bun run vm:image` does), and moves a pointer only
+  forward in time and history (`check-latest` refuses to move an existing
+  pointer without its manifest and this commit).
   Every job that holds a key in guest.yml, release.yml and promote.yml runs
   the pinned Bun checked by sha256 (`scripts/pinned-bun.sh`), with each key
   given only to the steps that use it. A canary from before keeps its `vm/`,
@@ -173,7 +176,9 @@ opens the next section.
   mirab-guest `prepare` would install, whether this mirab can run it, and
   its download and disk sizes, from the signed manifest alone. `prepare`
   with `version` installs that version (a pin or a rollback); two
-  `prepare`s for different versions no longer join each other.
+  `prepare`s for different versions no longer join each other. With an
+  image installed, `image_info` answers offline from its record (nothing to
+  download); for an image this mirab can't run it names that version.
   `image_incompatible` replaces `image_unavailable` when the image needs a
   newer mirab. The protocol number stays 1.
 - **`mirab-vz` ships in the macOS archives** (`mirab-darwin-x64.tar.gz`,

@@ -270,7 +270,15 @@ type ImageRecord = z.infer<typeof recordSchema>
 export class VmImageError extends Error {}
 /** The image this mirab was asked for, or the newest one for its guest
  *  protocol, needs a newer mirab: updating mirab is the fix, not a retry. */
-export class VmImageIncompatible extends VmImageError {}
+export class VmImageIncompatible extends VmImageError {
+  constructor(
+    message: string,
+    /** The mirab-guest version that needs a newer mirab. */
+    readonly version: string,
+  ) {
+    super(message)
+  }
+}
 
 /** What the next tier hint says when no image could be fetched. */
 export const VM_IMAGE_FALLBACK_HINT =
@@ -427,7 +435,7 @@ export async function guestImageInfo(
   } catch (e) {
     if (!(e instanceof VmImageIncompatible)) throw e
     return {
-      version: o.version ?? '',
+      version: e.version,
       compatible: false,
       detail: e.message,
       downloadBytes: 0,
@@ -436,20 +444,31 @@ export async function guestImageInfo(
       current: false,
     }
   }
-  // Kept or current: describe the installed image, by name.
-  const keptWhy = r.kind === 'keep' ? r.why : undefined
-  if (r.kind !== 'manifest') r = await resolveOnce(installed)
-  if (r.kind !== 'manifest')
-    throw new VmImageError('the installed mirab-guest could not be described')
-  const roles = fetchedRoles(platform, trust.bundled).filter((x) => r.files[x])
+  if (r.kind !== 'manifest') {
+    // prepare would keep the installed image (or it is already the one):
+    // nothing to download, described from its record, offline.
+    const record = readRecord(o.configDir)
+    if (!record || record === 'local')
+      throw new VmImageError('no installed mirab-guest to describe')
+    return {
+      version: record.version,
+      compatible: true,
+      ...(r.kind === 'keep' ? { detail: r.why } : {}),
+      downloadBytes: 0,
+      diskBytes: Object.values(record.files).reduce((n, f) => n + f.size, 0),
+      installed: record.version,
+      current: true,
+    }
+  }
+  const m = r
+  const roles = fetchedRoles(platform, trust.bundled).filter((x) => m.files[x])
   return {
-    version: r.version,
+    version: m.version,
     compatible: true,
-    ...(keptWhy ? { detail: keptWhy } : {}),
-    downloadBytes: roles.reduce((n, x) => n + r.files[x]!.size, 0),
-    diskBytes: roles.reduce((n, x) => n + r.files[x]!.unpacked.size, 0),
+    downloadBytes: roles.reduce((n, x) => n + m.files[x]!.size, 0),
+    diskBytes: roles.reduce((n, x) => n + m.files[x]!.unpacked.size, 0),
     ...(installed ? { installed } : {}),
-    current: installed === r.version,
+    current: installed === m.version,
   }
 }
 
@@ -1043,6 +1062,7 @@ async function resolveGuest(
       return keep(`this mirab can't run mirab-guest ${version}: ${why}`)
     throw new VmImageIncompatible(
       `refusing the VM image manifest ${url}: ${why}; update mirab${o.version ? '' : ', or name a mirab-guest version it can run'}`,
+      version,
     )
   }
   if (!o.version) {

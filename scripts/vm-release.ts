@@ -53,6 +53,7 @@ import {
   type GuestManifest,
 } from '../src/isolation/guest-image'
 import {
+  ensureVmImage,
   GUEST_RELEASES,
   VM_PLATFORMS,
   type VmPlatform,
@@ -229,6 +230,34 @@ export async function verifiedLatest(
   return version
 }
 
+/** `<config dir>/isolation.json` turns `vm` on with its default paths
+ *  (the installed image), unless the owner set `vm` up already. `bun run
+ *  vm:image` and `install` both do this. */
+export async function enableVm(configDir: string): Promise<boolean> {
+  const isolation = join(configDir, 'isolation.json')
+  const current = existsSync(isolation)
+    ? JSON.parse(await readFile(isolation, 'utf8'))
+    : {}
+  if (current.vm) return false
+  current.vm = {}
+  await mkdir(configDir, { recursive: true })
+  await writeFile(isolation, JSON.stringify(current, null, 2) + '\n')
+  return true
+}
+
+/** guest.yml's boot job: `version` by name into `configDir`, verified as any
+ *  mirab verifies it, and `vm` on in its isolation.json, so the live VM tests
+ *  (loadHostConfig) boot it. */
+export async function installGuest(
+  configDir: string,
+  version: string,
+  o: Omit<Parameters<typeof ensureVmImage>[0], 'configDir' | 'version'> = {},
+) {
+  const r = await ensureVmImage({ ...o, configDir, version })
+  await enableVm(configDir)
+  return r
+}
+
 function gitIsAncestor(older: string, newer: string): boolean {
   return (
     spawnSync('git', ['merge-base', '--is-ancestor', older, newer], {
@@ -382,7 +411,13 @@ if (import.meta.main) {
       checkLatestMoves(existsSync(a) ? await readFile(a, 'utf8') : undefined, b)
       const current = flag('--manifest')
       const commit = flag('--commit')
-      if (current && commit && existsSync(current))
+      // A pointer that exists names a commit, and the new one must descend
+      // from it: without its manifest or this commit there is no checking.
+      if (existsSync(a) && (!current || !commit || !existsSync(current)))
+        throw new Error(
+          'check-latest: the pointer exists, so --manifest <its manifest.json> and --commit <sha> are required',
+        )
+      if (current && commit)
         await checkLatestCommit(
           {
             manifest: await readFile(current),
@@ -399,11 +434,8 @@ if (import.meta.main) {
     } else if (command === 'install' && a && flag('--config-dir')) {
       // guest.yml's boot job: this version by name from the public bucket,
       // verified as any mirab verifies it.
-      const { ensureVmImage } = await import('../src/isolation/image')
       console.log(
-        await ensureVmImage({
-          configDir: resolve(flag('--config-dir')!),
-          version: a,
+        await installGuest(resolve(flag('--config-dir')!), a, {
           log: (l) => console.log(l),
         }),
       )

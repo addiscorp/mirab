@@ -88,6 +88,11 @@ export declare class VmImageError extends Error {
 /** The image this mirab was asked for, or the newest one for its guest
  *  protocol, needs a newer mirab: updating mirab is the fix, not a retry. */
 export declare class VmImageIncompatible extends VmImageError {
+    /** The mirab-guest version that needs a newer mirab. */
+    readonly version: string;
+    constructor(message: string, 
+    /** The mirab-guest version that needs a newer mirab. */
+    version: string);
 }
 /** What the next tier hint says when no image could be fetched. */
 export declare const VM_IMAGE_FALLBACK_HINT = "connect and retry, build the image yourself (docs/VM.md), or use --isolation container|host";

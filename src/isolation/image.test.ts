@@ -31,6 +31,7 @@ import {
   checkLatestCommit,
   checkLatestMoves,
   checkSignedManifest,
+  installGuest,
   signGuestManifest,
   verifiedLatest,
 } from '../../scripts/vm-release'
@@ -60,6 +61,7 @@ import {
 import {
   assertCanIsolate,
   describe as describeIsolation,
+  loadHostConfig,
   prepareVm,
   resolveForHost,
   type HostConfig,
@@ -809,9 +811,99 @@ describe('more checks', () => {
     await publish(V2, { edit: (m) => void (m.min_mirab = '99.0.0') })
     const fresh = await configDir()
     expect(await guestImageInfo(at(fresh))).toMatchObject({
+      version: V2,
       compatible: false,
       detail: expect.stringMatching(/needs mirab 99\.0\.0/),
     })
+  })
+
+  test('image_info with an image installed answers offline, from its record: nothing to download', async () => {
+    bucket = new Map()
+    await publish(V1)
+    const dir = await configDir()
+    await ensureVmImage(at(dir))
+    const info = await guestImageInfo(at(dir, { base: offline }))
+    expect(info).toMatchObject({
+      version: V1,
+      compatible: true,
+      installed: V1,
+      current: true,
+      downloadBytes: 0,
+      diskBytes: Object.values(contents).reduce((n, b) => n + b.length, 0),
+    })
+    expect(info.detail).toMatch(/could not check for a newer VM image/)
+  })
+
+  test("install <version> (guest.yml's boot job) leaves a config dir the live VM tests boot: vm on in isolation.json", async () => {
+    bucket = new Map()
+    await publish(V1)
+    const dir = await configDir()
+    expect((await loadHostConfig(dir)).vm).toBeUndefined()
+    expect(
+      await installGuest(dir, V1, {
+        base,
+        platform,
+        publicKey: key.publicPem,
+        bundledVz: null,
+        stampDamaged: null,
+      }),
+    ).toBe('downloaded')
+    const host = await loadHostConfig(dir)
+    expect(host.vm).toMatchObject({
+      kernel: vmImagePaths(dir).kernel,
+      rootfs: vmImagePaths(dir).rootfs,
+    })
+    // An owner's own vm block is kept.
+    const own = await configDir()
+    await writeFile(
+      join(own, 'isolation.json'),
+      JSON.stringify({ vm: { memory: 1024 }, floor: 'vm' }),
+    )
+    await installGuest(own, V1, {
+      base,
+      platform,
+      publicKey: key.publicPem,
+      bundledVz: null,
+      stampDamaged: null,
+    })
+    expect(
+      JSON.parse(await readFile(join(own, 'isolation.json'), 'utf8')),
+    ).toEqual({
+      vm: { memory: 1024 },
+      floor: 'vm',
+    })
+  })
+
+  test('check-latest refuses to move an existing pointer without its manifest and this commit', async () => {
+    const dir = await mkdtemp(join(root, 'cl-'))
+    const pointer = join(dir, 'latest.json')
+    const cli = (...args: string[]) =>
+      spawnSync(
+        process.execPath,
+        [resolve('scripts/vm-release.ts'), 'check-latest', ...args],
+        {
+          encoding: 'utf8',
+        },
+      )
+    // No pointer yet: the first publish needs neither.
+    expect(cli(pointer, V2).status).toBe(0)
+    await writeFile(pointer, latestJson(V1))
+    for (const args of [
+      [pointer, V2],
+      [pointer, V2, '--commit', 'abc123'],
+      [
+        pointer,
+        V2,
+        '--manifest',
+        join(dir, 'missing.json'),
+        '--commit',
+        'abc123',
+      ],
+    ]) {
+      const r = cli(...args)
+      expect(r.status).toBe(1)
+      expect(r.stderr).toMatch(/--manifest .* and --commit <sha> are required/)
+    }
   })
 
   test("the release's floor is the protocol pointer's version, once its signature verifies", async () => {
