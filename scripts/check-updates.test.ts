@@ -652,7 +652,7 @@ describe('version parsing and numeric comparison', () => {
 })
 
 describe('checkUpdates', () => {
-  test('reports up-to-date, uses mirab.addis.gg/inside UA, sends GITHUB_TOKEN only to api.github.com, and caches 304', async () => {
+  test('reports up-to-date, uses github.com/addiscorp/mirab UA, sends GITHUB_TOKEN only to api.github.com, and caches 304', async () => {
     mode = 'up-to-date'
     requests = []
     const inv = makeInventory(baseUrl)
@@ -666,8 +666,16 @@ describe('checkUpdates', () => {
     expect(first.errors).toEqual([])
     expect(first.updates).toEqual([])
     expect(first.upToDate).toEqual(['bun', 'claude', 'codex', 'kimi'])
-    expect(USER_AGENT).toBe('mirab-updater (+https://mirab.addis.gg/inside)')
-    expect(requests.every((r) => r.userAgent === USER_AGENT)).toBe(true)
+    expect(USER_AGENT).toBe(
+      'mirab-updater (+https://github.com/addiscorp/mirab)',
+    )
+    expect(requests.length).toBeGreaterThan(0)
+    expect(
+      requests.every(
+        (r) =>
+          r.userAgent === 'mirab-updater (+https://github.com/addiscorp/mirab)',
+      ),
+    ).toBe(true)
 
     // Claude uses stable channel, not latest.
     expect(requests.some((r) => r.path === '/claude/stable')).toBe(true)

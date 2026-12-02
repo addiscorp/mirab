@@ -15,7 +15,7 @@
 //
 // Reads each component's upstream source with conditional requests
 // (ETag / If-Modified-Since), at most one check request per source per run,
-// identifying itself as `mirab-updater (+https://mirab.addis.gg/inside)`.
+// identifying itself as `mirab-updater (+https://github.com/addiscorp/mirab)`.
 // Never publishes or merges; at most opens or updates ONE PR per lane.
 import { spawnSync } from 'node:child_process'
 import {
@@ -40,7 +40,7 @@ import {
   type UpdateLane,
 } from './guest-components'
 
-export const USER_AGENT = 'mirab-updater (+https://mirab.addis.gg/inside)'
+export const USER_AGENT = 'mirab-updater (+https://github.com/addiscorp/mirab)'
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000
 
 export const httpCacheEntrySchema = z.object({
