@@ -53,6 +53,21 @@ RUN : "${CLAUDE_CODE_VERSION:?CLAUDE_CODE_VERSION build arg required}" \
  && curl -fsSL -o /usr/local/bin/claude "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/linux-${arch}/claude" \
  && echo "$sum  /usr/local/bin/claude" | sha256sum -c - \
  && chmod 755 /usr/local/bin/claude
+# Codex, pinned the same way (#107): Ava's subscription tasks run it on the
+# person's own ChatGPT sign-in, which arrives with the task (secret_files) and
+# goes with the VM. The static musl build; digests are GitHub's per-asset ones.
+ARG CODEX_VERSION
+ARG CODEX_SHA256_X64
+ARG CODEX_SHA256_ARM64
+RUN : "${CODEX_VERSION:?CODEX_VERSION build arg required}" \
+ && triple=$(uname -m)-unknown-linux-musl \
+ && case "$triple" in x86_64-*) sum=$CODEX_SHA256_X64 ;; aarch64-*) sum=$CODEX_SHA256_ARM64 ;; *) echo "no pinned codex for $triple" >&2; exit 1 ;; esac \
+ && : "${sum:?CODEX_SHA256 build arg required for $triple}" \
+ && curl -fsSL -o /tmp/codex.tar.gz "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-${triple}.tar.gz" \
+ && echo "$sum  /tmp/codex.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/codex.tar.gz -C /tmp "codex-${triple}" \
+ && install -m 755 "/tmp/codex-${triple}" /usr/local/bin/codex \
+ && rm -f /tmp/codex.tar.gz "/tmp/codex-${triple}"
 # _apt is apt's own user: downloads run as it, not root.
 RUN printf 'root:x:0:0:root:/root:/bin/sh\nruntime:x:1000:1000:mirab runtime:/workspace:/bin/sh\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n' > /etc/passwd \
  && printf 'root:x:0:\nruntime:x:1000:\nnogroup:x:65534:\n' > /etc/group \

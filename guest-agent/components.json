@@ -149,6 +149,29 @@
           "arm64": "linux-arm64"
         }
       }
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "kind": "program",
+      "version": "0.173.0",
+      "sha256": {
+        "x64": "9f2e6e3cc1979d74c262aab702db9c1140d3c7480594e7bc02955544ccd24619",
+        "arm64": "a85c2cbc13783d191e1828c2474e86099a6d9350dddff42aa5fd88b6d07c39cc"
+      },
+      "license": "Apache-2.0",
+      "releaseUrl": "https://github.com/openai/codex/releases",
+      "repositoryUrl": "https://github.com/openai/codex",
+      "lane": "hourly",
+      "upstream": {
+        "type": "github-release",
+        "repo": "openai/codex",
+        "tagPrefix": "rust-v",
+        "assets": {
+          "x64": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "arm64": "codex-aarch64-unknown-linux-musl.tar.gz"
+        }
+      }
     }
   ]
 }
