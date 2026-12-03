@@ -22,10 +22,11 @@ const save = `    // 6. The leaf is spent, durably, before any signature exists.
     )?;
 `
 const printed = `    println!(
-        "{{\\"lms\\":\\"{}\\",\\"mldsa87\\":\\"{}\\",\\"leaf\\":{}}}",
+        "{{\\"lms\\":\\"{}\\",\\"mldsa87\\":\\"{}\\",\\"leaf\\":{},\\"lms_key\\":\\"{}\\"}}",
         B64.encode(&s.lms),
         B64.encode(&s.mldsa87),
-        s.q
+        s.q,
+        s.lms_key
     );
 `
 const mutations = [
@@ -95,6 +96,15 @@ const mutations = [
       ],
     ],
     'sign_takes_no_argument_at_all',
+  ],
+  [
+    'stdin over the limit is refused',
+    main,
+    [
+      ['        .take(STDIN_LIMIT + 1)', '        .take(STDIN_LIMIT)'],
+      ['    if raw.len() as u64 > STDIN_LIMIT {', '    if false {'],
+    ],
+    'stdin_over_the_limit_is_refused_not_cut_short',
   ],
   [
     'one signer at a time',

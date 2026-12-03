@@ -29,6 +29,8 @@ const present =
   'const missing = targets.filter((t) => !present(dir, refOf(t.entry)))'
 const lms = 'src/isolation/lms.ts'
 const lmsTest = 'src/isolation/lms.test.ts'
+const guestYml = '.github/workflows/guest.yml'
+const ledgerTest = 'scripts/guest-ledger.test.ts'
 /** The one check in image.ts: both signatures, before the manifest is read. */
 const signature =
   'const refused = verifyGuestSignatures(raw, signatures, publicKeys)\n  if (refused)'
@@ -836,6 +838,54 @@ const mutations = [
       ],
     ],
     'the first post-quantum publish',
+  ],
+  [
+    'the ledger is kept per LMS key',
+    guestYml,
+    [
+      ['ledger="$base/released/$LMS_KEY"', 'ledger="$base/released"'],
+      ['"$base/signed-$LMS_KEY.json"', '"$base/signed.json"'],
+    ],
+    'every leaf this key released',
+    ledgerTest,
+  ],
+  [
+    'a lost ledger stops the signer',
+    guestYml,
+    [
+      [
+        '              if [ -z "$signed" ]; then',
+        '              if false; then',
+      ],
+    ],
+    'a lost ledger, stop',
+    ledgerTest,
+  ],
+  [
+    'the record pointer never moves down',
+    guestYml,
+    [['          if [ "$was" -gt "$LEAF" ]; then', '          if false; then']],
+    'never moves to a lower leaf',
+    ledgerTest,
+  ],
+  [
+    'the record retries its uploads',
+    guestYml,
+    [
+      [
+        '            for i in 1 2 3; do\n              aws s3 cp "$@"',
+        '            for i in 1; do\n              aws s3 cp "$@"',
+      ],
+    ],
+    'tried again',
+    ledgerTest,
+  ],
+  [
+    'the record runs whenever a signature exists',
+    guestYml,
+    [["needs.sign.outputs.leaf != ''", "needs.sign.result == 'success'"]],
+    'produced a signature',
+    ledgerTest,
   ],
   [
     'Bun and the tools are layers',

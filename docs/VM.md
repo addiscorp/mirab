@@ -218,10 +218,10 @@ https://mirab-releases.addis.gg/mirab-guest/
   protocol-<N>/latest.json           {"name":"mirab-guest","version":"v2026-12-02-1796225574"}:
                                      the newest image for guest protocol N (what a mirab follows)
   latest.json                        the newest image of all (for people and the site)
-  released/<version>/                every manifest the signer signed, with both signatures,
-                                     recorded before any upload (published or not)
-  signed.json                        {"version","leaf"}: the newest released/ record, where
-                                     the signer reads the last LMS leaf released
+  released/<lms key>/<version>/      every manifest the signer signed, with both signatures,
+                                     recorded before any upload (published or not), per LMS key
+  signed-<lms key>.json              {"version","leaf"}: that key's newest record (only ever a
+                                     higher leaf), where the signer reads the last leaf released
   <version>/manifest.json            name, version, protocol, min_mirab, commit, published_at;
                                      per platform: kernel, rootfs, vz, agent and `layers`
                                      (name, version, requires), each with file, sha256, size,
@@ -333,7 +333,8 @@ release binary; `pq-sign.yml` checks `version` says
 `root /Volumes/pq-signer`) reads another root, from `PQ_SIGN_TEST_ROOT`, and
 lets `keygen` make small trees (`--test-lms-height`).
 
-`sign`'s envelope, on stdin, one line each (base64 as one word):
+`sign`'s envelope, on stdin, one line each (base64 as one word; at most 16
+MiB in all, more is refused, never cut short):
 
 ```
 manifest <base64 of the manifest's exact bytes>                        exactly once
@@ -341,7 +342,8 @@ published <base64 of a released manifest> <base64 of its LMS signature>   once p
 none-published                                                         instead, only for a key that has never signed
 ```
 
-and on stdout one line of JSON: `{"lms":"<base64>","mldsa87":"<base64>","leaf":<q>}`.
+and on stdout one line of JSON:
+`{"lms":"<base64>","mldsa87":"<base64>","leaf":<q>,"lms_key":"<sha256 of lms.pub>"}`.
 
 - `keygen` writes `lms.key`, `lms.pub`, `mldsa87.key`, `mldsa87.pub` into the
   key directory (made 0700; every file 0600) and a new `lms.state` (next leaf
@@ -365,17 +367,27 @@ and on stdout one line of JSON: `{"lms":"<base64>","mldsa87":"<base64>","leaf":<
   signing; a second signer is refused at once. guest.yml also runs one sign
   job at a time across workflows (concurrency group `mirab-signer`, never
   cancelled).
-- **Every released leaf is public.** guest.yml's `record` job writes each
-  signed manifest and both its signatures to `mirab-guest/released/<version>/`
-  and points `mirab-guest/signed.json` (`{"version","leaf"}`) at it, before
-  anything of the version is uploaded and whatever happens after (it runs
-  `always()` once the sign job succeeded; publish waits for it). A signature
-  that never got published, because an upload failed or the run was
-  cancelled, still counts. Only a run cancelled between the sign and record
-  jobs leaves a leaf unrecorded.
-- **Rewind detection.** Before signing, the sign job fetches what is already
-  released: `signed.json`'s record and the protocol's `latest.json`, each
-  manifest with its `.sig.lms`, into the envelope. pq-sign verifies each with
+- **Every released leaf is public, in a ledger per LMS key.** guest.yml's
+  `record` job writes each signed manifest and both its signatures to
+  `mirab-guest/released/<LMS key>/<version>/` (the key's sha256) and points
+  `mirab-guest/signed-<LMS key>.json` (`{"version","leaf"}`) at it, before
+  anything of the version is uploaded and whatever happens after. It runs
+  whenever the sign job produced a signature (`always()` and the job's
+  `leaf` output, not its result: a sign job that failed or was cancelled
+  after signing is recorded too), retries each upload three times, and
+  never moves the pointer to a lower leaf (an older run re-run). Publish
+  waits for it. Keyed by the LMS key, a rotated key starts a ledger of its
+  own and is never blocked by the old one's.
+- What can still leave a leaf unrecorded: a run force-cancelled between the
+  sign and record jobs, the record job failing all three tries (it goes red:
+  "Re-run failed jobs" on that run records it), or GitHub losing a job's
+  outputs. A leaf reused from one of those would also need the signer's
+  state rewound, which the custody below rules out.
+- **Rewind detection.** Before signing, the sign job fetches what this key
+  has already released: `signed-<LMS key>.json`'s record, and the record of
+  the protocol's `latest.json` when this key signed it, each manifest with
+  its `.sig.lms`, into the envelope. The pointer missing while latest has a
+  record under this key is a lost ledger: the job stops. pq-sign verifies each with
   its own LMS key, reads the leaf it used, and refuses unless its state's
   next leaf is past every one: a state restored from a backup, copied or
   edited is caught there. `none-published` is believed only of a key that
@@ -416,8 +428,16 @@ and on stdout one line of JSON: `{"lms":"<base64>","mldsa87":"<base64>","leaf":<
   `/usr/local/libexec/pq-sign sign` with no arguments, as `pq-signer`:
 
   ```
-  <runner user> ALL = (pq-signer) NOPASSWD: /usr/local/libexec/pq-sign sign ""
+  Defaults!/usr/local/libexec/pq-sign env_reset
+  <runner user> ALL = (pq-signer) NOPASSWD: /usr/local/libexec/pq-sign sign
   ```
+
+  With no wildcard, `sign` matches exactly that one argument and nothing
+  after it (sudoers(5); `""` would mean "no arguments" only as the whole
+  argument list, so `sign ""` would match nothing and every signing would
+  fail). `env_reset` must stay on, and no `SETENV`: it keeps the runner's
+  environment, AWS-LC's CPU-feature overrides (`OPENSSL_armcap`) among it,
+  away from pq-sign.
 
   The job runs `sudo -n -u pq-signer /usr/local/libexec/pq-sign sign <
   envelope > sigs.json`. A job that did reach the runner could at most ask
@@ -434,8 +454,9 @@ and on stdout one line of JSON: `{"lms":"<base64>","mldsa87":"<base64>","leaf":<
   builds it on main
   (`https://mirab-releases.addis.gg/pq-sign/v<version>/pq-sign-darwin-arm64`,
   never rewritten). Before a sha256 is pinned, Sami builds the same commit on
-  the signer and the two sha256s must match; a difference is explained
-  first (the CI host's toolchain is not pinned).
+  the signer with the same command (rustup's cargo; `tools/pq-sign/
+  rust-toolchain.toml` pins the toolchain, and the paths are remapped) and
+  the two sha256s must match; a difference is explained first.
 - SP 800-208 §8.1 expects LMS keys to be generated and used inside a FIPS
   140 level 3 hardware module; a dedicated machine is not that, and is the
   gap if we ever need validation.

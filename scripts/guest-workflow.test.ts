@@ -101,7 +101,7 @@ describe('guest.yml publishes mirab-guest', () => {
     // What is already released is read before signing: rewind detection,
     // from the records (released/<version>/) and the protocol's latest.
     expect(envelope).toBeGreaterThan(pin)
-    expect(steps[envelope]!.run).toContain('at="released/$v"')
+    expect(steps[envelope]!.run).toContain('ledger="$base/released/$LMS_KEY"')
     expect(steps[envelope]!.run).toContain("printf 'published %s %s\\n'")
     expect(run).toBeGreaterThan(envelope)
     // Exactly the sudoers command, no arguments; stdin in, stdout out.
@@ -115,6 +115,7 @@ describe('guest.yml publishes mirab-guest', () => {
       lms: '${{ steps.sign.outputs.lms }}',
       mldsa87: '${{ steps.sign.outputs.mldsa87 }}',
       leaf: '${{ steps.sign.outputs.leaf }}',
+      lms_key: '${{ steps.sign.outputs.lms_key }}',
     })
     // No other job runs pq-sign or reaches the signer.
     for (const [name, job] of Object.entries(wf.jobs))
@@ -130,11 +131,11 @@ describe('guest.yml publishes mirab-guest', () => {
     // always(): a failure or cancellation elsewhere doesn't skip it, as long
     // as a signature was made.
     expect(record.if).toContain('always()')
-    expect(record.if).toContain("needs.sign.result == 'success'")
+    expect(record.if).toContain("needs.sign.outputs.leaf != ''")
     expect(record.if).toContain("github.ref == 'refs/heads/main'")
     const run = text(record.steps)
-    expect(run).toContain('mirab-guest/released/${V}')
-    expect(run).toContain('mirab-guest/signed.json')
+    expect(run).toContain('mirab-guest/released/${LMS_KEY}/${V}')
+    expect(run).toContain('mirab-guest/signed-${LMS_KEY}.json')
     expect(run).toContain('needs.sign.outputs.lms')
     expect(run).toContain('needs.sign.outputs.mldsa87')
     // Publishing waits for the record; it no longer writes signed.json.

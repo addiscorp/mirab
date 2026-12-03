@@ -2,7 +2,8 @@
 // and every refusal that keeps an LMS leaf from being used twice. A test
 // build (`--features test-root`) reads its root from PQ_SIGN_TEST_ROOT and
 // allows small trees (H5, 32 leaves); the code paths are the H20 ones.
-#![cfg(feature = "test-root")]
+#[cfg(not(feature = "test-root"))]
+compile_error!("tools/pq-sign's CLI tests need a test build: cargo test --features test-root");
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use std::fs::{self, File, OpenOptions};
@@ -122,6 +123,10 @@ impl Signer {
             mldsa87: field(&json, "mldsa87").to_string(),
             leaf: field(&json, "leaf").parse().unwrap(),
         };
+        let lms_key = field(&json, "lms_key");
+        assert_eq!(lms_key.len(), 64, "{json}");
+        let lms_pub = fs::read(self.keys().join("lms.pub")).unwrap();
+        assert_eq!(lms_key, sha256_hex(&lms_pub));
         let r = Released {
             manifest: manifest.to_vec(),
             lms: sigs.lms.clone(),
@@ -165,6 +170,15 @@ impl Drop for Signer {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    use aws_lc_rs::digest::{SHA256, digest};
+    digest(&SHA256, b)
+        .as_ref()
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
 }
 
 fn stderr(o: &Output) -> String {
@@ -478,4 +492,40 @@ fn a_private_key_others_can_read_is_refused() {
         stderr(&out)
     );
     assert_eq!(s.next(), 0, "no leaf is spent on a refusal");
+}
+
+#[test]
+fn stdin_over_the_limit_is_refused_not_cut_short() {
+    let s = Signer::new();
+    // Laid out so that cut at 16 MiB it is still a valid envelope, for the
+    // first 300 bytes of the manifest: signed as it was, that is the bug.
+    let manifest = vec![b'x'; 600];
+    let b64 = B64.encode(&manifest);
+    let head = "none-published\n";
+    let pad = "\n".repeat((16 << 20) - head.len() - "manifest ".len() - 400);
+    let env = format!("{head}{pad}manifest {b64}\n");
+    assert!(env.len() > 16 << 20);
+    let mut child = s
+        .command(&["sign"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It may stop reading before all of it is written.
+    let _ = child.stdin.take().unwrap().write_all(env.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("over 16777216 bytes"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stdout(&out).is_empty());
+    assert_eq!(s.next(), 0, "no leaf is spent on a refusal");
+    // Exactly at the limit is fine.
+    let envelope = Signer::envelope(b"{\"v\":1}\n", None);
+    let pad = "\n".repeat((16 << 20) - envelope.len());
+    let out = s.sign_raw(&format!("{pad}{envelope}"), &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
 }

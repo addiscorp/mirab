@@ -11,7 +11,8 @@
 //
 // The paths are constants: keys in /Volumes/pq-signer/keys, the LMS state at
 // /Volumes/pq-signer/state/lms.state. `sign` takes no argument at all, so a
-// sudoers rule for exactly `pq-sign sign ""` lets the runner ask for a
+// sudoers rule for exactly `/usr/local/libexec/pq-sign sign` (that word and
+// nothing after it; sudo's env_reset left on) lets the runner ask for a
 // signature and nothing else: it can't name another key or state. Only a
 // test build (`--features test-root`) reads another root, from
 // PQ_SIGN_TEST_ROOT; the release binary has no way to.
@@ -20,8 +21,9 @@
 //   manifest <base64 of the manifest's exact bytes>                 once
 //   published <base64 of a manifest> <base64 of its LMS signature>  any number
 //   none-published                                                  instead of published
-// and writes on stdout one JSON object:
-//   {"lms":"<base64>","mldsa87":"<base64>","leaf":<q>}
+// (at most 16 MiB in all: more is refused, never cut short) and writes on
+// stdout one JSON object:
+//   {"lms":"<base64>","mldsa87":"<base64>","leaf":<q>,"lms_key":"<sha256 of lms.pub>"}
 // docs/VM.md "Signing mirab-guest" has the formats and the custody model.
 mod lms;
 mod state;
@@ -64,6 +66,10 @@ const SIG_MLDSA: &str = "sig.mldsa87";
 const MLDSA_SEED_LEN: usize = 32;
 const MLDSA_PUB_LEN: usize = 2592;
 const MLDSA_SIG_LEN: usize = 4627;
+
+/// The most `sign` reads on stdin: a manifest is ~10 KB, each released
+/// record ~15 KB as base64.
+const STDIN_LIMIT: u64 = 16 << 20;
 
 /// Say so when this few leaves are left.
 const LOW_WATER: u64 = 10_000;
@@ -329,6 +335,8 @@ enum Published {
 }
 
 struct Signed {
+    /// sha256 of lms.pub: what the release ledger is kept under.
+    lms_key: String,
     lms: Vec<u8>,
     mldsa87: Vec<u8>,
     q: u64,
@@ -425,6 +433,7 @@ fn sign_core(a: &Args, message: &[u8], published: &Published) -> Result<Signed, 
         eprintln!("pq-sign: warning: only {left} LMS signatures left; plan a key rotation");
     }
     Ok(Signed {
+        lms_key: fp,
         lms: lms_sig,
         mldsa87: ml_sig,
         q,
@@ -437,11 +446,19 @@ fn sign_core(a: &Args, message: &[u8], published: &Published) -> Result<Signed, 
 /// `sudo -u pq-signer` and shares no file with it.
 fn sign(a: &Args) -> Result<(), String> {
     use std::io::Read;
-    let mut input = String::new();
+    // Read one byte past the limit, so more than it is refused, never cut
+    // short (a cut manifest would be signed as it is).
+    let mut raw = Vec::new();
     std::io::stdin()
-        .take(16 << 20)
-        .read_to_string(&mut input)
+        .take(STDIN_LIMIT + 1)
+        .read_to_end(&mut raw)
         .map_err(|e| format!("stdin: {e}"))?;
+    if raw.len() as u64 > STDIN_LIMIT {
+        return Err(format!(
+            "sign: stdin is over {STDIN_LIMIT} bytes; refusing rather than signing part of it"
+        ));
+    }
+    let input = String::from_utf8(raw).map_err(|_| "sign: stdin is not UTF-8".to_string())?;
     let b64 = |what: &str, t: &str| {
         B64.decode(t)
             .map_err(|_| format!("sign: {what} is not base64"))
@@ -478,10 +495,11 @@ fn sign(a: &Args) -> Result<(), String> {
     let s = sign_core(a, &message, &published)?;
     // Base64 and a number: nothing to escape.
     println!(
-        "{{\"lms\":\"{}\",\"mldsa87\":\"{}\",\"leaf\":{}}}",
+        "{{\"lms\":\"{}\",\"mldsa87\":\"{}\",\"leaf\":{},\"lms_key\":\"{}\"}}",
         B64.encode(&s.lms),
         B64.encode(&s.mldsa87),
-        s.q
+        s.q,
+        s.lms_key
     );
     eprintln!(
         "pq-sign: signed a manifest (sha256 {}): LMS leaf {}, {} left; ML-DSA-87",

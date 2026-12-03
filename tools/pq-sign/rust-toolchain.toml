@@ -1,0 +1,8 @@
+# One toolchain for pq-sign, so the release build in CI (pq-sign.yml) and
+# Sami's build on the signer can come out byte for byte the same before its
+# sha256 is pinned (tools/pq-sign/release.json). Build with rustup's cargo.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["aarch64-apple-darwin"]

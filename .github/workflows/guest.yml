@@ -34,11 +34,11 @@
 #   protocol-<N>/latest.json          the newest image for guest protocol N: what a
 #                                     mirab speaking N follows; a bump leaves it in place
 #   latest.json                       the newest image of all (for people and the site)
-#   released/<version>/               every manifest the signer signed, with both
+#   released/<lms key>/<version>/     every manifest the signer signed, with both
 #                                     signatures, recorded before any upload (published
-#                                     or not): each LMS leaf released
-#   signed.json                       {"version","leaf"}: the newest released/ record, what
-#                                     the signer reads the last released leaf from
+#                                     or not): each LMS leaf released, per LMS key (sha256)
+#   signed-<lms key>.json             {"version","leaf"}: that key's newest record (only
+#                                     ever a higher leaf), where the signer reads from
 # <version> is v<YYYY-MM-DD in MST>-<unix epoch seconds>, taken when publish
 # starts. Versions are immutable and stay. A pointer moves only after the
 # boot job installed the version by name and ran the live VM tests on it,
@@ -56,12 +56,14 @@
 # workflow on refs/heads/main; environment guest-release). Its runner user
 # does not own the keys: it runs `sudo -n -u pq-signer
 # /usr/local/libexec/pq-sign sign`, the one command a sudoers rule allows
-# (no arguments: pq-sign's key and state paths are built in), with the
+# (that word and no other argument, env_reset on: pq-sign's key and state
+# paths are built in), with the
 # manifest and every leaf already released on stdin and the signatures on
 # stdout. The installed pq-sign must be the one tools/pq-sign/release.json
 # pins by sha256. pq-sign refuses unless its state is past every released
-# leaf. The `record` job then makes the leaf public (released/<version>/ and
-# signed.json) before anything else is uploaded, whatever happens after;
+# leaf. The `record` job then makes the leaf public (released/<key>/<version>/
+# and signed-<key>.json) before anything else is uploaded, whatever happens
+# after;
 # the publish job checks both signatures with the keys in mirab's source
 # before anything of the version is uploaded. One signer at a time, across
 # workflows (concurrency group mirab-signer), never cancelled. Docs:
@@ -269,6 +271,7 @@ jobs:
       protocol: ${{ steps.layout.outputs.protocol }}
       manifest: ${{ steps.layout.outputs.manifest }}
       manifest_sha256: ${{ steps.layout.outputs.manifest_sha256 }}
+      lms_key: ${{ steps.layout.outputs.lms_key }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
@@ -324,6 +327,9 @@ jobs:
           echo "protocol=$(python3 -c "import json; print(json.load(open('$out/manifest.json'))['protocol'])")" >> "$GITHUB_OUTPUT"
           echo "manifest=$(base64 -w0 "$out/manifest.json")" >> "$GITHUB_OUTPUT"
           echo "manifest_sha256=$(sha256sum "$out/manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          # The LMS key mirab holds (its sha256): the release ledger is kept
+          # under it, so a rotated key starts a ledger of its own.
+          echo "lms_key=$("$BUN" -e "import { GUEST_PUBLIC_KEYS, guestKeyFingerprints } from './src/isolation/guest-image'; console.log(guestKeyFingerprints(GUEST_PUBLIC_KEYS).lms)")" >> "$GITHUB_OUTPUT"
       - name: Stage the version on R2
         env:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
@@ -335,8 +341,9 @@ jobs:
   sign:
     # On our signing machine only. The runner's user is not the key owner:
     # it can ask for a signature through one sudoers rule, for exactly
-    # `/usr/local/libexec/pq-sign sign ""` as user pq-signer (no arguments,
-    # so no other key or state can be named), and can't read
+    # `/usr/local/libexec/pq-sign sign` as user pq-signer (that word and no
+    # other argument, env_reset on, so no other key or state can be named
+    # and no environment reaches it), and can't read
     # /Volumes/pq-signer. pq-sign takes everything on stdin and prints the
     # signatures on stdout: no file is shared between the two users. The
     # manifest's bytes come from the manifest job's outputs; the signatures
@@ -358,6 +365,7 @@ jobs:
       lms: ${{ steps.sign.outputs.lms }}
       mldsa87: ${{ steps.sign.outputs.mldsa87 }}
       leaf: ${{ steps.sign.outputs.leaf }}
+      lms_key: ${{ steps.sign.outputs.lms_key }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -386,38 +394,58 @@ jobs:
           printf '%s' "$MANIFEST" | base64 -d > "$RUNNER_TEMP/sign/manifest.json"
           got="$(shasum -a 256 "$RUNNER_TEMP/sign/manifest.json" | cut -d' ' -f1)"
           [ "$got" = "$WANT" ] || { echo "::error::the manifest is $got, not the $WANT the manifest job wrote"; exit 1; }
-      # Rewind detection: every leaf already released, as pq-sign's input.
-      # signed.json names the newest record of a released leaf
-      # (released/<version>/, written by the record job before any upload,
-      # even when publishing then fails); this protocol's latest names the
-      # newest booted image. pq-sign verifies each with its LMS key and
-      # refuses unless its state is past every one. A pointer that isn't
-      # there is skipped; with none, the envelope says none-published, which
-      # pq-sign refuses once its key has signed anything. Any other failure
-      # stops here.
+      # Rewind detection: every leaf already released by this LMS key, as
+      # pq-sign's input. The ledger is kept per key (its sha256, from the
+      # keys in mirab's source): signed-<key>.json names the newest record
+      # (released/<key>/<version>/, written by the record job before any
+      # upload), and this protocol's latest names the newest booted image,
+      # whose record is there too when this key signed it. pq-sign verifies
+      # each and refuses unless its state is past every one. A key with no
+      # ledger yet gets none-published, which pq-sign refuses once the key
+      # has signed. The ledger's pointer missing while latest has a record
+      # under this key means the ledger was lost: stop. Any other failure
+      # stops too.
       - name: The envelope for pq-sign (the manifest, and what is already released)
         env:
           PROTOCOL: ${{ needs.manifest.outputs.protocol }}
+          LMS_KEY: ${{ needs.manifest.outputs.lms_key }}
         run: |
           set -euo pipefail
           base=https://mirab-releases.addis.gg/mirab-guest
+          ledger="$base/released/$LMS_KEY"
           env="$RUNNER_TEMP/sign/envelope"
           printf 'manifest %s\n' "$(base64 < "$RUNNER_TEMP/sign/manifest.json" | tr -d '\n')" > "$env"
-          n=0
-          for pointer in signed.json "protocol-${PROTOCOL}/latest.json"; do
-            dir="$RUNNER_TEMP/published/${pointer%%/*}"
-            mkdir -p "$dir"
-            code="$(curl -sS -o "$dir/pointer.json" -w '%{http_code}' "$base/$pointer?signer=${GITHUB_RUN_ID}")"
-            if [ "$code" = 404 ]; then echo "$pointer: none yet"; continue; fi
-            [ "$code" = 200 ] || { echo "::error::$base/$pointer: HTTP $code"; exit 1; }
-            v="$(plutil -extract version raw -o - "$dir/pointer.json")"
-            if [ "$pointer" = signed.json ]; then at="released/$v"; else at="$v"; fi
-            curl -fsSL "$base/$at/manifest.json" -o "$dir/manifest.json"
-            curl -fsSL "$base/$at/manifest.json.sig.lms" -o "$dir/manifest.json.sig.lms"
-            printf 'published %s %s\n' "$(base64 < "$dir/manifest.json" | tr -d '\n')" "$(tr -d '\n' < "$dir/manifest.json.sig.lms")" >> "$env"
-            echo "$pointer: $v"
-            n=$((n + 1))
-          done
+          # get <url> <file>: 0 = 200, 1 = 404, anything else stops.
+          get() {
+            code="$(curl -sS -o "$2" -w '%{http_code}' "$1?signer=${GITHUB_RUN_ID}")"
+            if [ "$code" = 200 ]; then return 0; fi
+            if [ "$code" = 404 ]; then rm -f "$2"; return 1; fi
+            echo "::error::$1: HTTP $code"; exit 1
+          }
+          # add <version>: that version's record, as a published line.
+          add() {
+            d="$RUNNER_TEMP/published/$1"; mkdir -p "$d"
+            get "$ledger/$1/manifest.json" "$d/manifest.json" || return 1
+            get "$ledger/$1/manifest.json.sig.lms" "$d/manifest.json.sig.lms" || { echo "::error::$ledger/$1/ has no LMS signature"; exit 1; }
+            printf 'published %s %s\n' "$(base64 < "$d/manifest.json" | tr -d '\n')" "$(tr -d '\n' < "$d/manifest.json.sig.lms")" >> "$env"
+          }
+          mkdir -p "$RUNNER_TEMP/published"
+          n=0 signed=""
+          if get "$base/signed-$LMS_KEY.json" "$RUNNER_TEMP/published/signed.json"; then
+            signed="$(plutil -extract version raw -o - "$RUNNER_TEMP/published/signed.json")"
+            add "$signed" || { echo "::error::signed-$LMS_KEY.json names $signed, which has no record"; exit 1; }
+            echo "signed-$LMS_KEY.json: $signed"; n=$((n + 1))
+          fi
+          if get "$base/protocol-${PROTOCOL}/latest.json" "$RUNNER_TEMP/published/latest.json"; then
+            latest="$(plutil -extract version raw -o - "$RUNNER_TEMP/published/latest.json")"
+            if [ "$latest" != "$signed" ] && add "$latest"; then
+              if [ -z "$signed" ]; then
+                echo "::error::protocol-${PROTOCOL}/latest.json ($latest) was signed by this key, but signed-$LMS_KEY.json is missing: the release ledger was lost. Not signing."
+                exit 1
+              fi
+              echo "protocol-${PROTOCOL}/latest.json: $latest"; n=$((n + 1))
+            fi
+          fi
           if [ "$n" = 0 ]; then echo none-published >> "$env"; fi
       - name: Sign, as pq-signer
         id: sign
@@ -428,20 +456,23 @@ jobs:
           echo "lms=$(plutil -extract lms raw -o - "$sigs")" >> "$GITHUB_OUTPUT"
           echo "mldsa87=$(plutil -extract mldsa87 raw -o - "$sigs")" >> "$GITHUB_OUTPUT"
           echo "leaf=$(plutil -extract leaf raw -o - "$sigs")" >> "$GITHUB_OUTPUT"
+          echo "lms_key=$(plutil -extract lms_key raw -o - "$sigs")" >> "$GITHUB_OUTPUT"
           echo "signed with LMS leaf $(plutil -extract leaf raw -o - "$sigs")"
 
   record:
     # Every leaf the signer releases is made public before anything else is
     # uploaded, and whatever happens after: the manifest and both signatures
-    # at mirab-guest/released/<version>/, and signed.json naming it. The next
-    # sign job reads it, so a signature that never got published (an upload
-    # that failed, a run cancelled after signing) still counts for rewind
-    # detection. It runs whenever the sign job succeeded (always()), and the
-    # publish job waits for it. The signatures are not checked here: a leaf
-    # is recorded even if publishing would then refuse it.
+    # at mirab-guest/released/<LMS key>/<version>/, and signed-<LMS key>.json
+    # naming it (the ledger is per key, so a rotated key starts its own). It
+    # runs whenever the sign job produced a signature, even if that job then
+    # failed or the run was cancelled (always(), and the leaf output, not the
+    # job's result), and the publish job waits for it. Uploads are retried.
+    # signed-<key>.json never moves to a lower leaf (an old run re-run). The
+    # signatures are not checked here: a leaf is recorded even if publishing
+    # would then refuse it.
     name: Record the released LMS leaf (before any upload)
     needs: [manifest, sign]
-    if: ${{ always() && needs.sign.result == 'success' && github.ref == 'refs/heads/main' }}
+    if: ${{ always() && needs.sign.outputs.leaf != '' && github.ref == 'refs/heads/main' }}
     runs-on: host-linux-x64
     environment: release
     steps:
@@ -457,29 +488,59 @@ jobs:
           SIG_LMS: ${{ needs.sign.outputs.lms }}
           SIG_MLDSA87: ${{ needs.sign.outputs.mldsa87 }}
           LEAF: ${{ needs.sign.outputs.leaf }}
+          LMS_KEY: ${{ needs.sign.outputs.lms_key }}
         run: |
           set -euo pipefail
+          case "$LMS_KEY" in *[!0-9a-f]*|'') echo "::error::no LMS key from the signer"; exit 1 ;; esac
+          case "$LEAF" in *[!0-9]*|'') echo "::error::no leaf from the signer"; exit 1 ;; esac
+          [ "${#LMS_KEY}" = 64 ]
+          # Three tries, with a pause: an R2 hiccup must not lose a leaf.
+          put() {
+            for i in 1 2 3; do
+              aws s3 cp "$@" --endpoint-url="${R2_ENDPOINT}" && return 0
+              echo "upload failed (try $i of 3)"; sleep $((i * 15))
+            done
+            return 1
+          }
           mkdir -p record
           printf '%s' "$MANIFEST" | base64 -d > record/manifest.json
           [ "$(sha256sum record/manifest.json | cut -d' ' -f1)" = "$WANT" ]
           printf '%s\n' "$SIG_LMS" > record/manifest.json.sig.lms
           printf '%s\n' "$SIG_MLDSA87" > record/manifest.json.sig.mldsa87
-          dest="s3://${R2_BUCKET_RELEASES}/mirab-guest/released/${V}"
+          dest="s3://${R2_BUCKET_RELEASES}/mirab-guest/released/${LMS_KEY}/${V}"
           for f in manifest.json manifest.json.sig.lms manifest.json.sig.mldsa87; do
-            aws s3 cp "record/$f" "$dest/$f" --endpoint-url="${R2_ENDPOINT}" \
-              --cache-control "public, max-age=31536000, immutable"
+            put "record/$f" "$dest/$f" --cache-control "public, max-age=31536000, immutable"
           done
-          printf '{"name":"mirab-guest","version":"%s","leaf":%s}\n' "$V" "$LEAF" > signed.json
-          aws s3 cp signed.json "s3://${R2_BUCKET_RELEASES}/mirab-guest/signed.json" --endpoint-url="${R2_ENDPOINT}" \
-            --content-type "application/json; charset=utf-8" --cache-control "no-cache"
+          # The pointer moves only up: a re-run of an older run's record
+          # leaves a newer leaf where it is (its released/ record is written
+          # either way).
+          pointer="mirab-guest/signed-${LMS_KEY}.json"
+          was=-1
+          for i in 1 2 3; do
+            if aws s3 cp "s3://${R2_BUCKET_RELEASES}/${pointer}" current.json --endpoint-url="${R2_ENDPOINT}" 2> current.err; then
+              was="$(python3 -c "import json; print(int(json.load(open('current.json'))['leaf']))")"; break
+            elif grep -qE '\(404\)|NoSuchKey|does not exist' current.err; then
+              break
+            fi
+            cat current.err >&2
+            [ "$i" = 3 ] && exit 1
+            sleep $((i * 15))
+          done
           base="https://mirab-releases.addis.gg/mirab-guest"
+          if [ "$was" -gt "$LEAF" ]; then
+            echo "::warning::signed-${LMS_KEY}.json is at leaf $was, above this leaf $LEAF: left where it is (released/ has this one)"
+          else
+            printf '{"name":"mirab-guest","version":"%s","leaf":%s}\n' "$V" "$LEAF" > signed.json
+            put signed.json "s3://${R2_BUCKET_RELEASES}/${pointer}" \
+              --content-type "application/json; charset=utf-8" --cache-control "no-cache"
+            curl -fsSL "$base/signed-${LMS_KEY}.json?v=${V}" -o served-signed.json
+            cmp served-signed.json signed.json
+          fi
           for f in manifest.json manifest.json.sig.lms manifest.json.sig.mldsa87; do
-            curl -fsSL "$base/released/${V}/$f" -o "served-$f"
+            curl -fsSL "$base/released/${LMS_KEY}/${V}/$f" -o "served-$f"
             cmp "served-$f" "record/$f"
           done
-          curl -fsSL "$base/signed.json?v=${V}" -o served-signed.json
-          cmp served-signed.json signed.json
-          echo "LMS leaf ${LEAF} recorded: $base/released/${V}/"
+          echo "LMS leaf ${LEAF} recorded: $base/released/${LMS_KEY}/${V}/"
 
   publish:
     name: Publish mirab-guest (the version, not latest)
