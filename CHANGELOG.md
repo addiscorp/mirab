@@ -135,9 +135,18 @@ opens the next section.
   of that name exists on the base's PATH, and its settings only as
   `/etc/<layer name>` (`guest-agent/layers.sh`). The Firecracker work drive
   is found by its label, `mirab-work`.
-- **`mirab runner serve` reads the installed guest image's kernel and tool
-  layers for each VM** (`refreshVm`), not once at its
-  start.
+- **`mirab runner serve` reads the installed guest image for each job**
+  (`refreshVm`), not once at its start: its kernel and tool layers for the
+  VM, and its base rootfs for the runner image (`ServeDeps.image` now gets
+  that `VmConfig` as a third argument). Before, after two updates that
+  changed the base, the next job failed with ENOENT on the base serve had
+  first read.
+- **A `vm` block is always one version of the image.** The kernel, rootfs
+  and tool layers `isolation.json` resolves to come from one read of the
+  record, so an install landing mid-start can't give a VM a rootfs with no
+  layers. A `vm.rootfs` that names a file of mirab's image store which the
+  installed image no longer names is refused ("…tool layers are unknown")
+  unless `vm.layers` is set.
 - **The base rootfs is installed sparse**: its 3 GiB image takes the 430 MB
   it holds on disk, not 3 GiB (same bytes; `ensureVmImage`).
 - **A `task` fetches its program's layer when this machine doesn't have it

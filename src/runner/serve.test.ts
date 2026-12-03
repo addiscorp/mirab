@@ -198,6 +198,8 @@ describe('serveRunners with a fake forge', () => {
     const { forge, events } = fakeForge({})
     const fake = fakeVm(events, ['job', 'job'])
     const booted: (string | undefined)[] = []
+    // What each job's runner image is asked for with (its base and tools).
+    const imaged: (string | undefined)[] = []
     const ctl = new AbortController()
     const watcher = setInterval(() => {
       if (events.filter((x) => x.startsWith('close')).length >= 2) ctl.abort()
@@ -223,7 +225,10 @@ describe('serveRunners with a fake forge', () => {
             return fake.start(vm, dir, log)
           },
           recipe: async () => recipe,
-          image: async () => image,
+          image: async (_def, _recipe, vm) => {
+            imaged.push(vm.layers?.map((l) => l.path).join(','))
+            return image
+          },
           sleep: async () => void (await new Promise((r) => setTimeout(r, 0))),
           minuteMs: 5,
         },
@@ -232,6 +237,12 @@ describe('serveRunners with a fake forge', () => {
       clearInterval(watcher)
       await rm(configDir, { recursive: true, force: true })
     }
+    // The runner image, too, is asked for with the image installed now
+    // (the first job's before the update, the second's after).
+    expect(imaged.slice(0, 2)).toEqual([
+      join(vmDir, 'layers', 'one.sqfs'),
+      join(vmDir, 'layers', 'two.sqfs'),
+    ])
     expect(booted.slice(0, 2)).toEqual([
       join(vmDir, 'layers', 'one.sqfs'),
       join(vmDir, 'layers', 'two.sqfs'),

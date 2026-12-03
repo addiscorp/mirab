@@ -69,7 +69,13 @@ export interface ServeDeps {
     vmDir: string,
     log: (line: string) => void,
   ) => Promise<Isolation>
-  image: (def: RunnerDefinition, recipe: RunnerRecipe) => Promise<RunnerImage>
+  /** `vm`: the guest image as installed now (its base is what the runner
+   *  image is built from and keyed by), read for this job. */
+  image: (
+    def: RunnerDefinition,
+    recipe: RunnerRecipe,
+    vm: VmConfig,
+  ) => Promise<RunnerImage>
   recipe: (def: RunnerDefinition) => Promise<RunnerRecipe>
   sleep: (ms: number, signal: AbortSignal) => Promise<void>
   now: () => Date
@@ -246,8 +252,8 @@ export async function serveRunners(
   const deps: ServeDeps = {
     startVm: startRunnerVm,
     recipe: (def) => runnerRecipe(def),
-    image: (_def, recipe) =>
-      runnerImage({ configDir: o.configDir, vm: o.vm, recipe, log }),
+    image: (_def, recipe, vm) =>
+      runnerImage({ configDir: o.configDir, vm, recipe, log }),
     sleep,
     now: () => new Date(),
     minuteMs: 60_000,
@@ -415,7 +421,10 @@ async function serveOne(def: RunnerDefinition, ctx: ServeContext) {
         recipeAt = deps.now().getTime()
       }
       phase('image')
-      const image = await deps.image(def, recipe)
+      // The installed guest image as it is for this job, not as it was when
+      // serve started: after two updates that changed the base, the rootfs
+      // serve first read is gone, and the runner image is the new base's.
+      const image = await deps.image(def, recipe, refreshVm(o.configDir, o.vm))
       state.image = image.meta.key
       if (signal.aborted) break
       if (def.pool.warm === 0) {

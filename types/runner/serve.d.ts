@@ -26,7 +26,9 @@ export interface RunnerState {
 /** Things serveRunners does to the world; tests pass their own. */
 export interface ServeDeps {
     startVm: (vm: VmConfig, vmDir: string, log: (line: string) => void) => Promise<Isolation>;
-    image: (def: RunnerDefinition, recipe: RunnerRecipe) => Promise<RunnerImage>;
+    /** `vm`: the guest image as installed now (its base is what the runner
+     *  image is built from and keyed by), read for this job. */
+    image: (def: RunnerDefinition, recipe: RunnerRecipe, vm: VmConfig) => Promise<RunnerImage>;
     recipe: (def: RunnerDefinition) => Promise<RunnerRecipe>;
     sleep: (ms: number, signal: AbortSignal) => Promise<void>;
     now: () => Date;
