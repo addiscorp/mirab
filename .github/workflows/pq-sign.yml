@@ -60,13 +60,16 @@ jobs:
       # mirab-guest"), paths mapped so the two builds can match: the checkout
       # as /src, Cargo's home as /cargo, the target dir inside the checkout.
       - name: Test and build
+        # In tools/pq-sign, so its rust-toolchain.toml picks the toolchain.
+        working-directory: tools/pq-sign
         run: |
           set -euo pipefail
-          cargo test --locked --release --features test-root --manifest-path tools/pq-sign/Cargo.toml
-          export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME/.cargo=/cargo"
-          export CFLAGS="-ffile-prefix-map=$PWD=/src -ffile-prefix-map=$HOME/.cargo=/cargo"
-          cargo build --locked --release --target aarch64-apple-darwin --manifest-path tools/pq-sign/Cargo.toml
           rustc --version
+          cargo test --locked --release --features test-root
+          root="$(cd ../.. && pwd)"
+          export RUSTFLAGS="--remap-path-prefix=$root=/src --remap-path-prefix=$HOME/.cargo=/cargo"
+          export CFLAGS="-ffile-prefix-map=$root=/src -ffile-prefix-map=$HOME/.cargo=/cargo"
+          cargo build --locked --release --target aarch64-apple-darwin
       # Self-contained: AWS-LC is linked in; it needs nothing but macOS.
       - name: One file, linked only against the system
         id: out
