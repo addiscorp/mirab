@@ -66,7 +66,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release --features test-root
-          ./build-release.sh
+          ./build-release.sh | tee "$RUNNER_TEMP/build.txt"
+          # The toolchain, SDK, clang and ld it used: what Sami's build on
+          # the signer must match for the same sha256.
+          { echo '### pq-sign build'; echo '```'; tail -6 "$RUNNER_TEMP/build.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       # Self-contained: AWS-LC is linked in; it needs nothing but macOS.
       - name: One file, linked only against the system
         id: out

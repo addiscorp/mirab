@@ -32,6 +32,8 @@ const step = (job: string, name: string) =>
   wf.jobs[job]!.steps.find((s) => s.name === name)!.run!
 
 const KEY = 'a'.repeat(64)
+/** A mirab-guest version, the n-th. */
+const ver = (n: number) => `v2026-12-03-${1796200000 + n}`
 const OLD = 'b'.repeat(64)
 
 let tmp: string
@@ -181,24 +183,24 @@ describe("the sign job's envelope: every leaf this key released", () => {
 
   test("the key's ledger and latest's record go in", () => {
     const w = world()
-    w.record(KEY, 'v5', 5)
-    w.record(KEY, 'v4', 4)
-    w.pointer(`signed-${KEY}.json`, 'v5', 5)
-    w.pointer('protocol-4/latest.json', 'v4')
+    w.record(KEY, ver(5), 5)
+    w.record(KEY, ver(4), 4)
+    w.pointer(`signed-${KEY}.json`, ver(5), 5)
+    w.pointer('protocol-4/latest.json', ver(4))
     const r = go(w)
     expect(r.status).toBe(0)
     expect(published(r.envelope)).toEqual([
-      manifestB64('v5'),
-      manifestB64('v4'),
+      manifestB64(ver(5)),
+      manifestB64(ver(4)),
     ])
     expect(r.envelope).not.toContain('none-published')
   })
 
   test("a rotated key isn't blocked by the old key's ledger, or by latest from the old key", () => {
     const w = world()
-    w.record(OLD, 'v9', 9)
-    w.pointer(`signed-${OLD}.json`, 'v9', 9)
-    w.pointer('protocol-4/latest.json', 'v9')
+    w.record(OLD, ver(9), 9)
+    w.pointer(`signed-${OLD}.json`, ver(9), 9)
+    w.pointer('protocol-4/latest.json', ver(9))
     const r = go(w)
     expect(r.status).toBe(0)
     expect(published(r.envelope)).toEqual([])
@@ -207,16 +209,56 @@ describe("the sign job's envelope: every leaf this key released", () => {
 
   test("the ledger's pointer gone while latest has a record under this key: a lost ledger, stop", () => {
     const w = world()
-    w.record(KEY, 'v4', 4)
-    w.pointer('protocol-4/latest.json', 'v4')
+    w.record(KEY, ver(4), 4)
+    w.pointer('protocol-4/latest.json', ver(4))
     const r = go(w)
     expect(r.status).not.toBe(0)
     expect(r.out).toContain('the release ledger was lost')
   })
 
+  test('a key that is not 64 hex stops before any request', () => {
+    for (const key of [
+      '',
+      'A'.repeat(64),
+      'a'.repeat(63),
+      `${'a'.repeat(63)}/`,
+      '../x',
+    ]) {
+      const w = world()
+      writeFileSync(join(w.dir, 'puts'), '0')
+      mkdirSync(join(w.dir, 'runner', 'sign'), { recursive: true })
+      writeFileSync(join(w.dir, 'runner', 'sign', 'manifest.json'), '{}\n')
+      const r = w.run(envelope, { PROTOCOL: '4', LMS_KEY: key })
+      expect({ key, status: r.status }).toEqual({ key, status: 1 })
+      expect(r.out).toContain('is not a sha256')
+    }
+  }, 60_000)
+
+  test('a pointer naming something that is not a mirab-guest version stops', () => {
+    for (const bad of [
+      '../../x',
+      'v1',
+      'v2026-12-03-179620000',
+      `${ver(1)}/..`,
+      '',
+    ]) {
+      for (const pointer of [`signed-${KEY}.json`, 'protocol-4/latest.json']) {
+        const w = world()
+        w.pointer(pointer, bad, 1)
+        const r = go(w)
+        expect({ bad, pointer, status: r.status }).toEqual({
+          bad,
+          pointer,
+          status: 1,
+        })
+        expect(r.out).toContain('not a mirab-guest version')
+      }
+    }
+  }, 60_000)
+
   test('a pointer naming a version with no record stops', () => {
     const w = world()
-    w.pointer(`signed-${KEY}.json`, 'v5', 5)
+    w.pointer(`signed-${KEY}.json`, ver(5), 5)
     const r = go(w)
     expect(r.status).not.toBe(0)
     expect(r.out).toContain('which has no record')
@@ -226,10 +268,10 @@ describe("the sign job's envelope: every leaf this key released", () => {
 describe('the record job', () => {
   const record = step('record', 'The record, written and read back')
   const env = (leaf: number, more: Record<string, string> = {}) => ({
-    V: `v${leaf}`,
-    MANIFEST: manifestB64(`v${leaf}`),
+    V: ver(leaf),
+    MANIFEST: manifestB64(ver(leaf)),
     WANT: new Bun.CryptoHasher('sha256')
-      .update(Buffer.from(manifestB64(`v${leaf}`), 'base64'))
+      .update(Buffer.from(manifestB64(ver(leaf)), 'base64'))
       .digest('hex'),
     SIG_LMS: Buffer.from(`lms ${leaf}`).toString('base64'),
     SIG_MLDSA87: Buffer.from(`ml ${leaf}`).toString('base64'),
@@ -242,13 +284,15 @@ describe('the record job', () => {
     const w = world()
     const r = w.run(record, env(3))
     expect(r.status).toBe(0)
-    expect(w.get(`released/${KEY}/v3/manifest.json`)).toBe('{"v":"v3"}\n')
-    expect(w.get(`released/${KEY}/v3/manifest.json.sig.lms`)).toBe(
+    expect(w.get(`released/${KEY}/${ver(3)}/manifest.json`)).toBe(
+      `{"v":"${ver(3)}"}\n`,
+    )
+    expect(w.get(`released/${KEY}/${ver(3)}/manifest.json.sig.lms`)).toBe(
       Buffer.from('lms 3').toString('base64') + '\n',
     )
     expect(JSON.parse(w.get(`signed-${KEY}.json`)!)).toEqual({
       name: 'mirab-guest',
-      version: 'v3',
+      version: ver(3),
       leaf: 3,
     })
     expect(w.get('signed.json')).toBeUndefined()
@@ -259,18 +303,20 @@ describe('the record job', () => {
     const r = w.run(record, env(3, { FAIL_PUTS: '2' }))
     expect({ status: r.status, out: r.out }).toMatchObject({ status: 0 })
     expect(r.out).toContain('try 1 of 3')
-    expect(w.get(`released/${KEY}/v3/manifest.json`)).toBeDefined()
+    expect(w.get(`released/${KEY}/${ver(3)}/manifest.json`)).toBeDefined()
   })
 
   test('the pointer never moves to a lower leaf; the lower record is still written', () => {
     const w = world()
-    w.record(KEY, 'v6', 6)
-    w.pointer(`signed-${KEY}.json`, 'v6', 6)
+    w.record(KEY, ver(6), 6)
+    w.pointer(`signed-${KEY}.json`, ver(6), 6)
     const r = w.run(record, env(5))
     expect(r.status).toBe(0)
     expect(r.out).toContain('left where it is')
     expect(JSON.parse(w.get(`signed-${KEY}.json`)!).leaf).toBe(6)
-    expect(w.get(`released/${KEY}/v5/manifest.json`)).toBe('{"v":"v5"}\n')
+    expect(w.get(`released/${KEY}/${ver(5)}/manifest.json`)).toBe(
+      `{"v":"${ver(5)}"}\n`,
+    )
     // A higher leaf moves it.
     expect(w.run(record, env(7)).status).toBe(0)
     expect(JSON.parse(w.get(`signed-${KEY}.json`)!).leaf).toBe(7)
@@ -281,5 +327,56 @@ describe('the record job', () => {
     expect(cond).toContain('always()')
     expect(cond).toContain("needs.sign.outputs.leaf != ''")
     expect(cond).not.toContain('needs.sign.result')
+  })
+})
+
+describe("the manifest job's LMS key", () => {
+  const layout = step('manifest', 'Version, layout and manifest')
+  // The lines that make the lms_key output, run with a stand-in Bun.
+  const at = layout.indexOf('# The LMS key mirab holds')
+  const snippet = layout.slice(at)
+
+  const run = (bun: string) => {
+    const dir = mkdtempSync(join(tmp, 'm-'))
+    writeFileSync(join(dir, 'bun'), `#!/bin/bash\n${bun}\n`)
+    chmodSync(join(dir, 'bun'), 0o755)
+    const r = spawnSync('bash', ['-c', `set -euo pipefail\n${snippet}`], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        BUN: join(dir, 'bun'),
+        GITHUB_OUTPUT: join(dir, 'output'),
+      },
+    })
+    const out = existsSync(join(dir, 'output'))
+      ? readFileSync(join(dir, 'output'), 'utf8')
+      : ''
+    return { status: r.status, out, log: r.stdout + r.stderr }
+  }
+
+  test('it is the snippet at the end of the step', () => {
+    expect(at).toBeGreaterThan(0)
+    expect(snippet).toContain('lms_key')
+  })
+
+  test('a key from Bun becomes the output', () => {
+    const r = run(`echo ${KEY}`)
+    expect(r.status).toBe(0)
+    expect(r.out).toBe(`lms_key=${KEY}\n`)
+  })
+
+  test('Bun failing fails the step, and no output is written', () => {
+    const r = run('echo "error: no keys" >&2; exit 1')
+    expect(r.status).not.toBe(0)
+    expect(r.out).toBe('')
+  })
+
+  test('anything but 64 hex fails the step', () => {
+    for (const bad of ['', 'not a key', 'a'.repeat(63)]) {
+      const r = run(`echo '${bad}'`)
+      expect({ bad, status: r.status }).toEqual({ bad, status: 1 })
+      expect(r.out).toBe('')
+    }
   })
 })

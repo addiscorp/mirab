@@ -329,7 +329,11 @@ jobs:
           echo "manifest_sha256=$(sha256sum "$out/manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           # The LMS key mirab holds (its sha256): the release ledger is kept
           # under it, so a rotated key starts a ledger of its own.
-          echo "lms_key=$("$BUN" -e "import { GUEST_PUBLIC_KEYS, guestKeyFingerprints } from './src/isolation/guest-image'; console.log(guestKeyFingerprints(GUEST_PUBLIC_KEYS).lms)")" >> "$GITHUB_OUTPUT"
+          # Assigned first, so a failing Bun fails the step (inside echo's
+          # arguments it wouldn't), and checked before it is an output.
+          lms_key="$("$BUN" -e "import { GUEST_PUBLIC_KEYS, guestKeyFingerprints } from './src/isolation/guest-image'; console.log(guestKeyFingerprints(GUEST_PUBLIC_KEYS).lms)")"
+          [[ "$lms_key" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no LMS key fingerprint from mirab's source: '$lms_key'"; exit 1; }
+          echo "lms_key=${lms_key}" >> "$GITHUB_OUTPUT"
       - name: Stage the version on R2
         env:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
@@ -411,6 +415,15 @@ jobs:
           LMS_KEY: ${{ needs.manifest.outputs.lms_key }}
         run: |
           set -euo pipefail
+          # Everything that becomes part of a URL or a path is checked first:
+          # the key (64 hex) here, each version (v<YYYY-MM-DD>-<epoch>) as a
+          # pointer names it.
+          [[ "$LMS_KEY" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::LMS key '$LMS_KEY' is not a sha256"; exit 1; }
+          version_of() {
+            v="$(plutil -extract version raw -o - "$1")"
+            [[ "$v" =~ ^v[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{10}$ ]] || { echo "::error::$2 names '$v', not a mirab-guest version" >&2; exit 1; }
+            echo "$v"
+          }
           base=https://mirab-releases.addis.gg/mirab-guest
           ledger="$base/released/$LMS_KEY"
           env="$RUNNER_TEMP/sign/envelope"
@@ -432,12 +445,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/published"
           n=0 signed=""
           if get "$base/signed-$LMS_KEY.json" "$RUNNER_TEMP/published/signed.json"; then
-            signed="$(plutil -extract version raw -o - "$RUNNER_TEMP/published/signed.json")"
+            signed="$(version_of "$RUNNER_TEMP/published/signed.json" "signed-$LMS_KEY.json")"
             add "$signed" || { echo "::error::signed-$LMS_KEY.json names $signed, which has no record"; exit 1; }
             echo "signed-$LMS_KEY.json: $signed"; n=$((n + 1))
           fi
           if get "$base/protocol-${PROTOCOL}/latest.json" "$RUNNER_TEMP/published/latest.json"; then
-            latest="$(plutil -extract version raw -o - "$RUNNER_TEMP/published/latest.json")"
+            latest="$(version_of "$RUNNER_TEMP/published/latest.json" "protocol-${PROTOCOL}/latest.json")"
             if [ "$latest" != "$signed" ] && add "$latest"; then
               if [ -z "$signed" ]; then
                 echo "::error::protocol-${PROTOCOL}/latest.json ($latest) was signed by this key, but signed-$LMS_KEY.json is missing: the release ledger was lost. Not signing."

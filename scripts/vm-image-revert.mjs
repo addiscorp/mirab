@@ -888,6 +888,42 @@ const mutations = [
     ledgerTest,
   ],
   [
+    'the envelope checks the LMS key first',
+    guestYml,
+    [
+      [
+        '          [[ "$LMS_KEY" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::LMS key \'$LMS_KEY\' is not a sha256"; exit 1; }\n',
+        '',
+      ],
+    ],
+    'a key that is not 64 hex',
+    ledgerTest,
+  ],
+  [
+    "the envelope checks each pointer's version",
+    guestYml,
+    [
+      [
+        '            [[ "$v" =~ ^v[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{10}$ ]] || { echo "::error::$2 names \'$v\', not a mirab-guest version" >&2; exit 1; }\n',
+        '',
+      ],
+    ],
+    'not a mirab-guest version stops',
+    ledgerTest,
+  ],
+  [
+    "the manifest job's LMS key fails the step when Bun fails",
+    guestYml,
+    [
+      [
+        '          lms_key="$("$BUN" -e "import { GUEST_PUBLIC_KEYS, guestKeyFingerprints } from \'./src/isolation/guest-image\'; console.log(guestKeyFingerprints(GUEST_PUBLIC_KEYS).lms)")"\n          [[ "$lms_key" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no LMS key fingerprint from mirab\'s source: \'$lms_key\'"; exit 1; }\n          echo "lms_key=${lms_key}" >> "$GITHUB_OUTPUT"',
+        '          echo "lms_key=$("$BUN" -e "import { GUEST_PUBLIC_KEYS, guestKeyFingerprints } from \'./src/isolation/guest-image\'; console.log(guestKeyFingerprints(GUEST_PUBLIC_KEYS).lms)")" >> "$GITHUB_OUTPUT"',
+      ],
+    ],
+    "the manifest job's LMS key",
+    ledgerTest,
+  ],
+  [
     'Bun and the tools are layers',
     components,
     [['  checkLayers(parsed)\n', '']],
