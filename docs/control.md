@@ -60,8 +60,8 @@ and downloads nothing:
 installed image (or none is installed) fetches it: it verifies the
 manifest's Ed25519 signature with the key in mirab's source before reading
 it, checks the manifest's guest protocol and minimum mirab, then every file
-against the manifest (sha256, compressed and unpacked) before it replaces
-anything. Then it answers as `availability` does, or with
+it downloads against the manifest (sha256, as downloaded and unpacked) before
+it installs anything. Then it answers as `availability` does, or with
 `image_unavailable` when nothing usable could be fetched (`detail` says why:
 offline, refused signature, a file that isn't the manifest's; nothing was
 installed). With an image installed it never fails for the update: it keeps
@@ -71,22 +71,76 @@ reached, is older than the installed one (a downgrade is never taken from
 with no published image it fetches nothing and answers as `availability`
 does (`not_configured`, or available with a hand-built image).
 
-Call it before the first `task`, so the download (about 400 MB, with Claude
-Code and Codex in the image) doesn't run inside the task's start, and
-whenever you want the newest image (at startup, say): an image that is
-already latest costs one small request (its protocol's `latest.json`) and no
-events. `{"op":"prepare","params":{"version":"v2026-12-02-1796225574"}}`
+**The image is a base plus one layer per tool** (docs/VM.md): the kernel and
+base rootfs (about 135 MiB to download), and `bun` (44 MiB), `claude`
+(156 MiB) and `codex` (135 MiB, requires `bun`), each a file of its own.
+`prepare` downloads only the files this machine lacks, by sha256:
+
+- a new mirab-guest that changes one tool downloads that tool's layer and
+  nothing else (a new Codex: the codex layer, 135 MiB, not 470);
+- `{"op":"prepare","params":{"programs":["codex"]}}` fetches the base and the
+  layers `codex` needs (`codex`, `bun`), not `claude`. Call it again with
+  `["claude"]` when that provider is turned on: one layer downloads.
+  `programs` are tool names; each brings the layers it requires, and a name
+  that is no layer (`sh`) is ignored. Without `programs`, every layer;
+- layers already installed always stay and move to the new version with the
+  rest, whatever `programs` says: an update never takes a tool away. So an
+  update check can pass the providers that are on, or nothing at all.
+
+**It never touches a running VM, and tasks need not wait for it.** Each
+version's files are installed under their own sha256 and one record
+(`vm/image.json`) is switched with a single rename at the end; a VM that is
+running keeps the files it started with, and a `task` that starts while
+`prepare` downloads boots the image installed until then, at once. The next
+VM start after the switch gets the new version. There is no need to hold
+tasks back during an update, or to stop them first.
+
+A `task` whose `program` is a layer of the installed image that isn't on
+this machine yet (`codex` after `prepare` with `["claude"]`) fetches that
+layer first, as part of its start (`image_unavailable` reasons apply:
+offline is a failed start). Call `prepare` with the program first to keep
+that out of the task's start.
+
+Call it before the first `task`, so the download (about 470 MiB with every
+layer) doesn't run inside the task's start, and whenever you want the newest
+image (at startup, or on a schedule): an image that is already latest, with
+every layer asked for, costs one small request (its protocol's
+`latest.json`) and no events. `{"op":"prepare","params":{"version":"v2026-12-02-1796225574"}}`
 installs that version instead: a pin, or a rollback (it may be older than
 the installed one). `reason` is `image_incompatible`, not
 `image_unavailable`, when the image asked for needs a newer mirab: update
 mirab rather than retry.
 
-`image_info` (`params`: optional `version`) says what `prepare` would
-install before anything is downloaded: it reads the pointer and the signed
-manifest (a few KB) and answers `version`, `compatible` (and `detail` when
-not, or when `prepare` would keep the installed image), `download_bytes`
-and `disk_bytes` for this machine, `installed` and `current`. A mirab
+`image_info` (`params`: optional `version` and `programs`, as `prepare`
+takes them) says what `prepare` would install before anything is
+downloaded: it reads the pointer and the signed manifest (a few KB) and
+answers `version`, `compatible` (and `detail` when not, or when `prepare`
+would keep the installed image), `download_bytes` (only the files this
+machine lacks) and `disk_bytes` for this machine, `installed` and `current`
+(the installed version is this one and nothing is left to download). A mirab
 without it answers `bad_request`.
+
+`files` lists the base files and every layer of the version, each with its
+share, so a settings screen can say what one provider costs before it is
+turned on:
+
+```json
+{"id":4,"op":"image_info","params":{"programs":["codex"]}}
+{"id":4,"ok":true,"result":{"version":"v2026-12-03-1796300000","compatible":true,
+  "download_bytes":141606912,"disk_bytes":3411500000,"installed":"v2026-12-02-1796265078","current":false,
+  "files":[
+    {"name":"kernel","kind":"base","wanted":true,"installed":true,"size":3910695,"disk_bytes":3965952,"download_bytes":0},
+    {"name":"rootfs","kind":"base","wanted":true,"installed":true,"size":137958062,"disk_bytes":3221225472,"download_bytes":0},
+    {"name":"bun","kind":"layer","version":"1.4.5","requires":[],"wanted":true,"installed":true,"size":46301184,"disk_bytes":46301184,"download_bytes":0},
+    {"name":"claude","kind":"layer","version":"2.1.331","requires":[],"wanted":true,"installed":true,"size":163987456,"disk_bytes":163987456,"download_bytes":0},
+    {"name":"codex","kind":"layer","version":"0.174.0","requires":["bun"],"wanted":true,"installed":false,"size":141606912,"disk_bytes":141606912,"download_bytes":141606912}]}}
+```
+
+(`wanted`: `prepare` with the same `programs` would have it installed, which
+includes every layer installed already. `disk_bytes` for the rootfs is the
+image's size; it is installed sparse and takes about 430 MB.) With an image
+installed and `latest` out of reach, it answers from the installed record,
+offline.
 
 - **One download.** Every `prepare`, and every VM start (`task`, `start`,
   `mirab spawn --vm`), shares one download: in one `mirab control` process,
@@ -107,16 +161,18 @@ without it answers `bad_request`.
 
 ```json
 {"id":3,"op":"prepare","params":{}}
-{"event":"prepare_log","line":"downloading the VM image mirab-guest v2026-12-02-1796225574 (linux-x64, 290 MB) into /home/me/.mirab/vm"}
-{"event":"prepare_progress","file":"kernel","done":1048576,"total":9437184,"image_done":1048576,"image_total":304087040}
-{"event":"prepare_progress","file":"rootfs","done":294649856,"total":294649856,"image_done":304087040,"image_total":304087040}
-{"event":"prepare_log","line":"VM image mirab-guest v2026-12-02-1796225574 verified and installed"}
+{"event":"prepare_log","line":"downloading the VM image mirab-guest v2026-12-03-1796300000 (linux-x64): codex (135 MB); 4 files already installed, into /home/me/.mirab/vm"}
+{"event":"prepare_progress","file":"codex","done":1416069,"total":141606912,"image_done":1416069,"image_total":141606912}
+{"event":"prepare_progress","file":"codex","done":141606912,"total":141606912,"image_done":141606912,"image_total":141606912}
+{"event":"prepare_log","line":"VM image mirab-guest v2026-12-03-1796300000 verified and installed"}
 {"id":3,"ok":true,"result":{"available":true,"backend":"firecracker"}}
 ```
 
 `prepare_progress` counts compressed bytes (what crosses the network), at
 most once per whole percent of each file; `image_done` / `image_total` cover
-every file, for one bar. `file` is `kernel`, `rootfs`, `vz` or `agent`.
+every file being downloaded (files already installed aren't counted), for
+one bar. `file` is `kernel`, `rootfs`, `vz`, `agent`, or a layer's name
+(`bun`, `claude`, `codex`).
 `done` never passes `total`: a file longer than the manifest says is refused
 at its first extra byte. Neither event belongs to a session, and both come
 before the answer.

@@ -27,6 +27,43 @@ opens the next section.
 
 ### Breaking
 
+- **mirab-guest is a base plus one layer per tool; guest protocol 3**
+  (APS 29 §1-2). The image's one rootfs became a base (`rootfs.ext4`:
+  Ubuntu, Node, the guest agent, init; no agent CLI and no Bun) and one
+  read-only squashfs layer each for `bun`, `claude` and `codex`, which the
+  host attaches to every VM as its own read-only disk and the guest's init
+  mounts at `/opt/tools/<name>` (docs/VM.md). Who it affects, and what to do:
+  - **`<config dir>/vm` changed shape.** Installed files are in
+    `vm/store/<sha256>/<name>`, and `vm/image.json` names the ones in use.
+    Code that read `vm/vmlinux` or `vm/rootfs.ext4` directly should call
+    `vmImagePaths(configDir)` (from `mirab`), which now reads the record and
+    also returns `layers`. An image installed before this (one rootfs,
+    protocol 2) keeps booting offline, and the next `prepare` replaces it.
+  - **An `isolation.json` that names its own `vm.kernel` and `vm.rootfs`**,
+    built from this version's `scripts/build-vm-guest.sh`, must also list
+    the layers, or its VMs have no `bun`, `claude` or `codex`:
+    ```diff
+    -{ "vm": { "kernel": "<dir>/bzImage", "rootfs": "<dir>/rootfs.ext4" } }
+    +{ "vm": { "kernel": "<dir>/bzImage", "rootfs": "<dir>/rootfs.ext4",
+    +          "layers": [ { "name": "bun", "path": "<dir>/layers/bun.sqfs" },
+    +                      { "name": "claude", "path": "<dir>/layers/claude.sqfs" },
+    +                      { "name": "codex", "path": "<dir>/layers/codex.sqfs" } ] } }
+    ```
+    A kernel of your own needs `CONFIG_SQUASHFS`, `CONFIG_SQUASHFS_ZSTD`,
+    `CONFIG_OVERLAY_FS` and `CONFIG_TMPFS_XATTR` (both of mirab's configs
+    have them). A rootfs built before this version (tools inside it) needs
+    no change.
+  - **A `mirab-vz` you built yourself** (`vm.vz`, or on PATH) must be rebuilt
+    (`scripts/build-vz-helper.sh`): mirab passes it `--disk <image>` for
+    each layer, which an older helper refuses ("unknown option --disk").
+    The one shipped in mirab's macOS archives is current.
+  - **`mirab` library: `VmImageProgress.role` is a `string`** (a role, or a
+    layer's name such as `codex`), not the `VmRole` union.
+  - **A mirab older than this one never sees a layered image**: it follows
+    `protocol-2/latest.json`, which stays on the last one-rootfs image
+    (`v2026-12-02-…`), so it keeps working but gets no newer tools. Update
+    mirab to get them.
+
 - **The `mirab` crate: `Event` and every generated string enum are
   `#[non_exhaustive]`** (`AvailabilityResultReason`, `PrepareResultReason`,
   `TaskEndReason`, `ControlErrorCode`, `Decision`, `HeldStatus`,
@@ -68,6 +105,34 @@ opens the next section.
   - Bun 1.4.3 → 1.4.5 (GitHub release digests);
   - Node.js 24.21.0 → 24.23.0 (`SHASUMS256.txt`);
   - Claude Code 2.1.310 → 2.1.331 (its `stable` release manifest).
+- **`mirab control` `prepare` and VM starts download only what this machine
+  lacks** (APS 29 §2). Every mirab-guest file is published and kept under the
+  sha256 of its bytes, so a version that changes one tool downloads that
+  tool's layer alone (a new Codex: 135 MiB, not the whole 470), and a file
+  any earlier version installed is never fetched again. `prepare_progress`'s
+  `file` may now be a layer's name (`bun`, `claude`, `codex`), and
+  `image_total` covers only the files being downloaded.
+- **Installing a mirab-guest version no longer touches a running VM, and a
+  task can start while `prepare` runs.** Each file is installed once under
+  its own sha256 (`vm/store/`), and the version is switched with one rename
+  of `vm/image.json`; the files the previous version used stay until the
+  install after next. Before, `prepare` replaced `vm/vmlinux` and
+  `vm/rootfs.ext4` in place, one after the other, so an app had to hold
+  tasks back during an update. It no longer has to.
+- **The base rootfs is installed sparse**: its 3 GiB image takes the 430 MB
+  it holds on disk, not 3 GiB (same bytes; `ensureVmImage`).
+- **A `task` fetches its program's layer when this machine doesn't have it
+  yet** (`program: "codex"` after a `prepare` for Claude only), with the
+  layers it requires, as part of its start; `mirab dev` asks for `bun` and
+  `mirab spawn --vm <agent>` for the agent's layer the same way. The image
+  never moves to a newer version on a VM start.
+- **`scripts/build-vm-guest.sh <dir>`** writes the base as `rootfs.ext4` and
+  each tool as `layers/<name>.sqfs`, and checks the whole guest put together
+  as a VM has it. `bun run vm:image` installs the layers in
+  `<config dir>/vm/layers/` and lists them in `vm/image.json`.
+  `guest-agent/rootfs.Dockerfile` is the base only; Bun and the agent CLIs
+  moved to `guest-agent/layers.Dockerfile`. `scripts/guest-components.ts
+  --docker-args` takes `rootfs` or `layers`.
 
   Codex 0.173.0 and the Ubuntu base digest are unchanged.
 - **Guest image: Claude Code and Codex install with their makers' own npm
@@ -109,6 +174,37 @@ opens the next section.
 
 ### Added
 
+- **`mirab control`: `prepare` and `image_info` take `programs`** (tool
+  names, e.g. `["codex"]`): only those tools' layers, each with the layers
+  it requires (`codex` brings `bun`), and the base. For "this provider was
+  just turned on". Layers already installed stay and move to the new
+  version with the rest; without `programs`, every layer. `image_info`
+  answers `files`: the base files and every layer of the version, each with
+  `kind`, `version`, `requires`, `wanted`, `installed`, `size`, `disk_bytes`
+  and `download_bytes`, and its `download_bytes` total now counts only what
+  this machine lacks. The `mirab` crate: `Client::prepare_programs(&[..])`,
+  `Client::image_info_programs(version, &[..])`, and
+  `ImageInfoResult::files`. The control protocol stays version 1 (new
+  optional fields).
+- **`mirab` library: `ensureVmImage`, `prepareVm`, `guestImageInfo` and
+  `releaseImageInstalled` take `programs`**; `requireVm` / `runnerHostVm`
+  take it as a fifth argument; `vmImagePaths(configDir).layers` and
+  `VmConfig.layers` (`isolation.json` `vm.layers`: `[{ "name", "path" }]`)
+  name the tool layers a VM attaches; `guestImageInfo` returns `files`.
+- **mirab-guest's manifest lists the base and each layer** for every
+  platform (`platforms.<platform>.layers`: `name`, `version`, `requires`,
+  `file`, `sha256`, `size`, `unpacked`), every file at
+  `mirab-guest/blobs/<sha256>/<name>`, and each entry's `inputs`: the sha256
+  of what the file was built from. guest.yml builds and uploads a file only
+  when its inputs changed (the base: also when its Ubuntu packages did), and
+  otherwise keeps the published latest's entry, byte for byte
+  (`scripts/vm-release.ts build --previous`, `helper`, `files`).
+- **`guest-agent/components.json`: `layer`** on `bun`, `claude` and `codex`
+  (`{ "requires": [...] }`): the component is a layer of the image, mounted
+  at `/opt/tools/<id>`. `schemaVersion` stays 1 (a new optional field).
+  `bun scripts/guest-components.ts --layers` lists them.
+- **`mirab-vz run --disk <image>`** (repeatable): one more disk after the
+  root, read-only.
 - **A release's `<version>/components.json` lists every Ubuntu package in the
   guest image, with its version** (`ubuntu.installed.x64` and `.arm64`:
   `[{ "package", "version" }]`, from `dpkg-query` at image build;
@@ -297,6 +393,12 @@ opens the next section.
 - **After updating mirab**, call `prepare` once: an image an earlier 0.2.3
   canary installed (`vm/image.json` naming a mirab version) is replaced by
   the latest mirab-guest.
+- **After updating to a mirab with the layered image** (guest protocol 3),
+  call `prepare` once: it installs the layered mirab-guest (about 470 MiB,
+  once; later versions download only the layers that changed). Until then a
+  one-rootfs image already installed keeps working, offline too. An app that
+  held its tasks back while `prepare` ran can stop doing so, and one that
+  shows providers can call `prepare` with `programs` when one is turned on.
 
 ## 0.2.2
 
