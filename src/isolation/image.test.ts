@@ -928,6 +928,153 @@ describe('more checks', () => {
     }
   })
 
+  test("the first layered publish: latest.json names a signed protocol-2 image; the protocol-3 version moves it on and gets its own pointer, and protocol 2's stays", async () => {
+    // mirab-guest/ as it was when the first protocol-3 version was
+    // published: latest.json and protocol-2/latest.json both name the last
+    // one-rootfs image, whose manifest lists its files flat
+    // (`<platform>/<name>.gz`), as guest.yml then wrote it.
+    const dir = await mkdtemp(join(root, 'p2-latest-'))
+    const head = spawnSync('git', ['rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).stdout.trim()
+    const flat = (name: string) => ({
+      file: `linux-x64/${name}.gz`,
+      sha256: 'a'.repeat(64),
+      size: 10,
+      unpacked: { sha256: 'b'.repeat(64), size: 20 },
+    })
+    const old = Buffer.from(
+      JSON.stringify(
+        {
+          name: 'mirab-guest',
+          version: V1,
+          protocol: 2,
+          min_mirab: '0.2.3',
+          commit: head,
+          published_at: new Date().toISOString(),
+          platforms: {
+            'linux-x64': {
+              kernel: flat('vmlinux'),
+              rootfs: flat('rootfs.ext4'),
+            },
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+    )
+    const current = {
+      manifest: old,
+      signature: signGuestManifest(old, key.privatePem),
+    }
+    await mkdir(join(dir, V1), { recursive: true })
+    await mkdir(join(dir, 'protocol-2'), { recursive: true })
+    await writeFile(join(dir, V1, 'manifest.json'), old)
+    await writeFile(join(dir, V1, 'manifest.json.sig'), current.signature)
+    await writeFile(join(dir, 'latest.json'), latestJson(V1))
+    await writeFile(join(dir, 'protocol-2/latest.json'), latestJson(V1))
+    await writeFile(join(dir, 'key.pem'), key.publicPem)
+
+    // guest.yml's `latest` job for the new version: each of its pointers is
+    // checked against what it names now (if anything), then written.
+    for (const pointer of ['protocol-3/latest.json', 'latest.json']) {
+      const path = join(dir, pointer)
+      const was = existsSync(path)
+        ? JSON.parse(await readFile(path, 'utf8')).version
+        : undefined
+      const r = spawnSync(
+        process.execPath,
+        [
+          resolve('scripts/vm-release.ts'),
+          'check-latest',
+          path,
+          V2,
+          ...(was
+            ? [
+                '--manifest',
+                join(dir, was, 'manifest.json'),
+                '--commit',
+                head,
+                '--public-key',
+                join(dir, 'key.pem'),
+              ]
+            : []),
+        ],
+        { encoding: 'utf8' },
+      )
+      expect({ pointer, err: r.stderr, status: r.status }).toEqual({
+        pointer,
+        err: '',
+        status: 0,
+      })
+      await mkdir(join(path, '..'), { recursive: true })
+      await writeFile(path, latestJson(V2))
+    }
+    expect(
+      (await readFile(join(dir, 'latest.json'))).equals(latestJson(V2)),
+    ).toBe(true)
+    expect(
+      (await readFile(join(dir, 'protocol-3/latest.json'))).equals(
+        latestJson(V2),
+      ),
+    ).toBe(true)
+    // What protocol-2 mirabs follow is never touched.
+    expect(
+      (await readFile(join(dir, 'protocol-2/latest.json'))).equals(
+        latestJson(V1),
+      ),
+    ).toBe(true)
+
+    // The same rules hold across the protocols: only a descendant of the
+    // commit latest named, only from a manifest this key signed, only
+    // forward in time.
+    await checkLatestCommit(current, 'def456', () => true, key.publicPem)
+    await expect(
+      checkLatestCommit(current, 'def456', () => false, key.publicPem),
+    ).rejects.toThrow(/is not an ancestor of def456/)
+    await expect(
+      checkLatestCommit(
+        {
+          ...current,
+          signature: signGuestManifest(old, throwawayKey().privatePem),
+        },
+        head,
+        () => true,
+        key.publicPem,
+      ),
+    ).rejects.toThrow(/does not verify/)
+    expect(() => checkLatestMoves(latestJson(V2).toString(), V1)).toThrow(
+      /never moves back/,
+    )
+    // A manifest is read by its own protocol's schema, and only by one this
+    // source has: a protocol-2 manifest with protocol-3's file paths, or a
+    // protocol it never knew, is refused.
+    const signed = (m: object) => {
+      const bytes = Buffer.from(JSON.stringify(m))
+      return {
+        manifest: bytes,
+        signature: signGuestManifest(bytes, key.privatePem),
+      }
+    }
+    const parsed = JSON.parse(old.toString('utf8'))
+    await expect(
+      checkLatestCommit(
+        signed({ ...parsed, protocol: 1 }),
+        head,
+        () => true,
+        key.publicPem,
+      ),
+    ).rejects.toThrow(/no schema for a guest protocol 1 manifest/)
+    await expect(
+      checkLatestCommit(
+        signed({ ...parsed, protocol: 3 }),
+        head,
+        () => true,
+        key.publicPem,
+      ),
+    ).rejects.toThrow(/not under its sha256|layers/)
+  })
+
   test("the release's floor is the protocol pointer's version, once its signature verifies", async () => {
     bucket = new Map()
     expect(await verifiedLatest(base, key.publicPem)).toBeUndefined()

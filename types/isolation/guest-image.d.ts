@@ -222,6 +222,116 @@ export declare const guestManifestSchema: z.ZodObject<{
     }, z.core.$strip>;
 }, z.core.$strip>;
 export type GuestManifest = z.infer<typeof guestManifestSchema>;
+export declare const legacyGuestManifestSchema: z.ZodObject<{
+    name: z.ZodLiteral<"mirab-guest">;
+    version: z.ZodString;
+    min_mirab: z.ZodString;
+    protocol: z.ZodLiteral<2>;
+    commit: z.ZodString;
+    published_at: z.ZodString;
+    components: z.ZodOptional<z.ZodObject<{
+        sha256: z.ZodString;
+        size: z.ZodNumber;
+    }, z.core.$strip>>;
+    platforms: z.ZodObject<{
+        'linux-x64': z.ZodOptional<z.ZodObject<{
+            kernel: z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+            }, z.core.$strip>;
+            rootfs: z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+            }, z.core.$strip>;
+        }, z.core.$strip>>;
+        'darwin-x64': z.ZodOptional<z.ZodObject<{
+            kernel: z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+            }, z.core.$strip>;
+            rootfs: z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+            }, z.core.$strip>;
+            vz: z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+            }, z.core.$strip>;
+        }, z.core.$strip>>;
+        'darwin-arm64': z.ZodOptional<z.ZodObject<{
+            kernel: z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+            }, z.core.$strip>;
+            rootfs: z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+            }, z.core.$strip>;
+            vz: z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+            }, z.core.$strip>;
+            agent: z.ZodOptional<z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+            }, z.core.$strip>>;
+        }, z.core.$strip>>;
+    }, z.core.$strip>;
+}, z.core.$strip>;
+/** What a published manifest of any protocol must say for a pointer to move
+ *  on from it: parsed by its own protocol's schema (a manifest is judged by
+ *  the layout it was published with, never by today's), then its version
+ *  and commit. A protocol this source has no schema for is an error. */
+export declare function publishedManifest(raw: unknown): {
+    version: string;
+    protocol: number;
+    commit: string;
+};
 /** `names` and every layer they need, in the manifest's order. A name that
  *  is no layer of this image is left out: it isn't a layer's to supply (a
  *  task's `program` may be anything on the base's PATH, `sh` or `git`). */

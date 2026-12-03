@@ -229,6 +229,57 @@ export const guestManifestSchema = guestManifestHeaderSchema.extend({
 })
 export type GuestManifest = z.infer<typeof guestManifestSchema>
 
+/** A protocol-2 manifest, as guest.yml published it before the layers (the
+ *  last is v2026-12-02-1796253186): one rootfs per platform, each file at
+ *  `<version>/<platform>/<name>.gz`. No mirab installs one now; the release
+ *  still reads one when it is what a pointer names (scripts/vm-release.ts
+ *  check-latest), to move that pointer on from it. */
+const legacyEntry = z.object({
+  file: z
+    .string()
+    .regex(/^(linux-x64|darwin-x64|darwin-arm64)\/[A-Za-z0-9._-]+\.gz$/),
+  sha256: hex,
+  size,
+  unpacked: z.object({ sha256: hex, size }),
+})
+export const legacyGuestManifestSchema = guestManifestHeaderSchema.extend({
+  protocol: z.literal(2),
+  commit: z.string(),
+  published_at: z.string().datetime(),
+  components: z.object({ sha256: hex, size }).optional(),
+  platforms: z.object({
+    'linux-x64': z
+      .object({ kernel: legacyEntry, rootfs: legacyEntry })
+      .optional(),
+    'darwin-x64': z
+      .object({ kernel: legacyEntry, rootfs: legacyEntry, vz: legacyEntry })
+      .optional(),
+    'darwin-arm64': z
+      .object({
+        kernel: legacyEntry,
+        rootfs: legacyEntry,
+        vz: legacyEntry,
+        agent: legacyEntry.optional(),
+      })
+      .optional(),
+  }),
+})
+
+/** What a published manifest of any protocol must say for a pointer to move
+ *  on from it: parsed by its own protocol's schema (a manifest is judged by
+ *  the layout it was published with, never by today's), then its version
+ *  and commit. A protocol this source has no schema for is an error. */
+export function publishedManifest(raw: unknown): {
+  version: string
+  protocol: number
+  commit: string
+} {
+  const { protocol } = guestManifestHeaderSchema.parse(raw)
+  if (protocol === 2) return legacyGuestManifestSchema.parse(raw)
+  if (protocol >= 3) return guestManifestSchema.parse(raw)
+  throw new Error(`no schema for a guest protocol ${protocol} manifest`)
+}
+
 /** `names` and every layer they need, in the manifest's order. A name that
  *  is no layer of this image is left out: it isn't a layer's to supply (a
  *  task's `program` may be anything on the base's PATH, `sh` or `git`). */
