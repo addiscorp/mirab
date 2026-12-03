@@ -345,9 +345,12 @@ once, without waiting for the download or its lock. An embedding app does
 not need to hold tasks back during an update.
 
 A process that starts VMs for longer than two installs must not keep the
-paths it read at its start. `mirab runner serve` reads the installed
-image's kernel and layers again for each VM (`refreshVm`); the base its
-runner images were built from is its own copy.
+paths it read at its start. `mirab runner serve` reads the installed image
+again for each job (`refreshVm`): its kernel and layers for the VM, and its
+base rootfs for the runner image, which is built from that base and cached
+under its identity. So after an update that changes the base, the next job
+builds (once) and boots a runner image on the new base; an update that
+changes only a tool layer reuses the runner image it has.
 
 **A VM start trusts an installed file by its size; `prepare` reads every one
 again.** Each `prepare` re-hashes the installed files (about 770 MB on

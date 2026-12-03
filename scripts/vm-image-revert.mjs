@@ -400,8 +400,8 @@ const mutations = [
     index,
     [
       [
-        'const layers = vm.layers ?? layersOfRootfs(rootfs)',
-        'const layers = vm.layers',
+        '(rootfs === image.rootfs ? image.layers : layersOfRootfs(rootfs))',
+        'undefined',
       ],
     ],
     'the first install fetches',
@@ -422,7 +422,7 @@ const mutations = [
   [
     "mirab's flat names mean the installed image",
     image,
-    [['return role ? vmImagePaths(configDir)[role] : path', 'return path']],
+    [['return role ? image[role] : path', 'return path']],
     'flat names mean',
     layersTest,
   ],
@@ -555,6 +555,61 @@ const mutations = [
     ],
     'outlives updates',
     layersTest,
+  ],
+  [
+    'a config is one version, whole',
+    index,
+    [
+      [
+        '(rootfs === image.rootfs ? image.layers : layersOfRootfs(rootfs))',
+        'layersOfRootfs(rootfs)',
+      ],
+    ],
+    'read just before an install',
+    layersTest,
+  ],
+  [
+    'flat names use the record already read',
+    index,
+    [
+      [
+        'rootfs = installedVmPath(configDir, vm.rootfs, image)',
+        'rootfs = installedVmPath(configDir, vm.rootfs)',
+      ],
+    ],
+    'read just before an install',
+    layersTest,
+  ],
+  [
+    'a replaced store rootfs is refused',
+    index,
+    [['if (!layers && storePath(rootfs))', 'if (false)']],
+    'read just before an install',
+    layersTest,
+  ],
+  [
+    'refreshVm follows the installed base',
+    index,
+    [
+      [
+        '    ...(vm.rootfs && mine(vm.rootfs) ? { rootfs: image.rootfs } : {}),\n',
+        '',
+      ],
+    ],
+    'outlives updates',
+    layersTest,
+  ],
+  [
+    'runner serve reads the image per job',
+    'src/runner/serve.ts',
+    [
+      [
+        'deps.image(def, recipe, refreshVm(o.configDir, o.vm))',
+        'deps.image(def, recipe, o.vm)',
+      ],
+    ],
+    'as it is installed now',
+    'src/runner/serve.test.ts',
   ],
   [
     'runner serve refreshes per VM',

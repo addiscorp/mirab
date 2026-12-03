@@ -32,6 +32,7 @@ import {
   vmPlatform,
   type VmPlatform,
 } from './image'
+import { baseId } from '../images'
 import { hostConfigSchema, refreshVm, vmStatus } from './index'
 import {
   checkGuestProtocol,
@@ -676,6 +677,47 @@ describe('layers go with the rootfs, however isolation.json names it', () => {
     ).toEqual([{ name: 'x', path: '/x' }])
   })
 
+  test('a config read just before an install lands is one version, whole: its rootfs with its own layers, never a rootfs with none', async () => {
+    bucket = new Map()
+    await publish(V1)
+    const dir = await configDir()
+    await ensureVmImage(at(dir, { update: true }))
+    const v1 = vmImagePaths(dir)
+    // A VM start has read the record (the schema's defaults) ...
+    const schema = hostConfigSchema(dir)
+    // ... and before it parses isolation.json, a new base and new layers
+    // are installed.
+    await publish(V2, {
+      base: 'two',
+      layers: layersAt({ bun: '2.0.0', claude: '2.0.0', codex: '2.0.0' }),
+    })
+    await ensureVmImage(at(dir, { update: true }))
+    const vm = schema.parse({ vm: {} }).vm!
+    expect(vm.kernel).toBe(v1.kernel)
+    expect(vm.rootfs).toBe(v1.rootfs)
+    expect(vm.layers).toEqual(v1.layers)
+    expect(vm.layers!.map((l) => l.name)).toEqual(['bun', 'claude', 'codex'])
+    // The same through mirab's flat names.
+    expect(
+      schema.parse({ vm: { rootfs: join(dir, 'vm', 'rootfs.ext4') } }).vm!
+        .layers,
+    ).toEqual(v1.layers)
+
+    // A store rootfs named by path that the record no longer names (the
+    // base an update replaced): its layers are unknown, so it is refused,
+    // not booted without tools. With `layers` named it is the owner's call.
+    expect(() =>
+      hostConfigSchema(dir).parse({
+        vm: { kernel: v1.kernel, rootfs: v1.rootfs },
+      }),
+    ).toThrow(/the installed image no longer names .*tool layers are unknown/)
+    expect(
+      hostConfigSchema(dir).parse({
+        vm: { kernel: v1.kernel, rootfs: v1.rootfs, layers: v1.layers },
+      }).vm!.layers,
+    ).toEqual(v1.layers)
+  })
+
   test('a process that outlives updates asks again: refreshVm gives the files installed now', async () => {
     bucket = new Map()
     await publish(V1)
@@ -698,8 +740,14 @@ describe('layers go with the rootfs, however isolation.json names it', () => {
       layers: layersAt({ bun: '3.0.0', claude: '3.0.0', codex: '3.0.0' }),
     })
     await ensureVmImage(at(dir, { update: true }))
-    // Two installs on, the files it named are gone.
+    // Two installs on, the files it named are gone: the base too, which a
+    // runner image is keyed by (`baseId`, as `mirab runner serve` calls it).
     expect(existsSync(held.kernel)).toBe(false)
+    await expect(baseId(held.rootfs)).rejects.toThrow(/ENOENT/)
+    expect(await baseId(refreshVm(dir, held).rootfs)).toContain(
+      vmImagePaths(dir).rootfs,
+    )
+    expect(refreshVm(dir, held).rootfs).toBe(vmImagePaths(dir).rootfs)
     expect(held.layers!.some((l) => existsSync(l.path))).toBe(false)
     const now = refreshVm(dir, { ...held, memoryMiB: 4096 })
     expect(now.memoryMiB).toBe(4096)

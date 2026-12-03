@@ -76,7 +76,11 @@ export declare function vmImagePaths(configDir: string): {
  *  installed image, wherever it is now: its path today. Any other path is
  *  itself. So a `vm` block written when images were flat keeps booting the
  *  installed image, whole, and never a file an update is about to remove. */
-export declare function installedVmPath(configDir: string, path: string): string;
+export declare function installedVmPath(configDir: string, path: string, 
+/** The installed image as the caller already read it (one record). */
+image?: Pick<ReturnType<typeof vmImagePaths>, VmRole>): string;
+/** `path` is a file in some config dir's store (`…/vm/store/<sha256>/…`). */
+export declare const storePath: (path: string) => boolean;
 /** The tool layers that go with a rootfs, however it was named: when the
  *  path is the rootfs of an image mirab installed or built (in whichever
  *  config dir's vm/ it lives), that image's layers. Undefined for a rootfs

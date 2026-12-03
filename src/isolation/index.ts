@@ -46,6 +46,7 @@ import {
   installedVmPath,
   layersOfRootfs,
   localImageInstalled,
+  storePath,
   managedVmPath,
   releaseImageInstalled,
   vmImagePaths,
@@ -100,13 +101,25 @@ export const hostConfigSchema = (configDir: string) => {
       .transform((vm): typeof vm => {
         // One of mirab's flat names in this config dir (`vm/rootfs.ext4`)
         // means the installed image's file, wherever an update put it.
-        const kernel = installedVmPath(configDir, vm.kernel),
-          rootfs = installedVmPath(configDir, vm.rootfs)
-        // The layers go with the rootfs, however it was named: a rootfs
-        // that is an installed (or hand-built) image's gets that image's
-        // layers. Only a rootfs of the owner's own gets none unless
+        // All from the one record read above, never read again here: an
+        // install that lands between the two would give this VM one
+        // version's rootfs and no layers at all.
+        const kernel = installedVmPath(configDir, vm.kernel, image),
+          rootfs = installedVmPath(configDir, vm.rootfs, image)
+        // The layers go with the rootfs, however it was named: the
+        // installed image's own rootfs gets the layers read with it; a
+        // rootfs that is another installed (or hand-built) image's gets
+        // that image's. Only a rootfs of the owner's own gets none unless
         // `layers` names them.
-        const layers = vm.layers ?? layersOfRootfs(rootfs)
+        const layers =
+          vm.layers ??
+          (rootfs === image.rootfs ? image.layers : layersOfRootfs(rootfs))
+        // A store file no record names is a base an update has replaced:
+        // its layers are unknown, and it must not boot without them.
+        if (!layers && storePath(rootfs))
+          throw new Error(
+            `vm.rootfs ${rootfs} is a file of mirab's image store that the installed image no longer names (an update replaced it), so its tool layers are unknown; remove vm.kernel and vm.rootfs to use the installed image, or name vm.layers`,
+          )
         return { ...vm, kernel, rootfs, ...(layers ? { layers } : {}) }
       })
       .optional(),
@@ -145,9 +158,9 @@ export function vmAvailable(
     : firecrackerAvailable(vm)
 }
 
-/** `vm` with the installed image's files as they are now: its kernel, vz
- *  helper and tool layers, when `vm` names mirab's own (in <config dir>/vm),
- *  not an owner's. For a process that starts VMs for a long time (`mirab
+/** `vm` with the installed image's files as they are now: its kernel,
+ *  rootfs, vz helper and tool layers, when `vm` names mirab's own (in
+ *  <config dir>/vm), not an owner's. For a process that starts VMs for a long time (`mirab
  *  runner serve`): the files a `VmConfig` named at its start are removed two
  *  installs later. */
 export function refreshVm(configDir: string, vm: VmConfig): VmConfig {
@@ -162,6 +175,7 @@ export function refreshVm(configDir: string, vm: VmConfig): VmConfig {
   return {
     ...vm,
     kernel: image.kernel,
+    ...(vm.rootfs && mine(vm.rootfs) ? { rootfs: image.rootfs } : {}),
     ...(vm.vz && mine(vm.vz) ? { vz: image.vz } : {}),
     layers,
   }
