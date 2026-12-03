@@ -11,6 +11,7 @@ import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js'
 import {
   lmsParams,
   lmsPublicKeyParams,
+  lmsSignatureProblem,
   lmsSignatureLength,
   verifyLms,
   type LmsParams,
@@ -135,6 +136,77 @@ describe('LMS verification, official vectors', () => {
       s[at!] = value!
       expect(verifyLms(pub, msg, s)).toBeUndefined()
     }
+  })
+})
+
+describe('LMS verification: the shape checks, before any hash (RFC 8554 Alg. 6a)', () => {
+  const v = vectors.find((v) => v.name.endsWith('leaf 21'))!
+  const pub = hex(v.hssPublic).subarray(4)
+  const sig = hex(v.hssSignature).subarray(4)
+  const msg = hex(v.message)
+  const p = lmsPublicKeyParams(pub)!
+  const lmsTypeAt = 4 + 4 + p.n + p.p * p.n
+  const with32 = (b: Buffer, at: number, v: number) => {
+    const c = Buffer.from(b)
+    c.writeUInt32BE(v, at)
+    return c
+  }
+
+  test('a production-set signature (hbs-lms) verifies, and has no problem', () => {
+    expect(lmsSignatureProblem(pub, sig)).toBeUndefined()
+    expect(verifyLms(pub, msg, sig)).toBe(21)
+  })
+
+  test('q outside the tree is refused for that', () => {
+    for (const q of [32, 2 ** 31, 2 ** 32 - 1]) {
+      const s = with32(sig, 0, q)
+      expect(lmsSignatureProblem(pub, s)).toBe(
+        "the signature's leaf q is outside the tree",
+      )
+      expect(verifyLms(pub, msg, s)).toBeUndefined()
+    }
+  })
+
+  test("the trailing LMS type must be the key's (it is not hashed: without this check, it would verify)", () => {
+    for (const t of [0x0b, 0x0d, 0x05]) {
+      const s = with32(sig, lmsTypeAt, t)
+      expect(lmsSignatureProblem(pub, s)).toBe(
+        "the signature's LMS type is not the key's",
+      )
+      expect(verifyLms(pub, msg, s)).toBeUndefined()
+    }
+  })
+
+  test("the LM-OTS type must be the key's", () => {
+    const s = with32(sig, 4, 0x08)
+    expect(lmsSignatureProblem(pub, s)).toBe(
+      "the signature's LM-OTS type is not the key's",
+    )
+    expect(verifyLms(pub, msg, s)).toBeUndefined()
+  })
+
+  test('a public key of the wrong length is refused for that', () => {
+    for (const k of [
+      pub.subarray(0, 47),
+      Buffer.concat([pub, Buffer.alloc(1)]),
+    ]) {
+      expect(lmsSignatureProblem(k, sig)).toMatch(
+        /^the public key is (47|49) bytes, not 48$/,
+      )
+      expect(verifyLms(k, msg, sig)).toBeUndefined()
+    }
+    expect(lmsSignatureProblem(pub.subarray(0, 4), sig)).toBe(
+      'the public key is too short',
+    )
+    expect(lmsSignatureProblem(with32(pub, 0, 0x99), sig)).toBe(
+      'the public key names no known parameter set',
+    )
+  })
+
+  test('a signature of the wrong length is refused for that', () => {
+    expect(lmsSignatureProblem(pub, sig.subarray(1))).toMatch(
+      /^the signature is 1379 bytes, not 1380$/,
+    )
   })
 })
 

@@ -3,16 +3,25 @@
 // (addiscorp/aps#29, Sami 3 Dec: post-quantum only, CNSA 2.0). mirab
 // requires both signatures (src/isolation/guest-image.ts).
 //
-//   pq-sign keygen [--key-dir DIR] [--state FILE]
-//   pq-sign sign <manifest.json> [--key-dir DIR] [--state FILE]
-//                (--published <manifest.json>)... | --none-published
-//                [--out-dir DIR]
-//   pq-sign verify <manifest.json> [--key-dir DIR] [--sig-dir DIR]
-//   pq-sign status [--key-dir DIR] [--state FILE]
+//   pq-sign keygen
+//   pq-sign sign          stdin: the envelope below; stdout: the signatures
+//   pq-sign verify <manifest.json> [--sig-dir DIR]
+//   pq-sign status
 //   pq-sign version
 //
-// Defaults: --key-dir /Volumes/pq-signer/keys,
-//           --state /Volumes/pq-signer/state/lms.state.
+// The paths are constants: keys in /Volumes/pq-signer/keys, the LMS state at
+// /Volumes/pq-signer/state/lms.state. `sign` takes no argument at all, so a
+// sudoers rule for exactly `pq-sign sign ""` lets the runner ask for a
+// signature and nothing else: it can't name another key or state. Only a
+// test build (`--features test-root`) reads another root, from
+// PQ_SIGN_TEST_ROOT; the release binary has no way to.
+//
+// `sign` reads, on stdin, one line each:
+//   manifest <base64 of the manifest's exact bytes>                 once
+//   published <base64 of a manifest> <base64 of its LMS signature>  any number
+//   none-published                                                  instead of published
+// and writes on stdout one JSON object:
+//   {"lms":"<base64>","mldsa87":"<base64>","leaf":<q>}
 // docs/VM.md "Signing mirab-guest" has the formats and the custody model.
 mod lms;
 mod state;
@@ -28,8 +37,20 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const DEFAULT_KEY_DIR: &str = "/Volumes/pq-signer/keys";
-const DEFAULT_STATE: &str = "/Volumes/pq-signer/state/lms.state";
+/// Everything pq-sign touches lives under here, fixed at build time.
+const ROOT: &str = "/Volumes/pq-signer";
+
+/// The key directory and the state file: under ROOT, or, in a test build
+/// only, under PQ_SIGN_TEST_ROOT.
+fn paths() -> (PathBuf, PathBuf) {
+    #[cfg(feature = "test-root")]
+    let root = std::env::var_os("PQ_SIGN_TEST_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(ROOT));
+    #[cfg(not(feature = "test-root"))]
+    let root = PathBuf::from(ROOT);
+    (root.join("keys"), root.join("state").join("lms.state"))
+}
 
 const LMS_KEY: &str = "lms.key";
 const LMS_PUB: &str = "lms.pub";
@@ -162,24 +183,25 @@ struct Args {
     positional: Vec<String>,
     key_dir: PathBuf,
     state: PathBuf,
-    out_dir: Option<PathBuf>,
     sig_dir: Option<PathBuf>,
-    published: Vec<PathBuf>,
-    none_published: bool,
     test_lms_height: Option<u8>,
 }
 
-fn parse(argv: &[String]) -> Result<Args, String> {
+/// Each command's arguments. `sign`, `status` and `version` take none.
+fn parse(cmd: &str, argv: &[String]) -> Result<Args, String> {
+    let (key_dir, state) = paths();
     let mut a = Args {
         positional: vec![],
-        key_dir: DEFAULT_KEY_DIR.into(),
-        state: DEFAULT_STATE.into(),
-        out_dir: None,
+        key_dir,
+        state,
         sig_dir: None,
-        published: vec![],
-        none_published: false,
         test_lms_height: None,
     };
+    if matches!(cmd, "sign" | "status" | "version" | "--version") && !argv.is_empty() {
+        return Err(format!(
+            "pq-sign {cmd} takes no arguments (it reads its input on stdin; its paths are fixed)\n{USAGE}"
+        ));
+    }
     let mut it = argv.iter();
     while let Some(x) = it.next() {
         let mut val = || {
@@ -187,36 +209,33 @@ fn parse(argv: &[String]) -> Result<Args, String> {
                 .cloned()
                 .ok_or_else(|| format!("{x} needs a value"))
         };
-        match x.as_str() {
-            "--key-dir" => a.key_dir = val()?.into(),
-            "--state" => a.state = val()?.into(),
-            "--out-dir" => a.out_dir = Some(val()?.into()),
-            "--sig-dir" => a.sig_dir = Some(val()?.into()),
-            "--published" => a.published.push(val()?.into()),
-            "--none-published" => a.none_published = true,
-            // A small tree, for tests only: mirab accepts H20 keys alone.
-            "--test-lms-height" => {
+        match (cmd, x.as_str()) {
+            ("verify", "--sig-dir") => a.sig_dir = Some(val()?.into()),
+            // A small tree, in a test build only: mirab accepts H20 keys alone.
+            #[cfg(feature = "test-root")]
+            ("keygen", "--test-lms-height") => {
                 a.test_lms_height = Some(
                     val()?
                         .parse()
                         .map_err(|_| "--test-lms-height takes 5, 10 or 15")?,
                 )
             }
-            s if s.starts_with("--") => return Err(format!("unknown flag {s}\n{USAGE}")),
-            _ => a.positional.push(x.clone()),
+            ("verify", p) if !p.starts_with("--") && a.positional.is_empty() => {
+                a.positional.push(p.to_string())
+            }
+            _ => return Err(format!("pq-sign {cmd}: unexpected argument {x}\n{USAGE}")),
         }
     }
     Ok(a)
 }
 
 const USAGE: &str = "usage:
-  pq-sign keygen [--key-dir DIR] [--state FILE]
-  pq-sign sign <manifest.json> [--key-dir DIR] [--state FILE]
-               (--published <manifest.json>)... | --none-published [--out-dir DIR]
-  pq-sign verify <manifest.json> [--key-dir DIR] [--sig-dir DIR]
-  pq-sign status [--key-dir DIR] [--state FILE]
+  pq-sign keygen
+  pq-sign sign            (stdin: manifest / published / none-published lines; stdout: JSON)
+  pq-sign verify <manifest.json> [--sig-dir DIR]
+  pq-sign status
   pq-sign version
-defaults: --key-dir /Volumes/pq-signer/keys  --state /Volumes/pq-signer/state/lms.state";
+keys: /Volumes/pq-signer/keys   state: /Volumes/pq-signer/state/lms.state (fixed)";
 
 fn keygen(a: &Args) -> Result<(), String> {
     let height = a.test_lms_height.unwrap_or(lms::HEIGHT);
@@ -300,19 +319,27 @@ fn keygen(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn sign(a: &Args) -> Result<(), String> {
-    let [manifest] = a.positional.as_slice() else {
-        return Err(USAGE.into());
-    };
-    let manifest = PathBuf::from(manifest);
-    // Exactly one: each published manifest is checked, or it is said that
-    // nothing signed by this key has been published.
-    if a.published.is_empty() != a.none_published {
-        return Err("sign needs --published <manifest.json> (each with its .sig.lms beside it) or --none-published, not both".into());
-    }
-    let message = read(&manifest)?;
-    let out_dir = a.out_dir.clone().unwrap_or_else(|| dir_of(&manifest));
+/// What is already public for rewind detection: each manifest signed by
+/// this key, with its LMS signature (published, or recorded as released).
+enum Published {
+    These(Vec<(String, Vec<u8>, Vec<u8>)>),
+    /// Nothing signed by this key is public: allowed only before the key's
+    /// first signature (the state's next leaf is 0).
+    Nothing,
+}
 
+struct Signed {
+    lms: Vec<u8>,
+    mldsa87: Vec<u8>,
+    q: u64,
+    left: u64,
+}
+
+/// Sign `message` with both keys, under every state safeguard (docs/VM.md
+/// "Signing mirab-guest"): the lock, the state's key, rewind detection,
+/// exhaustion, the leaf recorded durably before any signature exists, and
+/// both signatures verified before they are returned.
+fn sign_core(a: &Args, message: &[u8], published: &Published) -> Result<Signed, String> {
     // 1. One signer at a time, for everything below.
     let _lock = state::lock(&a.state)?;
     // 2. The state, which must be this key's.
@@ -327,23 +354,31 @@ fn sign(a: &Args) -> Result<(), String> {
             a.key_dir.join(LMS_PUB).display()
         ));
     }
-    // 3. Rewind detection: every published signature by this key used a
-    //    leaf below the state's next one.
-    for p in &a.published {
-        let body = read(p)?;
-        let sp = sig_path(&dir_of(p), p, SIG_LMS);
-        let q = lms::verify(&keys.lms_pub, &body, &read_sig(&sp)?).map_err(|e| {
-            format!(
-                "refusing to sign: the published {} does not verify with this LMS key ({e})",
-                sp.display()
-            )
-        })?;
-        if u64::from(q) >= st.next {
+    // 3. Rewind detection: every published (or recorded) signature by this
+    //    key used a leaf below the state's next one. "Nothing published" is
+    //    believed only of a key that has never signed.
+    match published {
+        Published::Nothing if st.next > 0 => {
             return Err(format!(
-                "refusing to sign: {} used LMS leaf {q}, but the state's next leaf is {}. The state was rolled back (restored, copied or edited): signing would use a one-time key twice. Never edit the state; retire this key (keygen, and a mirab release with the new keys).",
-                sp.display(),
-                st.next
+                "refusing to sign: none-published, but this key has signed {} time(s) (the state's next leaf is {}). Once a key has signed, what it released must be given (published lines), or a rolled-back state would go unnoticed; a record that has gone missing is an error, not \"nothing published\".",
+                st.next, st.next
             ));
+        }
+        Published::Nothing => {}
+        Published::These(list) => {
+            for (name, body, sig) in list {
+                let q = lms::verify(&keys.lms_pub, body, sig).map_err(|e| {
+                    format!(
+                        "refusing to sign: the published {name} does not verify with this LMS key ({e})"
+                    )
+                })?;
+                if u64::from(q) >= st.next {
+                    return Err(format!(
+                        "refusing to sign: {name} used LMS leaf {q}, but the state's next leaf is {}. The state was rolled back (restored, copied or edited): signing would use a one-time key twice. Never edit the state; retire this key (keygen, and a mirab release with the new keys).",
+                        st.next
+                    ));
+                }
+            }
         }
     }
     // 4. Exhaustion.
@@ -372,35 +407,88 @@ fn sign(a: &Args) -> Result<(), String> {
         },
     )?;
     // 7. Both signatures, each checked with its public key.
-    let (lms_sig, from_tree) = key.sign(q as u32, &random::<24>()?, &message)?;
+    let (lms_sig, from_tree) = key.sign(q as u32, &random::<24>()?, message)?;
     if from_tree != keys.lms_pub {
         return Err("lms.key is not the private half of lms.pub".into());
     }
-    if lms::verify(&keys.lms_pub, &message, &lms_sig)? != q as u32 {
+    if lms::verify(&keys.lms_pub, message, &lms_sig)? != q as u32 {
         return Err("the LMS signature names another leaf".into());
     }
     let mut ml_sig = vec![0u8; MLDSA_SIG_LEN];
     let n = ml
-        .sign(&message, &mut ml_sig)
+        .sign(message, &mut ml_sig)
         .map_err(|_| "ML-DSA-87 signing failed")?;
     ml_sig.truncate(n);
-    mldsa_verify(&keys.ml_pub, &message, &ml_sig)?;
-    // 8. Only now are they written out.
-    for (ext, sig) in [(SIG_LMS, &lms_sig), (SIG_MLDSA, &ml_sig)] {
-        let path = sig_path(&out_dir, &manifest, ext);
-        state::write_durable(&path, format!("{}\n", B64.encode(sig)).as_bytes(), true)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
+    mldsa_verify(&keys.ml_pub, message, &ml_sig)?;
     let left = total - q - 1;
-    println!(
-        "signed {} (sha256 {}): LMS leaf {q}, {left} left; ML-DSA-87",
-        manifest.display(),
-        sha256_hex(&message)
-    );
     if left < LOW_WATER {
         eprintln!("pq-sign: warning: only {left} LMS signatures left; plan a key rotation");
     }
+    Ok(Signed {
+        lms: lms_sig,
+        mldsa87: ml_sig,
+        q,
+        left,
+    })
+}
+
+/// `sign`: every input on stdin, the signatures on stdout (the envelope at
+/// the top of this file), so the runner, another user, asks through
+/// `sudo -u pq-signer` and shares no file with it.
+fn sign(a: &Args) -> Result<(), String> {
+    use std::io::Read;
+    let mut input = String::new();
+    std::io::stdin()
+        .take(16 << 20)
+        .read_to_string(&mut input)
+        .map_err(|e| format!("stdin: {e}"))?;
+    let b64 = |what: &str, t: &str| {
+        B64.decode(t)
+            .map_err(|_| format!("sign: {what} is not base64"))
+    };
+    let (mut manifest, mut list, mut nothing) = (None, vec![], false);
+    for (i, line) in input.lines().enumerate() {
+        let words: Vec<&str> = line.split(' ').collect();
+        match words.as_slice() {
+            ["manifest", m] if manifest.is_none() => manifest = Some(b64("the manifest", m)?),
+            ["published", m, sig] => list.push((
+                format!("published manifest {}", list.len() + 1),
+                b64("a published manifest", m)?,
+                b64("a published signature", sig)?,
+            )),
+            ["none-published"] => nothing = true,
+            [""] => {}
+            _ => {
+                return Err(format!(
+                    "sign: line {} is not one of manifest, published, none-published",
+                    i + 1
+                ));
+            }
+        }
+    }
+    let message = manifest.ok_or("sign: no manifest line")?;
+    if list.is_empty() != nothing {
+        return Err("sign needs published lines or a none-published line, not both".into());
+    }
+    let published = if nothing {
+        Published::Nothing
+    } else {
+        Published::These(list)
+    };
+    let s = sign_core(a, &message, &published)?;
+    // Base64 and a number: nothing to escape.
+    println!(
+        "{{\"lms\":\"{}\",\"mldsa87\":\"{}\",\"leaf\":{}}}",
+        B64.encode(&s.lms),
+        B64.encode(&s.mldsa87),
+        s.q
+    );
+    eprintln!(
+        "pq-sign: signed a manifest (sha256 {}): LMS leaf {}, {} left; ML-DSA-87",
+        sha256_hex(&message),
+        s.q,
+        s.left
+    );
     Ok(())
 }
 
@@ -461,7 +549,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let run = || -> Result<(), String> {
-        let a = parse(rest)?;
+        let a = parse(cmd, rest)?;
         match cmd.as_str() {
             "keygen" => keygen(&a),
             "sign" => sign(&a),
@@ -469,8 +557,13 @@ fn main() -> ExitCode {
             "status" => status(&a),
             "version" | "--version" => {
                 println!(
-                    "pq-sign {} (LMS_SHA256_M24_H20 + LMOTS_SHA256_N24_W4; ML-DSA-87 by aws-lc-rs 1.19.0)",
-                    env!("CARGO_PKG_VERSION")
+                    "pq-sign {} (LMS_SHA256_M24_H20 + LMOTS_SHA256_N24_W4; ML-DSA-87 by aws-lc-rs 1.19.0; root {})",
+                    env!("CARGO_PKG_VERSION"),
+                    if cfg!(feature = "test-root") {
+                        "TEST BUILD: PQ_SIGN_TEST_ROOT"
+                    } else {
+                        ROOT
+                    }
                 );
                 Ok(())
             }

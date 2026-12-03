@@ -528,6 +528,39 @@ mod tests {
         assert!(verify(&parts[1], &msg, &parts[2]).is_ok());
     }
 
+    // The production set, n = 24 with W4, which no official vector
+    // exercises: two vectors made by hbs-lms 0.1.1 (another implementation;
+    // examples/hbs_lms_vector.rs). Our key from their SEED and I gives their
+    // public key, and our signature at their leaf with their C gives theirs.
+    #[test]
+    fn hbs_lms_production_set_vectors_match_byte_for_byte() {
+        for name in [
+            "hbs-lms 0.1.1, LMS_SHA256_M24_H5 / LMOTS_SHA256_N24_W4, leaf 0",
+            "hbs-lms 0.1.1, LMS_SHA256_M24_H5 / LMOTS_SHA256_N24_W4, leaf 21",
+        ] {
+            let v = vector(name);
+            let (hss_pub, hss_sig, msg) = (
+                get(v, "hssPublic", 0),
+                get(v, "hssSignature", 0),
+                get(v, "message", 0),
+            );
+            let public = &hss_pub[4..];
+            let par = public_params(public).unwrap();
+            assert_eq!(par, Params::sha256_192_w4(5).unwrap());
+            let key = PrivateKey {
+                params: par,
+                i: get(v, "i", 0).try_into().unwrap(),
+                seed: get(v, "seed", 0),
+            };
+            assert_eq!(key.public_key(), public, "{name}");
+            let sig = &hss_sig[4..];
+            let q = be32(sig, 0);
+            let (mine, _) = key.sign(q, &sig[8..8 + 24], &msg).unwrap();
+            assert_eq!(mine, sig, "{name}");
+            assert_eq!(verify(public, &msg, sig), Ok(q));
+        }
+    }
+
     // RFC 8554 F test case 1: verify only (no private key is given).
     #[test]
     fn rfc8554_test_case_1_verifies() {

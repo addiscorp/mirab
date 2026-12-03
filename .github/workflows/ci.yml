@@ -82,7 +82,10 @@ jobs:
         working-directory: tools/pq-sign
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
         working-directory: tools/pq-sign
-      - run: cargo test --locked --release
+      # The release binary: no test-root, so its paths are fixed.
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: tools/pq-sign
+      - run: cargo test --locked --release --features test-root
         working-directory: tools/pq-sign
 
   macos:

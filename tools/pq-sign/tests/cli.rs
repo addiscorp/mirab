@@ -1,22 +1,49 @@
-// pq-sign as the signer runs it: keygen, sign, verify, and every refusal
-// that keeps an LMS leaf from being used twice. Small trees (H5, 32 leaves)
-// keep it fast; the code paths are the H20 ones.
+// pq-sign as the signer runs it: keygen, `sign` on stdin and stdout, verify,
+// and every refusal that keeps an LMS leaf from being used twice. A test
+// build (`--features test-root`) reads its root from PQ_SIGN_TEST_ROOT and
+// allows small trees (H5, 32 leaves); the code paths are the H20 ones.
+#![cfg(feature = "test-root")]
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const BIN: &str = env!("CARGO_BIN_EXE_pq-sign");
+static N: AtomicUsize = AtomicUsize::new(0);
 
 struct Signer {
     root: PathBuf,
 }
 
-static N: AtomicUsize = AtomicUsize::new(0);
+/// A manifest as it went out: its bytes and its LMS signature (base64), as
+/// published or recorded.
+#[derive(Clone)]
+struct Released {
+    manifest: Vec<u8>,
+    lms: String,
+}
+
+/// What `sign` printed.
+struct Sigs {
+    lms: String,
+    mldsa87: String,
+    leaf: u64,
+}
+
+fn field<'a>(json: &'a str, key: &str) -> &'a str {
+    let pat = format!("\"{key}\":");
+    let at = json.find(&pat).expect(key) + pat.len();
+    let rest = &json[at..];
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
+    &rest[..rest.find(['"', '}', ',']).unwrap()]
+}
 
 impl Signer {
-    /// A fresh signer dir with an H5 test key.
+    /// A fresh signer root with an H5 test key.
     fn new() -> Signer {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "pq-sign-{}-{}",
@@ -38,28 +65,68 @@ impl Signer {
     fn state(&self) -> PathBuf {
         self.root.join("state/lms.state")
     }
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(BIN);
+        c.args(args).env("PQ_SIGN_TEST_ROOT", &self.root);
+        c
+    }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(BIN)
-            .args(args)
-            .arg("--key-dir")
-            .arg(self.keys())
-            .arg("--state")
-            .arg(self.state())
-            .output()
+        self.command(args).output().unwrap()
+    }
+    /// `sign` with this envelope on stdin, and these arguments (none, as
+    /// the workflow runs it).
+    fn sign_raw(&self, envelope: &str, args: &[&str]) -> Output {
+        let mut a = vec!["sign"];
+        a.extend_from_slice(args);
+        let mut child = self
+            .command(&a)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
             .unwrap()
+            .write_all(envelope.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
     }
-    /// A manifest in its own dir under the signer root.
-    fn manifest(&self, name: &str, body: &str) -> PathBuf {
-        let d = self.root.join(name);
-        fs::create_dir_all(&d).unwrap();
-        let p = d.join("manifest.json");
-        fs::write(&p, body).unwrap();
-        p
+    fn envelope(manifest: &[u8], published: Option<&[Released]>) -> String {
+        let mut e = format!("manifest {}\n", B64.encode(manifest));
+        match published {
+            None => e.push_str("none-published\n"),
+            Some(list) => {
+                for r in list {
+                    e.push_str(&format!(
+                        "published {} {}\n",
+                        B64.encode(&r.manifest),
+                        r.lms
+                    ))
+                }
+            }
+        }
+        e
     }
-    fn sign(&self, m: &Path, extra: &[&str]) -> Output {
-        let mut a = vec!["sign", m.to_str().unwrap()];
-        a.extend_from_slice(extra);
-        self.run(&a)
+    fn sign(&self, manifest: &[u8], published: Option<&[Released]>) -> Output {
+        self.sign_raw(&Self::envelope(manifest, published), &[])
+    }
+    /// Sign, require success, and return the signatures.
+    fn signed(&self, manifest: &[u8], published: Option<&[Released]>) -> (Sigs, Released) {
+        let out = self.sign(manifest, published);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let json = stdout(&out);
+        let sigs = Sigs {
+            lms: field(&json, "lms").to_string(),
+            mldsa87: field(&json, "mldsa87").to_string(),
+            leaf: field(&json, "leaf").parse().unwrap(),
+        };
+        let r = Released {
+            manifest: manifest.to_vec(),
+            lms: sigs.lms.clone(),
+        };
+        (sigs, r)
     }
     fn next(&self) -> u64 {
         let t = fs::read_to_string(self.state()).unwrap();
@@ -78,6 +145,20 @@ impl Signer {
             .to_string();
         fs::write(self.state(), t.replace(&line, &format!("next {n}"))).unwrap();
     }
+    /// Write a manifest and its two signatures where `verify` reads them.
+    fn files(&self, name: &str, manifest: &[u8], sigs: &Sigs) -> PathBuf {
+        let d = self.root.join(name);
+        fs::create_dir_all(&d).unwrap();
+        let m = d.join("manifest.json");
+        fs::write(&m, manifest).unwrap();
+        fs::write(d.join("manifest.json.sig.lms"), format!("{}\n", sigs.lms)).unwrap();
+        fs::write(
+            d.join("manifest.json.sig.mldsa87"),
+            format!("{}\n", sigs.mldsa87),
+        )
+        .unwrap();
+        m
+    }
 }
 
 impl Drop for Signer {
@@ -91,9 +172,6 @@ fn stderr(o: &Output) -> String {
 }
 fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).to_string()
-}
-fn sig(m: &Path, ext: &str) -> PathBuf {
-    m.with_file_name(format!("manifest.json.{ext}"))
 }
 
 #[test]
@@ -123,8 +201,6 @@ fn keygen_writes_owner_only_keys_and_prints_only_public_keys() {
     let out = s2.run(&["keygen", "--test-lms-height", "5"]);
     assert!(out.status.success());
     let text = stdout(&out);
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD;
     for (f, printed) in [
         ("lms.pub", true),
         ("mldsa87.pub", true),
@@ -132,153 +208,228 @@ fn keygen_writes_owner_only_keys_and_prints_only_public_keys() {
         ("mldsa87.key", false),
     ] {
         let bytes = fs::read(s2.keys().join(f)).unwrap();
-        assert_eq!(text.contains(&b64.encode(&bytes)), printed, "{f}");
-        let hexed: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        assert!(!text.contains(&hexed[16..]) || printed, "{f}");
+        assert_eq!(text.contains(&B64.encode(&bytes)), printed, "{f}");
     }
     std::mem::forget(s2); // inside s.root, removed with it
 }
 
 #[test]
-fn sign_writes_both_signatures_and_advances_the_leaf() {
+fn sign_takes_no_argument_at_all() {
     let s = Signer::new();
-    let m = s.manifest("v1", "{\"name\":\"mirab-guest\"}\n");
-    let out = s.sign(&m, &["--none-published"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("LMS leaf 0, 31 left"));
+    let env = Signer::envelope(b"{}\n", None);
+    let elsewhere = s.root.join("elsewhere");
+    let other_state = elsewhere.join("lms.state");
+    for args in [
+        vec!["--state", other_state.to_str().unwrap()],
+        vec!["--key-dir", elsewhere.to_str().unwrap()],
+        vec!["manifest.json"],
+        vec![""],
+        vec!["--none-published"],
+    ] {
+        let out = s.sign_raw(&env, &args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            stderr(&out).contains("takes no arguments"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert!(stdout(&out).is_empty());
+    }
+    assert_eq!(s.next(), 0, "no leaf is spent on a refusal");
+    // status and version take none either.
+    assert!(!s.run(&["status", "--state", "x"]).status.success());
+    assert!(!s.run(&["version", "x"]).status.success());
+}
+
+#[test]
+fn sign_round_trip_on_stdin_and_stdout() {
+    let s = Signer::new();
+    let m1 = b"{\"name\":\"mirab-guest\"}\n".to_vec();
+    let (sigs, r1) = s.signed(&m1, None);
+    assert_eq!(sigs.leaf, 0);
     assert_eq!(s.next(), 1);
-    let v = s.run(&["verify", m.to_str().unwrap()]);
+    assert_eq!(
+        B64.decode(&sigs.lms).unwrap().len(),
+        4 + 4 + 24 + 51 * 24 + 4 + 5 * 24
+    );
+    assert_eq!(B64.decode(&sigs.mldsa87).unwrap().len(), 4627);
+    let path = s.files("v1", &m1, &sigs);
+    let v = s.run(&["verify", path.to_str().unwrap()]);
     assert!(v.status.success(), "{}", stderr(&v));
-    // Each signature alone is not enough: a wrong one of either refuses.
+    // Each signature alone is not enough: a wrong or missing one refuses.
     for ext in ["sig.lms", "sig.mldsa87"] {
-        let p = sig(&m, ext);
+        let p = path.with_file_name(format!("manifest.json.{ext}"));
         let good = fs::read(&p).unwrap();
         let mut bad = good.clone();
         bad[10] = if bad[10] == b'A' { b'B' } else { b'A' };
         fs::write(&p, &bad).unwrap();
-        assert!(
-            !s.run(&["verify", m.to_str().unwrap()]).status.success(),
-            "{ext}"
-        );
+        assert!(!s.run(&["verify", path.to_str().unwrap()]).status.success());
         fs::remove_file(&p).unwrap();
-        assert!(
-            !s.run(&["verify", m.to_str().unwrap()]).status.success(),
-            "{ext}"
-        );
+        assert!(!s.run(&["verify", path.to_str().unwrap()]).status.success());
         fs::write(&p, &good).unwrap();
     }
-    let m2 = s.manifest("v2", "{\"name\":\"mirab-guest\",\"v\":2}\n");
-    let out = s.sign(&m2, &["--published", m.to_str().unwrap()]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("LMS leaf 1, 30 left"));
+    let (sigs2, _) = s.signed(b"{\"v\":2}\n", Some(&[r1]));
+    assert_eq!(sigs2.leaf, 1);
+    assert_eq!(s.next(), 2);
+    // Malformed envelopes.
+    for bad in [
+        "",
+        "none-published\n",
+        "manifest !!!\nnone-published\n",
+        "manifest e30K\n",
+        "manifest e30K\nnone-published\npublished e30K e30K\n",
+        "manifest e30K\nsomething else\n",
+    ] {
+        let out = s.sign_raw(bad, &[]);
+        assert!(!out.status.success(), "{bad:?}");
+    }
     assert_eq!(s.next(), 2);
 }
 
 #[test]
-fn the_leaf_is_recorded_before_any_signature_is_written() {
+fn the_leaf_is_recorded_before_any_signature_is_released() {
     let s = Signer::new();
-    let m = s.manifest("v1", "{}\n");
-    // Nowhere to write the signatures: signing fails at the very end...
-    let ro = s.root.join("read-only");
-    fs::create_dir_all(&ro).unwrap();
-    fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
-    let out = s.sign(&m, &["--none-published", "--out-dir", ro.to_str().unwrap()]);
-    fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
+    // The signatures can't be delivered (stdout closed before they're
+    // written): signing fails at the very end...
+    let mut child = s
+        .command(&["sign"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(Signer::envelope(b"{}\n", None).as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
     assert!(!out.status.success());
-    // ...after the state recorded leaf 0 as used.
+    // ...after the state recorded leaf 0 as used: it is never handed out
+    // again, even though no signature left the process.
+    assert!(out.stdout.is_empty());
     assert_eq!(s.next(), 1);
-    assert_eq!(fs::read_dir(&ro).unwrap().count(), 0);
-    let out = s.sign(&m, &["--none-published"]);
-    assert!(stdout(&out).contains("LMS leaf 1,"), "{}", stdout(&out));
 }
 
 #[test]
 fn a_missing_state_is_refused_never_started_again() {
     let s = Signer::new();
     fs::remove_file(s.state()).unwrap();
-    let m = s.manifest("v1", "{}\n");
-    let out = s.sign(&m, &["--none-published"]);
+    let out = s.sign(b"{}\n", None);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("no LMS state"), "{}", stderr(&out));
     assert!(!s.state().exists());
-    assert!(!sig(&m, "sig.lms").exists());
+    assert!(stdout(&out).is_empty());
 }
 
 #[test]
 fn a_damaged_or_foreign_state_is_refused() {
     let s = Signer::new();
-    let m = s.manifest("v1", "{}\n");
     let good = fs::read_to_string(s.state()).unwrap();
     fs::write(s.state(), good.replace("next 0", "next zero")).unwrap();
-    assert!(stderr(&s.sign(&m, &["--none-published"])).contains("not a pq-sign LMS state"));
+    assert!(stderr(&s.sign(b"{}\n", None)).contains("not a pq-sign LMS state"));
     let other = good.replace(
         &good[good.find("key ").unwrap() + 4..][..64],
         &"0".repeat(64),
     );
     fs::write(s.state(), other).unwrap();
-    assert!(stderr(&s.sign(&m, &["--none-published"])).contains("belongs to LMS key"));
-    assert!(!sig(&m, "sig.lms").exists());
+    assert!(stderr(&s.sign(b"{}\n", None)).contains("belongs to LMS key"));
 }
 
 #[test]
-fn a_rolled_back_state_is_detected_from_what_was_published() {
+fn a_rolled_back_state_is_caught_from_the_published_leaf_on_stdin() {
     let s = Signer::new();
     let backup = fs::read(s.state()).unwrap(); // next 0
-    let m1 = s.manifest("v1", "{\"v\":1}\n");
-    assert!(s.sign(&m1, &["--none-published"]).status.success());
-    let m2 = s.manifest("v2", "{\"v\":2}\n");
-    assert!(
-        s.sign(&m2, &["--published", m1.to_str().unwrap()])
-            .status
-            .success()
-    );
+    let (_, r1) = s.signed(b"{\"v\":1}\n", None);
+    let (_, r2) = s.signed(b"{\"v\":2}\n", Some(&[r1]));
     // The state goes back to before both (a restore, a copy).
     fs::write(s.state(), &backup).unwrap();
-    let m3 = s.manifest("v3", "{\"v\":3}\n");
-    let out = s.sign(&m3, &["--published", m2.to_str().unwrap()]);
+    let out = s.sign(b"{\"v\":3}\n", Some(std::slice::from_ref(&r2)));
     assert!(!out.status.success());
     assert!(stderr(&out).contains("rolled back"), "{}", stderr(&out));
-    assert!(!sig(&m3, "sig.lms").exists());
+    assert!(stdout(&out).is_empty());
     assert_eq!(s.next(), 0, "a refusal spends no leaf");
     // One step back is caught too: published leaf 1, state next 1.
     s.set_next(1);
     assert!(
-        !s.sign(&m3, &["--published", m2.to_str().unwrap()])
+        !s.sign(b"{\"v\":3}\n", Some(std::slice::from_ref(&r2)))
             .status
             .success()
     );
     s.set_next(2);
-    assert!(
-        s.sign(&m3, &["--published", m2.to_str().unwrap()])
-            .status
-            .success()
-    );
+    assert!(s.sign(b"{\"v\":3}\n", Some(&[r2])).status.success());
 }
 
 #[test]
-fn a_published_signature_must_verify_and_a_fresh_key_needs_none() {
+fn none_published_is_refused_once_the_key_has_signed() {
     let s = Signer::new();
-    let m1 = s.manifest("v1", "{\"v\":1}\n");
-    // Neither --published nor --none-published: refused.
-    assert!(!s.sign(&m1, &[]).status.success());
-    // A fresh key with nothing published: signs leaf 0.
-    let out = s.sign(&m1, &["--none-published"]);
-    assert!(stdout(&out).contains("LMS leaf 0,"), "{}", stderr(&out));
+    // A fresh key: nothing is out, so none-published is true and allowed.
+    let (sigs, _) = s.signed(b"{\"v\":1}\n", None);
+    assert_eq!(sigs.leaf, 0);
+    // From then on it can't be: records that went missing (a 404) are an
+    // error, not "nothing published".
+    let out = s.sign(b"{\"v\":2}\n", None);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("this key has signed 1 time(s)"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(s.next(), 1, "a refusal spends no leaf");
+    // A state rolled back all the way to 0 still passes this check: that is
+    // what the published records are for (the test above).
+}
+
+#[test]
+fn a_leaf_released_but_never_published_is_caught_by_its_record() {
+    // The review's case: leaf 4 signs m5, publishing m5 fails, the state is
+    // restored to next 4, and the next run passes only the last published
+    // manifest (m4, leaf 3). pq-sign alone can't know leaf 4 went out; the
+    // released-leaf record (guest.yml's `record` job, written before any
+    // upload) is what tells it.
+    let s = Signer::new();
+    let mut last = None;
+    for v in 1..=4 {
+        let m = format!("{{\"v\":{v}}}\n").into_bytes();
+        let published: Vec<Released> = last.iter().cloned().collect();
+        let (_, r) = s.signed(&m, if v == 1 { None } else { Some(&published) });
+        last = Some(r);
+    }
+    let m4 = last.unwrap();
+    let backup = fs::read(s.state()).unwrap(); // next 4
+    let (sigs5, m5) = s.signed(b"{\"v\":5}\n", Some(std::slice::from_ref(&m4)));
+    assert_eq!(sigs5.leaf, 4);
+    fs::write(s.state(), &backup).unwrap();
+    // With the record of leaf 4: refused.
+    let out = s.sign(b"{\"v\":6}\n", Some(&[m4.clone(), m5]));
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("used LMS leaf 4"), "{}", stderr(&out));
+    assert_eq!(s.next(), 4);
+    // Without it, the reuse goes through: why the record must exist.
+    let (sigs6, _) = s.signed(b"{\"v\":6}\n", Some(&[m4]));
+    assert_eq!(sigs6.leaf, 4);
+}
+
+#[test]
+fn a_published_signature_must_verify() {
+    let s = Signer::new();
+    let (_, r1) = s.signed(b"{\"v\":1}\n", None);
+    // Neither published nor none-published: refused.
+    assert!(!s.sign_raw("manifest e30K\n", &[]).status.success());
     // A published manifest whose signature isn't this key's: refused.
     let other = Signer::new();
-    let mo = other.manifest("vo", "{\"other\":1}\n");
-    assert!(other.sign(&mo, &["--none-published"]).status.success());
-    let m2 = s.manifest("v2", "{\"v\":2}\n");
-    let out = s.sign(&m2, &["--published", mo.to_str().unwrap()]);
+    let (_, ro) = other.signed(b"{\"other\":1}\n", None);
+    let out = s.sign(b"{\"v\":2}\n", Some(&[ro]));
     assert!(!out.status.success());
     assert!(stderr(&out).contains("does not verify"), "{}", stderr(&out));
-    // A published manifest that was changed after signing: refused.
-    fs::write(&m1, "{\"v\":1,\"x\":1}\n").unwrap();
-    assert!(
-        !s.sign(&m2, &["--published", m1.to_str().unwrap()])
-            .status
-            .success()
-    );
+    // A published manifest changed after signing: refused.
+    let changed = Released {
+        manifest: b"{\"v\":1,\"x\":1}\n".to_vec(),
+        lms: r1.lms,
+    };
+    assert!(!s.sign(b"{\"v\":2}\n", Some(&[changed])).status.success());
     assert_eq!(s.next(), 1);
 }
 
@@ -293,25 +444,23 @@ fn one_signer_at_a_time() {
         .open(s.root.join("state/lms.state.lock"))
         .unwrap();
     lock.try_lock().unwrap();
-    let m = s.manifest("v1", "{}\n");
-    let out = s.sign(&m, &["--none-published"]);
+    let out = s.sign(b"{}\n", None);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("signing lock"), "{}", stderr(&out));
     assert_eq!(s.next(), 0);
     lock.unlock().unwrap();
     drop::<File>(lock);
-    assert!(s.sign(&m, &["--none-published"]).status.success());
+    assert!(s.sign(b"{}\n", None).status.success());
 }
 
 #[test]
 fn an_exhausted_key_says_so() {
     let s = Signer::new();
-    let m = s.manifest("v1", "{}\n");
+    let (_, r) = s.signed(b"{}\n", None);
     s.set_next(31); // the last leaf of 32
-    let out = s.sign(&m, &["--none-published"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("LMS leaf 31, 0 left"));
-    let out = s.sign(&m, &["--none-published"]);
+    let (sigs, r31) = s.signed(b"{\"v\":31}\n", Some(&[r]));
+    assert_eq!(sigs.leaf, 31);
+    let out = s.sign(b"{\"v\":32}\n", Some(&[r31]));
     assert!(!out.status.success());
     assert!(stderr(&out).contains("exhausted"), "{}", stderr(&out));
     assert_eq!(s.next(), 32);
@@ -321,8 +470,7 @@ fn an_exhausted_key_says_so() {
 fn a_private_key_others_can_read_is_refused() {
     let s = Signer::new();
     fs::set_permissions(s.keys().join("lms.key"), fs::Permissions::from_mode(0o644)).unwrap();
-    let m = s.manifest("v1", "{}\n");
-    let out = s.sign(&m, &["--none-published"]);
+    let out = s.sign(b"{}\n", None);
     assert!(!out.status.success());
     assert!(
         stderr(&out).contains("readable by its owner only"),

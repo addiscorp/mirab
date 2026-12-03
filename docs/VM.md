@@ -218,8 +218,10 @@ https://mirab-releases.addis.gg/mirab-guest/
   protocol-<N>/latest.json           {"name":"mirab-guest","version":"v2026-12-02-1796225574"}:
                                      the newest image for guest protocol N (what a mirab follows)
   latest.json                        the newest image of all (for people and the site)
-  signed.json                        the newest version signed and uploaded (booted or not):
-                                     where the signer reads the last LMS leaf released
+  released/<version>/                every manifest the signer signed, with both signatures,
+                                     recorded before any upload (published or not)
+  signed.json                        {"version","leaf"}: the newest released/ record, where
+                                     the signer reads the last LMS leaf released
   <version>/manifest.json            name, version, protocol, min_mirab, commit, published_at;
                                      per platform: kernel, rootfs, vz, agent and `layers`
                                      (name, version, requires), each with file, sha256, size,
@@ -316,14 +318,30 @@ aux data, computes a wrong public key at n = 24; RustCrypto's
 `lms-signature` has no SHA-256/192.
 
 ```
-pq-sign keygen [--key-dir DIR] [--state FILE]
-pq-sign sign <manifest.json> [--key-dir DIR] [--state FILE]
-             (--published <manifest.json>)... | --none-published  [--out-dir DIR]
-pq-sign verify <manifest.json> [--key-dir DIR] [--sig-dir DIR]
-pq-sign status [--key-dir DIR] [--state FILE]
+pq-sign keygen
+pq-sign sign                            stdin: the envelope below; stdout: JSON
+pq-sign verify <manifest.json> [--sig-dir DIR]
+pq-sign status
 pq-sign version
-defaults: --key-dir /Volumes/pq-signer/keys   --state /Volumes/pq-signer/state/lms.state
 ```
+
+The paths are built in: the keys in `/Volumes/pq-signer/keys`, the LMS
+state at `/Volumes/pq-signer/state/lms.state`. **`sign` takes no argument
+at all** (any argument is refused), so nothing that may run it can name
+another key or state. Only a test build (`--features test-root`, never the
+release binary; `pq-sign.yml` checks `version` says
+`root /Volumes/pq-signer`) reads another root, from `PQ_SIGN_TEST_ROOT`, and
+lets `keygen` make small trees (`--test-lms-height`).
+
+`sign`'s envelope, on stdin, one line each (base64 as one word):
+
+```
+manifest <base64 of the manifest's exact bytes>                        exactly once
+published <base64 of a released manifest> <base64 of its LMS signature>   once per leaf already released
+none-published                                                         instead, only for a key that has never signed
+```
+
+and on stdout one line of JSON: `{"lms":"<base64>","mldsa87":"<base64>","leaf":<q>}`.
 
 - `keygen` writes `lms.key`, `lms.pub`, `mldsa87.key`, `mldsa87.pub` into the
   key directory (made 0700; every file 0600) and a new `lms.state` (next leaf
@@ -332,13 +350,9 @@ defaults: --key-dir /Volumes/pq-signer/keys   --state /Volumes/pq-signer/state/l
   ‖ u32 LM-OTS type ‖ I (16 bytes) ‖ SEED (24 bytes), the private elements
   derived as in RFC 8554 Appendix A; `mldsa87.key` is the 32-byte FIPS 204
   seed ξ. It computes the whole tree once: about a minute on 20 cores.
-- `sign` writes `<manifest>.sig.lms` and `<manifest>.sig.mldsa87`. Each
-  signature computes the tree again from `lms.key` (nothing else is kept;
-  about 45 s), checks that it gives `lms.pub`, and verifies both signatures
-  before they are written.
-- `--published` names a published manifest (its `.sig.lms` beside it);
-  `--none-published` says nothing signed by this key is public yet. One of
-  the two is required.
+- `sign` computes the tree again from `lms.key` for each signature (nothing
+  else is kept; about 45 s), checks that it gives `lms.pub`, and verifies
+  both signatures before it prints them.
 
 **The LMS state is what keeps a one-time key from being used twice.**
 
@@ -351,12 +365,22 @@ defaults: --key-dir /Volumes/pq-signer/keys   --state /Volumes/pq-signer/state/l
   signing; a second signer is refused at once. guest.yml also runs one sign
   job at a time across workflows (concurrency group `mirab-signer`, never
   cancelled).
+- **Every released leaf is public.** guest.yml's `record` job writes each
+  signed manifest and both its signatures to `mirab-guest/released/<version>/`
+  and points `mirab-guest/signed.json` (`{"version","leaf"}`) at it, before
+  anything of the version is uploaded and whatever happens after (it runs
+  `always()` once the sign job succeeded; publish waits for it). A signature
+  that never got published, because an upload failed or the run was
+  cancelled, still counts. Only a run cancelled between the sign and record
+  jobs leaves a leaf unrecorded.
 - **Rewind detection.** Before signing, the sign job fetches what is already
-  public: `mirab-guest/signed.json` (the newest version signed and uploaded,
-  booted or not) and the protocol's `latest.json`, each with its manifest and
-  `.sig.lms`. pq-sign verifies each with its own LMS key, reads the leaf it
-  used, and refuses unless its state's next leaf is past every one: a state
-  restored from a backup, copied or edited is caught there.
+  released: `signed.json`'s record and the protocol's `latest.json`, each
+  manifest with its `.sig.lms`, into the envelope. pq-sign verifies each with
+  its own LMS key, reads the leaf it used, and refuses unless its state's
+  next leaf is past every one: a state restored from a backup, copied or
+  edited is caught there. `none-published` is believed only of a key that
+  has never signed (its next leaf is 0): once it has, a record that went
+  missing (a 404) is an error, not "nothing published".
 - A missing state is refused, never started again at 0; a state for
   another key, or damaged, is refused; a private key file others can read is
   refused. Nothing is spent on a refusal.
@@ -381,19 +405,37 @@ defaults: --key-dir /Volumes/pq-signer/keys   --state /Volumes/pq-signer/state/l
   `src/isolation/guest-keys.ts`, a mirab release, and a new guest protocol if
   older mirabs would follow the same pointer. Installed images are fetched
   again once by the new mirab.
-- The signer runs guest.yml's `sign` job as a GitHub runner (group `signer`,
-  label `mirab-signer`, a LaunchDaemon as `pq-signer`) that never runs pull
-  request code: the job needs environment `guest-release`, which only `main`
-  can deploy. It holds no secret and no R2 key: it gets the manifest's bytes
-  as the `manifest` job's output (checked against its sha256) and hands back
-  the two signatures as its own outputs. The publish job then checks both
-  with the keys in mirab's source before anything is uploaded, and again on
-  the bytes read back from the bucket.
-- pq-sign reaches the signer only as the bytes `tools/pq-sign/release.json`
-  pins by sha256: `pq-sign.yml` builds it on main
+- **The runner's user is not the key owner.** The signer runs guest.yml's
+  `sign` job as a GitHub runner in group `signer` (label `mirab-signer`),
+  under its own user, which can't read `/Volumes/pq-signer` and is not an
+  admin. The group admits repository addiscorp/mirab only, and only the
+  workflow `addiscorp/mirab/.github/workflows/guest.yml@refs/heads/main`: a
+  workflow edited on another ref, or one from a fork, can't reach it. The job
+  also needs environment `guest-release` (main only).
+- **One sudoers rule, one command.** The runner's user may run exactly
+  `/usr/local/libexec/pq-sign sign` with no arguments, as `pq-signer`:
+
+  ```
+  <runner user> ALL = (pq-signer) NOPASSWD: /usr/local/libexec/pq-sign sign ""
+  ```
+
+  The job runs `sudo -n -u pq-signer /usr/local/libexec/pq-sign sign <
+  envelope > sigs.json`. A job that did reach the runner could at most ask
+  for a signature through pq-sign, which keeps the state right; it can never
+  read the keys or point pq-sign at another state. The job holds no secret
+  and no R2 key: the manifest's bytes come from the `manifest` job's
+  outputs (checked against its sha256), the signatures leave as the job's
+  own outputs, and no file is shared between the two users. The publish job
+  then checks both with the keys in mirab's source before anything of the
+  version is uploaded, and again on the bytes read back from the bucket.
+- **pq-sign itself.** Infra installs it root-owned at
+  `/usr/local/libexec/pq-sign`, as the bytes `tools/pq-sign/release.json`
+  pins by sha256; the sign job checks that before it signs. `pq-sign.yml`
+  builds it on main
   (`https://mirab-releases.addis.gg/pq-sign/v<version>/pq-sign-darwin-arm64`,
-  never rewritten), and a pull request pins its sha256. Repo variables
-  `MIRAB_SIGNER_KEY_DIR` and `MIRAB_SIGNER_STATE` override the default paths.
+  never rewritten). Before a sha256 is pinned, Sami builds the same commit on
+  the signer and the two sha256s must match; a difference is explained
+  first (the CI host's toolchain is not pinned).
 - SP 800-208 §8.1 expects LMS keys to be generated and used inside a FIPS
   140 level 3 hardware module; a dedicated machine is not that, and is the
   gap if we ever need validation.

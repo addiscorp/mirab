@@ -2,7 +2,8 @@
 // require its test (tools/pq-sign/tests/cli.rs) to fail: the leaf recorded
 // durably before any signature exists, rewind detection from what was
 // published (each published signature verified first), one signer at a
-// time, exhaustion, a missing or foreign state refused, private keys
+// time, exhaustion, a missing or foreign state refused, "none published"
+// only before the first signature, `sign` taking no argument, private keys
 // readable by their owner only, keys never overwritten. Source is always
 // restored; transcripts go to .tmp/revert-pq-sign-*.log.
 //   node scripts/pq-sign-revert.mjs [name filter]
@@ -20,35 +21,80 @@ const save = `    // 6. The leaf is spent, durably, before any signature exists.
         },
     )?;
 `
+const printed = `    println!(
+        "{{\\"lms\\":\\"{}\\",\\"mldsa87\\":\\"{}\\",\\"leaf\\":{}}}",
+        B64.encode(&s.lms),
+        B64.encode(&s.mldsa87),
+        s.q
+    );
+`
 const mutations = [
   [
-    'the leaf is recorded before the signatures are written',
+    'the leaf is recorded before the signatures are released',
     main,
     [
       [save, ''],
       [
-        '    let left = total - q - 1;\n',
-        `${save.replace('// 6.', '// (moved)')}    let left = total - q - 1;\n`,
+        printed,
+        `${printed}    state::save(&a.state, &state::State { key: sha256_hex(&public_keys(&a.key_dir)?.lms_pub), next: s.q + 1 })?;\n`,
       ],
     ],
-    'the_leaf_is_recorded_before_any_signature_is_written',
+    'the_leaf_is_recorded_before_any_signature_is_released',
   ],
   [
     'rewind detection',
     main,
-    [['        if u64::from(q) >= st.next {', '        if false {']],
-    'a_rolled_back_state_is_detected_from_what_was_published',
+    [
+      [
+        '                if u64::from(q) >= st.next {',
+        '                if false {',
+      ],
+    ],
+    'a_rolled_back_state_is_caught_from_the_published_leaf_on_stdin',
+  ],
+  [
+    'rewind detection (a released leaf, recorded)',
+    main,
+    [
+      [
+        '                if u64::from(q) >= st.next {',
+        '                if false {',
+      ],
+    ],
+    'a_leaf_released_but_never_published_is_caught_by_its_record',
   ],
   [
     'a published signature is verified before its leaf is believed',
     main,
     [
       [
-        'lms::verify(&keys.lms_pub, &body, &read_sig(&sp)?)',
-        'Ok::<u32, String>(u32::from_be_bytes(read_sig(&sp)?[..4].try_into().unwrap()))',
+        'lms::verify(&keys.lms_pub, body, sig)',
+        'Ok::<u32, String>(u32::from_be_bytes(sig[..4].try_into().unwrap()))',
       ],
     ],
-    'a_published_signature_must_verify_and_a_fresh_key_needs_none',
+    'a_published_signature_must_verify',
+  ],
+  [
+    'none-published only before the first signature',
+    main,
+    [
+      [
+        '        Published::Nothing if st.next > 0 => {',
+        '        Published::Nothing if false => {',
+      ],
+    ],
+    'none_published_is_refused_once_the_key_has_signed',
+  ],
+  [
+    'sign takes no argument',
+    main,
+    [
+      [
+        'if matches!(cmd, "sign" | "status" | "version" | "--version") && !argv.is_empty() {',
+        'if false {',
+      ],
+    ],
+    'sign_takes_no_argument_at_all',
   ],
   [
     'one signer at a time',
@@ -115,7 +161,16 @@ for (const [name, file, replacements, filter] of mutations) {
     )
     const result = spawnSync(
       'cargo',
-      ['test', '--locked', '--release', '--test', 'cli', filter],
+      [
+        'test',
+        '--locked',
+        '--release',
+        '--features',
+        'test-root',
+        '--test',
+        'cli',
+        filter,
+      ],
       { cwd: 'tools/pq-sign', encoding: 'utf8', timeout: 600000 },
     )
     writeFileSync(

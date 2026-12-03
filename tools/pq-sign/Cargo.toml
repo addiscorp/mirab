@@ -14,6 +14,12 @@ publish = false
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "=0.22.1"
 
+[features]
+# Tests only: read the root from PQ_SIGN_TEST_ROOT, and allow small LMS trees
+# (keygen --test-lms-height). The release binary is built without it
+# (pq-sign.yml checks), so its paths are fixed.
+test-root = []
+
 [profile.release]
 codegen-units = 1
 lto = true

@@ -34,9 +34,11 @@
 #   protocol-<N>/latest.json          the newest image for guest protocol N: what a
 #                                     mirab speaking N follows; a bump leaves it in place
 #   latest.json                       the newest image of all (for people and the site)
-#   signed.json                       the newest version signed and uploaded (booted or
-#                                     not): what the signer reads the last released LMS
-#                                     leaf from
+#   released/<version>/               every manifest the signer signed, with both
+#                                     signatures, recorded before any upload (published
+#                                     or not): each LMS leaf released
+#   signed.json                       {"version","leaf"}: the newest released/ record, what
+#                                     the signer reads the last released leaf from
 # <version> is v<YYYY-MM-DD in MST>-<unix epoch seconds>, taken when publish
 # starts. Versions are immutable and stay. A pointer moves only after the
 # boot job installed the version by name and ran the live VM tests on it,
@@ -49,23 +51,24 @@
 #
 # Signing is post-quantum only (addiscorp/aps#29, Sami 3 Dec, CNSA 2.0): LMS
 # (SHA-256/192) and ML-DSA-87, both required. The private keys never leave
-# our signing machine and are never a GitHub secret: the `sign` job runs
-# there (runner label mirab-signer, environment guest-release, which only
-# main can deploy), takes the manifest from the `manifest` job's outputs and
-# hands back the two signatures as its own outputs (no artifacts, no R2 key
-# on the signer). It runs pq-sign (tools/pq-sign), the binary pinned by
-# sha256 in tools/pq-sign/release.json, with the key directory and the LMS
-# state from repo variables MIRAB_SIGNER_KEY_DIR / MIRAB_SIGNER_STATE (the
-# defaults are pq-sign's: /Volumes/pq-signer/keys, /Volumes/pq-signer/state/
-# lms.state). Before signing it reads the LMS leaf of what is already public
-# (signed.json and this protocol's latest, each verified with our LMS key)
-# and pq-sign refuses unless its own state is past it. One signer at a time,
-# across workflows (concurrency group mirab-signer), never cancelled. The
-# publish job checks both signatures with the keys in mirab's source before
-# anything is uploaded. Docs: docs/VM.md "Signing mirab-guest".
+# our signing machine and are never a GitHub secret. The `sign` job runs
+# there (runner group `signer`, label mirab-signer, which admits only this
+# workflow on refs/heads/main; environment guest-release). Its runner user
+# does not own the keys: it runs `sudo -n -u pq-signer
+# /usr/local/libexec/pq-sign sign`, the one command a sudoers rule allows
+# (no arguments: pq-sign's key and state paths are built in), with the
+# manifest and every leaf already released on stdin and the signatures on
+# stdout. The installed pq-sign must be the one tools/pq-sign/release.json
+# pins by sha256. pq-sign refuses unless its state is past every released
+# leaf. The `record` job then makes the leaf public (released/<version>/ and
+# signed.json) before anything else is uploaded, whatever happens after;
+# the publish job checks both signatures with the keys in mirab's source
+# before anything of the version is uploaded. One signer at a time, across
+# workflows (concurrency group mirab-signer), never cancelled. Docs:
+# docs/VM.md "Signing mirab-guest".
 #
 # Keys: release-staging (STAGING_R2_*) for the build jobs and `manifest`;
-# release (R2_* and the STAGING_R2_* copies) for publish and latest, each key
+# release (R2_* and the STAGING_R2_* copies) for record, publish and latest, each key
 # given only to the steps that use it. Every job that holds a key runs the
 # Bun guest-agent/components.json pins, downloaded and checked by sha256
 # (scripts/pinned-bun.sh), never one already on the runner.
@@ -330,11 +333,16 @@ jobs:
           "$BUN" scripts/r2.ts stage guest "${STAGING}/publish/"
 
   sign:
-    # On our signing machine only, as user pq-signer: the keys and the LMS
-    # state are there and nowhere else. It gets the manifest's bytes from
-    # the manifest job's outputs and gives back the two signatures as its own
-    # outputs; it holds no secret and needs no R2 key. Main only: the
-    # environment admits main alone, and the condition says so again.
+    # On our signing machine only. The runner's user is not the key owner:
+    # it can ask for a signature through one sudoers rule, for exactly
+    # `/usr/local/libexec/pq-sign sign ""` as user pq-signer (no arguments,
+    # so no other key or state can be named), and can't read
+    # /Volumes/pq-signer. pq-sign takes everything on stdin and prints the
+    # signatures on stdout: no file is shared between the two users. The
+    # manifest's bytes come from the manifest job's outputs; the signatures
+    # leave as this job's outputs. It holds no secret and no R2 key. Main
+    # only: the environment admits main alone, the runner group admits only
+    # guest.yml@refs/heads/main, and the condition says so again.
     name: Sign the manifest (LMS + ML-DSA-87, on our signer)
     needs: [manifest]
     if: ${{ github.ref == 'refs/heads/main' }}
@@ -349,53 +357,53 @@ jobs:
     outputs:
       lms: ${{ steps.sign.outputs.lms }}
       mldsa87: ${{ steps.sign.outputs.mldsa87 }}
+      leaf: ${{ steps.sign.outputs.leaf }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: tools/pq-sign/release.json
           sparse-checkout-cone-mode: false
-      # pq-sign as built by pq-sign.yml and pinned by sha256 in
-      # tools/pq-sign/release.json: these bytes or nothing.
-      - name: pq-sign, pinned by sha256
+      # The pq-sign the machine runs (installed root-owned by infra) is the
+      # one tools/pq-sign/release.json pins: these bytes or nothing.
+      - name: The installed pq-sign is the pinned one
         run: |
           set -euo pipefail
           pin=tools/pq-sign/release.json
-          url="$(plutil -extract darwin-arm64.url raw -o - "$pin")"
           want="$(plutil -extract darwin-arm64.sha256 raw -o - "$pin")"
           if [ -z "$want" ]; then
-            echo "::error::pq-sign is not pinned yet: run pq-sign.yml on main, then set darwin-arm64.sha256 in $pin"
+            echo "::error::pq-sign is not pinned yet: run pq-sign.yml on main, compare with Sami's build on the signer, then set darwin-arm64.sha256 in $pin"
             exit 1
           fi
-          mkdir -p "$RUNNER_TEMP/pq-sign"
-          curl -fsSL "$url" -o "$RUNNER_TEMP/pq-sign/pq-sign"
-          got="$(shasum -a 256 "$RUNNER_TEMP/pq-sign/pq-sign" | cut -d' ' -f1)"
-          [ "$got" = "$want" ] || { echo "::error::$url is $got, not the pinned $want"; exit 1; }
-          chmod 755 "$RUNNER_TEMP/pq-sign/pq-sign"
-          "$RUNNER_TEMP/pq-sign/pq-sign" version
+          got="$(shasum -a 256 /usr/local/libexec/pq-sign | cut -d' ' -f1)"
+          [ "$got" = "$want" ] || { echo "::error::/usr/local/libexec/pq-sign is $got, not the pinned $want"; exit 1; }
       - name: The manifest, from the manifest job
         env:
-          V: ${{ needs.manifest.outputs.version }}
           MANIFEST: ${{ needs.manifest.outputs.manifest }}
           WANT: ${{ needs.manifest.outputs.manifest_sha256 }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/sign/$V"
-          printf '%s' "$MANIFEST" | base64 -d > "$RUNNER_TEMP/sign/$V/manifest.json"
-          got="$(shasum -a 256 "$RUNNER_TEMP/sign/$V/manifest.json" | cut -d' ' -f1)"
+          mkdir -p "$RUNNER_TEMP/sign"
+          printf '%s' "$MANIFEST" | base64 -d > "$RUNNER_TEMP/sign/manifest.json"
+          got="$(shasum -a 256 "$RUNNER_TEMP/sign/manifest.json" | cut -d' ' -f1)"
           [ "$got" = "$WANT" ] || { echo "::error::the manifest is $got, not the $WANT the manifest job wrote"; exit 1; }
-      # Rewind detection: the LMS leaf each published pointer's manifest used
-      # (signed.json: the newest version signed and uploaded; this protocol's
-      # latest), handed to pq-sign, which checks each signature with our LMS
-      # key and refuses unless its state is past every one. A pointer that
-      # isn't there yet is skipped; any other failure stops here.
-      - name: What is already public
-        id: published
+      # Rewind detection: every leaf already released, as pq-sign's input.
+      # signed.json names the newest record of a released leaf
+      # (released/<version>/, written by the record job before any upload,
+      # even when publishing then fails); this protocol's latest names the
+      # newest booted image. pq-sign verifies each with its LMS key and
+      # refuses unless its state is past every one. A pointer that isn't
+      # there is skipped; with none, the envelope says none-published, which
+      # pq-sign refuses once its key has signed anything. Any other failure
+      # stops here.
+      - name: The envelope for pq-sign (the manifest, and what is already released)
         env:
           PROTOCOL: ${{ needs.manifest.outputs.protocol }}
         run: |
           set -euo pipefail
           base=https://mirab-releases.addis.gg/mirab-guest
-          args=""
+          env="$RUNNER_TEMP/sign/envelope"
+          printf 'manifest %s\n' "$(base64 < "$RUNNER_TEMP/sign/manifest.json" | tr -d '\n')" > "$env"
+          n=0
           for pointer in signed.json "protocol-${PROTOCOL}/latest.json"; do
             dir="$RUNNER_TEMP/published/${pointer%%/*}"
             mkdir -p "$dir"
@@ -403,31 +411,79 @@ jobs:
             if [ "$code" = 404 ]; then echo "$pointer: none yet"; continue; fi
             [ "$code" = 200 ] || { echo "::error::$base/$pointer: HTTP $code"; exit 1; }
             v="$(plutil -extract version raw -o - "$dir/pointer.json")"
-            curl -fsSL "$base/$v/manifest.json" -o "$dir/manifest.json"
-            curl -fsSL "$base/$v/manifest.json.sig.lms" -o "$dir/manifest.json.sig.lms"
+            if [ "$pointer" = signed.json ]; then at="released/$v"; else at="$v"; fi
+            curl -fsSL "$base/$at/manifest.json" -o "$dir/manifest.json"
+            curl -fsSL "$base/$at/manifest.json.sig.lms" -o "$dir/manifest.json.sig.lms"
+            printf 'published %s %s\n' "$(base64 < "$dir/manifest.json" | tr -d '\n')" "$(tr -d '\n' < "$dir/manifest.json.sig.lms")" >> "$env"
             echo "$pointer: $v"
-            args="$args --published $dir/manifest.json"
+            n=$((n + 1))
           done
-          echo "args=${args:- --none-published}" >> "$GITHUB_OUTPUT"
-      - name: Sign
+          if [ "$n" = 0 ]; then echo none-published >> "$env"; fi
+      - name: Sign, as pq-signer
         id: sign
-        env:
-          V: ${{ needs.manifest.outputs.version }}
-          KEY_DIR: ${{ vars.MIRAB_SIGNER_KEY_DIR || '/Volumes/pq-signer/keys' }}
-          STATE: ${{ vars.MIRAB_SIGNER_STATE || '/Volumes/pq-signer/state/lms.state' }}
-          PUBLISHED: ${{ steps.published.outputs.args }}
         run: |
           set -euo pipefail
-          m="$RUNNER_TEMP/sign/$V/manifest.json"
-          # shellcheck disable=SC2086 # PUBLISHED is flags, one per word
-          "$RUNNER_TEMP/pq-sign/pq-sign" sign "$m" --key-dir "$KEY_DIR" --state "$STATE" $PUBLISHED
-          "$RUNNER_TEMP/pq-sign/pq-sign" verify "$m" --key-dir "$KEY_DIR"
-          echo "lms=$(tr -d '\n' < "$m.sig.lms")" >> "$GITHUB_OUTPUT"
-          echo "mldsa87=$(tr -d '\n' < "$m.sig.mldsa87")" >> "$GITHUB_OUTPUT"
+          sudo -n -u pq-signer /usr/local/libexec/pq-sign sign < "$RUNNER_TEMP/sign/envelope" > "$RUNNER_TEMP/sign/sigs.json"
+          sigs="$RUNNER_TEMP/sign/sigs.json"
+          echo "lms=$(plutil -extract lms raw -o - "$sigs")" >> "$GITHUB_OUTPUT"
+          echo "mldsa87=$(plutil -extract mldsa87 raw -o - "$sigs")" >> "$GITHUB_OUTPUT"
+          echo "leaf=$(plutil -extract leaf raw -o - "$sigs")" >> "$GITHUB_OUTPUT"
+          echo "signed with LMS leaf $(plutil -extract leaf raw -o - "$sigs")"
+
+  record:
+    # Every leaf the signer releases is made public before anything else is
+    # uploaded, and whatever happens after: the manifest and both signatures
+    # at mirab-guest/released/<version>/, and signed.json naming it. The next
+    # sign job reads it, so a signature that never got published (an upload
+    # that failed, a run cancelled after signing) still counts for rewind
+    # detection. It runs whenever the sign job succeeded (always()), and the
+    # publish job waits for it. The signatures are not checked here: a leaf
+    # is recorded even if publishing would then refuse it.
+    name: Record the released LMS leaf (before any upload)
+    needs: [manifest, sign]
+    if: ${{ always() && needs.sign.result == 'success' && github.ref == 'refs/heads/main' }}
+    runs-on: host-linux-x64
+    environment: release
+    steps:
+      - name: The record, written and read back
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          V: ${{ needs.manifest.outputs.version }}
+          MANIFEST: ${{ needs.manifest.outputs.manifest }}
+          WANT: ${{ needs.manifest.outputs.manifest_sha256 }}
+          SIG_LMS: ${{ needs.sign.outputs.lms }}
+          SIG_MLDSA87: ${{ needs.sign.outputs.mldsa87 }}
+          LEAF: ${{ needs.sign.outputs.leaf }}
+        run: |
+          set -euo pipefail
+          mkdir -p record
+          printf '%s' "$MANIFEST" | base64 -d > record/manifest.json
+          [ "$(sha256sum record/manifest.json | cut -d' ' -f1)" = "$WANT" ]
+          printf '%s\n' "$SIG_LMS" > record/manifest.json.sig.lms
+          printf '%s\n' "$SIG_MLDSA87" > record/manifest.json.sig.mldsa87
+          dest="s3://${R2_BUCKET_RELEASES}/mirab-guest/released/${V}"
+          for f in manifest.json manifest.json.sig.lms manifest.json.sig.mldsa87; do
+            aws s3 cp "record/$f" "$dest/$f" --endpoint-url="${R2_ENDPOINT}" \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+          printf '{"name":"mirab-guest","version":"%s","leaf":%s}\n' "$V" "$LEAF" > signed.json
+          aws s3 cp signed.json "s3://${R2_BUCKET_RELEASES}/mirab-guest/signed.json" --endpoint-url="${R2_ENDPOINT}" \
+            --content-type "application/json; charset=utf-8" --cache-control "no-cache"
+          base="https://mirab-releases.addis.gg/mirab-guest"
+          for f in manifest.json manifest.json.sig.lms manifest.json.sig.mldsa87; do
+            curl -fsSL "$base/released/${V}/$f" -o "served-$f"
+            cmp "served-$f" "record/$f"
+          done
+          curl -fsSL "$base/signed.json?v=${V}" -o served-signed.json
+          cmp served-signed.json signed.json
+          echo "LMS leaf ${LEAF} recorded: $base/released/${V}/"
 
   publish:
     name: Publish mirab-guest (the version, not latest)
-    needs: [manifest, sign]
+    needs: [manifest, sign, record]
     # Only main publishes: a rerun or a dispatch on another ref never does.
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: host-linux-x64
@@ -528,11 +584,6 @@ jobs:
               --endpoint-url="${R2_ENDPOINT}" --content-type "application/json; charset=utf-8" \
               --cache-control "public, max-age=31536000, immutable"
           done
-          # The newest version signed and uploaded, booted or not: the signer
-          # reads the last LMS leaf released from it (rewind detection).
-          printf '{"name":"mirab-guest","version":"%s"}\n' "$V" > signed.json
-          aws s3 cp signed.json "s3://${R2_BUCKET_RELEASES}/mirab-guest/signed.json" --endpoint-url="${R2_ENDPOINT}" \
-            --content-type "application/json; charset=utf-8" --cache-control "no-cache"
       - name: Read it back from mirab-releases.addis.gg
         run: |
           set -euo pipefail

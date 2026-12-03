@@ -121,8 +121,34 @@ const mutations = [
   [
     "LMS: the signature's LM-OTS type",
     lms,
-    [['if (sig.readUInt32BE(4) !== p.otsType) return undefined', '']],
-    'never a throw',
+    [['  if (sig.readUInt32BE(4) !== p.otsType)\n', '  if (false)\n']],
+    "the LM-OTS type must be the key's",
+    lmsTest,
+  ],
+  [
+    "LMS: the signature's trailing LMS type",
+    lms,
+    [
+      [
+        '  if (sig.readUInt32BE(4 + otsSignatureLength(p)) !== p.lmsType)\n',
+        '  if (false)\n',
+      ],
+    ],
+    'the trailing LMS type',
+    lmsTest,
+  ],
+  [
+    'LMS: q inside the tree',
+    lms,
+    [['  if (sig.readUInt32BE(0) >= 2 ** p.h)\n', '  if (false)\n']],
+    'q outside the tree',
+    lmsTest,
+  ],
+  [
+    "LMS: the public key's length",
+    lms,
+    [['  if (pub.length !== lmsPublicKeyLength(p))\n', '  if (false)\n']],
+    'a public key of the wrong length',
     lmsTest,
   ],
   [

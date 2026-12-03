@@ -99,10 +99,45 @@ function withChecksum(p: LmsParams, q: Uint8Array): Buffer {
 /** The parameter set an LMS public key (RFC 8554 §5.3) names, when it is
  *  a known one and the key has its length. */
 export function lmsPublicKeyParams(pub: Uint8Array): LmsParams | undefined {
-  if (pub.length < 8) return undefined
+  return lmsKeyAndParams(pub).params
+}
+
+function lmsKeyAndParams(pub: Uint8Array): {
+  params?: LmsParams
+  problem?: string
+} {
+  if (pub.length < 8) return { problem: 'the public key is too short' }
   const b = Buffer.from(pub)
   const p = lmsParams(b.readUInt32BE(0), b.readUInt32BE(4))
-  return p && pub.length === lmsPublicKeyLength(p) ? p : undefined
+  if (!p) return { problem: 'the public key names no known parameter set' }
+  if (pub.length !== lmsPublicKeyLength(p))
+    return {
+      problem: `the public key is ${pub.length} bytes, not ${lmsPublicKeyLength(p)}`,
+    }
+  return { params: p }
+}
+
+/**
+ * Why `signature` can't be an LMS signature under `publicKey`, before any
+ * hash is computed (RFC 8554 Algorithm 6a's checks, and 4b's): undefined
+ * when its shape is right. verifyLms refuses on any of these.
+ */
+export function lmsSignatureProblem(
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+): string | undefined {
+  const { params: p, problem } = lmsKeyAndParams(publicKey)
+  if (!p) return problem
+  if (signature.length !== lmsSignatureLength(p))
+    return `the signature is ${signature.length} bytes, not ${lmsSignatureLength(p)}`
+  const sig = Buffer.from(signature)
+  if (sig.readUInt32BE(4) !== p.otsType)
+    return "the signature's LM-OTS type is not the key's"
+  if (sig.readUInt32BE(4 + otsSignatureLength(p)) !== p.lmsType)
+    return "the signature's LMS type is not the key's"
+  if (sig.readUInt32BE(0) >= 2 ** p.h)
+    return "the signature's leaf q is outside the tree"
+  return undefined
 }
 
 /**
@@ -115,17 +150,13 @@ export function verifyLms(
   message: Uint8Array,
   signature: Uint8Array,
 ): number | undefined {
-  const p = lmsPublicKeyParams(publicKey)
-  if (!p || signature.length !== lmsSignatureLength(p)) return undefined
+  if (lmsSignatureProblem(publicKey, signature)) return undefined
+  const p = lmsPublicKeyParams(publicKey)!
   const pub = Buffer.from(publicKey)
   const sig = Buffer.from(signature)
   const { n } = p
   const ident = pub.subarray(8, 24)
   const q = sig.readUInt32BE(0)
-  if (sig.readUInt32BE(4) !== p.otsType) return undefined
-  if (sig.readUInt32BE(4 + otsSignatureLength(p)) !== p.lmsType)
-    return undefined
-  if (q >= 2 ** p.h) return undefined
   const c = sig.subarray(8, 8 + n)
   const qc = withChecksum(p, hash(n, [ident, u32(q), D_MESG, c, message]))
   const max = (1 << p.w) - 1
