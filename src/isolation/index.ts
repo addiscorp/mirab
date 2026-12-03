@@ -57,6 +57,7 @@ import {
   type VmPlatform,
 } from './image'
 import type { Isolation } from './session'
+import type { GuestPublicKeys } from './guest-image'
 
 export * from './policy'
 export type { Isolation } from './session'
@@ -276,8 +277,8 @@ export async function prepareVm(
     update?: boolean
     /** The tools whose layers must be installed (ensureVmImage). */
     programs?: readonly string[]
-    /** The mirab-guest key; tests name their own (default GUEST_PUBLIC_KEY). */
-    publicKey?: string
+    /** The mirab-guest keys; tests name their own (default GUEST_PUBLIC_KEYS). */
+    publicKeys?: GuestPublicKeys
     /** Default: this machine's; null: one with no published image. */
     platform?: VmPlatform | null
     /** The backend's own prerequisites (Firecracker, /dev/kvm) are present. */
@@ -303,7 +304,7 @@ export async function prepareVm(
       version: o.version,
       update: o.update,
       programs: o.programs,
-      publicKey: o.publicKey,
+      publicKeys: o.publicKeys,
       platform,
       progress: o.progress,
       signal: o.signal,
@@ -344,7 +345,7 @@ export async function vmStatus(
   o: {
     /** A mirab-guest version the image must be (default: any it can run). */
     version?: string
-    publicKey?: string
+    publicKeys?: GuestPublicKeys
     /** Default: this machine's; null: one with no published image. */
     platform?: VmPlatform | null
     backendReady?: (host: HostConfig) => boolean
@@ -368,7 +369,7 @@ export async function vmStatus(
       (!platform ||
         !releaseImageInstalled(configDir, platform, {
           version,
-          publicKey: o.publicKey,
+          publicKeys: o.publicKeys,
         }))
     ) {
       if (!platform)

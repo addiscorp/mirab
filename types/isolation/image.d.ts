@@ -1,4 +1,4 @@
-import { type GuestFileEntry, type GuestManifest } from './guest-image';
+import { type GuestFileEntry, type GuestPublicKeys, type GuestManifest } from './guest-image';
 /** Where mirab's releases live. */
 export declare const RELEASES = "https://mirab-releases.addis.gg";
 /** Where mirab-guest lives: the same bucket, its own prefix (APS 12). */
@@ -10,9 +10,12 @@ export interface ReleaseStamp {
     packaged: boolean;
     /** The release it was packaged as; undefined unpackaged or damaged. */
     release?: string;
-    /** `guest_key`: the fingerprint of the mirab-guest key it was packaged
-     *  with (GUEST_PUBLIC_KEY's, or the stamp is damaged). */
-    guestKey?: string;
+    /** `guest_keys`: the sha256 of each mirab-guest public key it was
+     *  packaged with (GUEST_PUBLIC_KEYS', or the stamp is damaged). */
+    guestKeys?: {
+        lms: string;
+        mldsa87: string;
+    };
     /** `guest_floor`: the mirab-guest `latest` when it was packaged. */
     guestFloor?: string;
     /** Why the stamp can't be trusted: it exists but can't be read or parsed,
@@ -24,16 +27,19 @@ export interface ReleaseStamp {
 /** Read `<lib>/release.json`, the stamp scripts/package.sh writes. Only a
  *  missing file means "not packaged" (a checkout, the npm library). A stamp
  *  that exists but is empty, cut short, unreadable or malformed, or that
- *  names another guest key than this source's, fails closed: every VM image
+ *  names other guest keys than this source's, fails closed: every VM image
  *  is refused, and it says why. */
-export declare function readStamp(lib: string | undefined, publicKey?: string): ReleaseStamp;
+export declare function readStamp(lib: string | undefined, publicKeys?: GuestPublicKeys): ReleaseStamp;
 /** The release this copy of mirab was installed from (`0.1.0-canary-abc1234`):
  *  the release workflow stamps release.json into what it ships. From a
  *  checkout there is none, and the package version stands in. */
 export declare const MIRAB_RELEASE: string;
-/** The guest key this copy's stamp names (lib/release.json `guest_key`):
- *  GUEST_PUBLIC_KEY's fingerprint in a packaged mirab, undefined elsewhere. */
-export declare const GUEST_KEY_STAMPED: string | undefined;
+/** The guest keys this copy's stamp names (lib/release.json `guest_keys`):
+ *  GUEST_PUBLIC_KEYS' fingerprints in a packaged mirab, undefined elsewhere. */
+export declare const GUEST_KEYS_STAMPED: {
+    lms: string;
+    mldsa87: string;
+} | undefined;
 /** The oldest mirab-guest this copy takes from a `latest` pointer: the
  *  newer of GUEST_FLOOR and its stamp's `guest_floor`. */
 export declare const GUEST_FLOOR_IN_FORCE: string;
@@ -127,8 +133,8 @@ export declare class VmImageIncompatible extends VmImageError {
 export declare const VM_IMAGE_FALLBACK_HINT = "connect and retry, build the image yourself (docs/VM.md), or use --isolation container|host";
 /** What an image is checked with; tests name their own. */
 export interface ReleaseTrust {
-    /** The mirab-guest public key (PEM). Default: GUEST_PUBLIC_KEY. */
-    publicKey?: string;
+    /** The mirab-guest public keys. Default: GUEST_PUBLIC_KEYS. */
+    publicKeys?: GuestPublicKeys;
     /** Default: the mirab-vz shipped with mirab (bundledVz); null: none. */
     bundledVz?: string | null;
     /** Default: why this copy's stamp is damaged (VM_STAMP_DAMAGED); null:

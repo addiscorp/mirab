@@ -14,7 +14,7 @@ import {
 import {
   publishGuest,
   setLatest,
-  throwawayKey,
+  throwawayKeys,
   versionAt,
 } from './fixtures/guest-bucket'
 import {
@@ -302,7 +302,7 @@ describe('files are published under the sha256 of their bytes', () => {
 
 describe('one manifest from every build', () => {
   test('a version that changes only codex names the same files as the one before, but for the codex layer', async () => {
-    const key = throwawayKey()
+    const key = throwawayKeys()
     const V1 = versionAt(1_796_200_000),
       V2 = versionAt(1_796_286_400)
     const dir = await mkdtemp(join(tmp, 'bucket-'))
@@ -331,15 +331,19 @@ describe('one manifest from every build', () => {
         : new Response('no', { status: 404 })
     }) as unknown as typeof fetch
     // The build reads the published latest, signature first.
-    const latest = await publishedLatest('http://b', key.publicPem, fetchBucket)
+    const latest = await publishedLatest(
+      'http://b',
+      key.publicKeys,
+      fetchBucket,
+    )
     expect(latest!.manifest.version).toBe(V1)
     await expect(
-      publishedLatest('http://b', throwawayKey().publicPem, fetchBucket),
+      publishedLatest('http://b', throwawayKeys().publicKeys, fetchBucket),
     ).rejects.toThrow(/does not verify/)
     expect(
       await publishedLatest(
         'http://b',
-        key.publicPem,
+        key.publicKeys,
         (async () =>
           new Response('no', { status: 404 })) as unknown as typeof fetch,
       ),

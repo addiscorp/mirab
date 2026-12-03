@@ -9,8 +9,12 @@
 //   <version>/manifest.json           GuestManifest: protocol, min_mirab, and for each
 //                                     platform its kernel, base rootfs and tool layers,
 //                                     each with its file, sha256 and size
-//   <version>/manifest.json.sig       base64 of the 64-byte Ed25519 signature of
-//                                     manifest.json's exact bytes, one line
+//   <version>/manifest.json.sig.lms   base64 of the LMS signature (SP 800-208,
+//                                     LMS_SHA256_M24_H20 / LMOTS_SHA256_N24_W4;
+//                                     RFC 8554 §5.4, 1740 bytes) of manifest.json's
+//                                     exact bytes, one line
+//   <version>/manifest.json.sig.mldsa87  the same for its ML-DSA-87 signature
+//                                     (FIPS 204, 4627 bytes)
 //   <version>/components.json         what the image is built from (guest inventory
 //                                     plus each image's Ubuntu packages)
 //   blobs/<sha256>/<name>             every file, under the sha256 of its own bytes:
@@ -27,20 +31,52 @@
 // everything else, so a machine downloads the codex layer and nothing more
 // (src/isolation/image.ts keeps what it has by sha256).
 //
-// mirab verifies the signature against GUEST_PUBLIC_KEY, the key in its own
-// source, before it reads a single field of the manifest; then each file
-// against the manifest's sha256 (src/isolation/image.ts).
+// mirab verifies both signatures against GUEST_PUBLIC_KEYS, the keys in its
+// own source (guest-keys.ts), before it reads a single field of the
+// manifest; then each file against the manifest's sha256
+// (src/isolation/image.ts). Both are required: post-quantum only, no
+// Ed25519 and no fallback (addiscorp/aps#29, Sami 3 Dec). Images signed
+// before that (protocol 3 and older, one Ed25519 manifest.json.sig) don't
+// verify here; this mirab speaks guest protocol 4 and follows its pointer.
 import { createHash } from 'node:crypto'
+import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js'
 import { z } from 'zod'
 import pkg from '../../package.json'
+import { GUEST_PUBLIC_KEYS } from './guest-keys'
+import { lmsPublicKeyParams, verifyLms } from './lms'
 
-/** The release workflow's signing key (guest.yml, secret
- *  MIRAB_GUEST_SIGNING_KEY in the `release` environment), public half.
- *  Rotating it is a mirab release with the new key here. */
-export const GUEST_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAWP06yH1Y7hBgdqWarqKpGq2J2RMrYG+d/4GlP4xTcks=
------END PUBLIC KEY-----
-`
+export { GUEST_PUBLIC_KEYS }
+
+/** The two mirab-guest public keys, each base64 of its raw bytes
+ *  (guest-keys.ts). */
+export interface GuestPublicKeys {
+  /** An RFC 8554 LMS public key, LMS_SHA256_M24_H20 / LMOTS_SHA256_N24_W4. */
+  lms: string
+  /** A FIPS 204 ML-DSA-87 public key. */
+  mldsa87: string
+}
+
+/** The LMS parameter sets a mirab-guest key may be: SP 800-208's
+ *  SHA-256/192 with LMOTS_SHA256_N24_W4. The key mirab ships is
+ *  LMS_SHA256_M24_H20 (guest-keys.test.ts); smaller trees are for tests. A
+ *  signature must be of its key's set. */
+export const GUEST_LMS_TYPES = {
+  lms: [0x0a, 0x0b, 0x0c, 0x0d, 0x0e] as readonly number[],
+  ots: 0x07,
+  shipped: 0x0d,
+} as const
+const MLDSA87_PUBLIC_KEY_LENGTH = 2592
+const MLDSA87_SIGNATURE_LENGTH = 4627
+
+/** What each signature file is called next to `manifest.json`. */
+export const GUEST_SIGNATURES = {
+  lms: 'manifest.json.sig.lms',
+  mldsa87: 'manifest.json.sig.mldsa87',
+} as const
+export type GuestSignatureKind = keyof typeof GUEST_SIGNATURES
+export const GUEST_SIGNATURE_KINDS = Object.keys(
+  GUEST_SIGNATURES,
+) as GuestSignatureKind[]
 
 /** The oldest mirab an image speaking each guest protocol runs under. A
  *  protocol's row never changes once an image with it is published: an image
@@ -50,6 +86,9 @@ MCowBQYDK2VwAyEAWP06yH1Y7hBgdqWarqKpGq2J2RMrYG+d/4GlP4xTcks=
 export const MIN_MIRAB_BY_PROTOCOL: Readonly<Record<number, string>> = {
   2: '0.2.3',
   3: '0.2.3',
+  // Signed with LMS and ML-DSA-87 only (addiscorp/aps#29, 3 Dec): a mirab
+  // that checks Ed25519 can't verify it, so it is a protocol of its own.
+  4: '0.2.3',
 }
 
 /** The oldest mirab-guest this source accepts from a `latest` pointer: raise
@@ -326,53 +365,106 @@ export const protocolLatestPath = (protocol: number) =>
 export const newerGuestVersion = (a: string, b: string) =>
   guestVersionEpoch(a)! >= guestVersionEpoch(b)! ? a : b
 
-const pemDer = (pem: string) =>
-  Buffer.from(
-    pem.replace(/-----(BEGIN|END) PUBLIC KEY-----/g, '').replace(/\s+/g, ''),
-    'base64',
-  )
-
-/** sha256 of the key's DER (SubjectPublicKeyInfo): what lib/release.json
- *  stamps as `guest_key`. */
-export const keyFingerprint = (pem: string) =>
-  createHash('sha256').update(pemDer(pem)).digest('hex')
-
-/** The signature file's text: base64 of 64 raw bytes, nothing else but
- *  surrounding whitespace. */
-export function parseSignature(
-  text: string,
-): Uint8Array<ArrayBuffer> | undefined {
-  const t = text.trim()
-  if (!/^[A-Za-z0-9+/]{86}==$/.test(t)) return undefined
+/** Base64 of raw bytes, nothing else but a trailing newline; undefined
+ *  when it isn't. */
+export function parseBase64Line(text: string): Buffer | undefined {
+  const t = text.endsWith('\n') ? text.slice(0, -1) : text
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(t) || t.length % 4 !== 0) return undefined
   const raw = Buffer.from(t, 'base64')
-  return raw.length === 64 ? new Uint8Array(raw) : undefined
+  return raw.toString('base64') === t ? raw : undefined
 }
 
-/** `bytes` were signed by the private half of `publicKeyPem` (Ed25519, as
- *  `openssl pkeyutl -sign -rawin` and node's `sign(null, …)` sign). Any
- *  malformed key or signature is false, never a throw. */
-export async function verifyGuestSignature(
-  bytes: Uint8Array,
-  signatureText: string,
-  publicKeyPem: string,
-): Promise<boolean> {
-  const sig = parseSignature(signatureText)
-  if (!sig) return false
-  try {
-    const key = await crypto.subtle.importKey(
-      'spki',
-      pemDer(publicKeyPem),
-      { name: 'Ed25519' },
-      false,
-      ['verify'],
-    )
-    return await crypto.subtle.verify(
-      'Ed25519',
-      key,
-      sig,
-      new Uint8Array(bytes),
-    )
-  } catch {
-    return false
+/** Each key's raw bytes, when both are keys of the sets mirab-guest uses. */
+function decodeKeys(
+  keys: GuestPublicKeys,
+): { lms: Buffer; mldsa87: Buffer } | undefined {
+  const lms = parseBase64Line(keys.lms)
+  const mldsa87 = parseBase64Line(keys.mldsa87)
+  if (!lms || !mldsa87) return undefined
+  const p = lmsPublicKeyParams(lms)
+  if (!p || !GUEST_LMS_TYPES.lms.includes(p.lmsType)) return undefined
+  if (p.otsType !== GUEST_LMS_TYPES.ots) return undefined
+  if (mldsa87.length !== MLDSA87_PUBLIC_KEY_LENGTH) return undefined
+  return { lms, mldsa87 }
+}
+
+/** Why `keys` can't be mirab-guest keys, or undefined when they can. */
+export const guestKeysProblem = (keys: GuestPublicKeys) =>
+  decodeKeys(keys)
+    ? undefined
+    : 'this mirab holds no usable mirab-guest keys (an LMS SHA-256/192 W4 key and an ML-DSA-87 key)'
+
+const sha256Hex = (b: Uint8Array) =>
+  createHash('sha256').update(b).digest('hex')
+
+/** sha256 of each key's raw bytes: what lib/release.json stamps as
+ *  `guest_keys`, and what pq-sign keygen prints. A key that isn't base64
+ *  gets the sha256 of its text, marked, so it matches no real key. */
+export function guestKeyFingerprints(keys: GuestPublicKeys): {
+  lms: string
+  mldsa87: string
+} {
+  const fp = (k: string) => {
+    const raw = parseBase64Line(k)
+    return raw ? sha256Hex(raw) : sha256Hex(Buffer.from(`invalid:${k}`))
   }
+  return { lms: fp(keys.lms), mldsa87: fp(keys.mldsa87) }
+}
+
+/** One id for the pair (an install record's `key`): an image installed under
+ *  other keys, or the Ed25519 key before them, is fetched again. */
+export function guestKeysId(keys: GuestPublicKeys): string {
+  const f = guestKeyFingerprints(keys)
+  return sha256Hex(Buffer.from(`lms ${f.lms}\nmldsa87 ${f.mldsa87}\n`))
+}
+
+/**
+ * Check `bytes` (a manifest, exactly as fetched) against both signature
+ * files' text with both keys: undefined when both verify, otherwise why not.
+ * Both are required; a missing or malformed one, or one that doesn't
+ * verify, refuses. Never throws.
+ */
+export function verifyGuestSignatures(
+  bytes: Uint8Array,
+  signatures: Partial<Record<GuestSignatureKind, string>>,
+  keys: GuestPublicKeys,
+): string | undefined {
+  const k = decodeKeys(keys)
+  if (!k) return guestKeysProblem(keys)
+  const lmsText = signatures.lms,
+    mlText = signatures.mldsa87
+  if (lmsText === undefined)
+    return `it has no LMS signature (${GUEST_SIGNATURES.lms})`
+  if (mlText === undefined)
+    return `it has no ML-DSA-87 signature (${GUEST_SIGNATURES.mldsa87})`
+  const lmsSig = parseBase64Line(lmsText)
+  const mlSig = parseBase64Line(mlText)
+  if (!lmsSig) return `its LMS signature is not one line of base64`
+  if (!mlSig) return `its ML-DSA-87 signature is not one line of base64`
+  if (verifyLms(k.lms, bytes, lmsSig) === undefined)
+    return `its LMS signature does not verify with this mirab's key (${sha256Hex(k.lms)})`
+  let ok = false
+  try {
+    ok =
+      mlSig.length === MLDSA87_SIGNATURE_LENGTH &&
+      ml_dsa87.verify(mlSig, bytes, k.mldsa87)
+  } catch {
+    ok = false
+  }
+  if (!ok)
+    return `its ML-DSA-87 signature does not verify with this mirab's key (${sha256Hex(k.mldsa87)})`
+  return undefined
+}
+
+/** The LMS leaf a signature used, once it verifies with `keys` (the
+ *  release checks a pointer's q against the signer's state; pq-sign
+ *  refuses to sign below it). */
+export function guestLmsLeaf(
+  bytes: Uint8Array,
+  lmsText: string,
+  keys: GuestPublicKeys,
+): number | undefined {
+  const k = decodeKeys(keys)
+  const sig = parseBase64Line(lmsText)
+  return k && sig ? verifyLms(k.lms, bytes, sig) : undefined
 }

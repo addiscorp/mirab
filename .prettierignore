@@ -8,3 +8,5 @@ src/public-address.ts
 src/actions/support.ts
 src/channel/state.ts
 types/
+# Signed bytes: a reformat would break their signatures.
+scripts/fixtures/pq-sign-h20/

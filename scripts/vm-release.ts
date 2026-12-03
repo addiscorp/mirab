@@ -3,7 +3,9 @@
 // all from the one recipe (guest-agent/rootfs.Dockerfile and
 // layers.Dockerfile via scripts/build-vm-guest.sh): a base plus one layer per
 // tool (APS 29 §1-2). guest.yml builds each architecture on its own runner,
-// and its publish job writes, signs and uploads the manifest:
+// its publish job writes the manifest, our signing machine signs it
+// (tools/pq-sign: LMS and ML-DSA-87), and the publish job checks both
+// signatures here before it uploads anything:
 //
 //   bun scripts/vm-release.ts build x64 <out> [--previous <base url>]
 //                                                 linux-x64 (vmlinux) and darwin-x64 (bzImage):
@@ -22,12 +24,10 @@
 //   bun scripts/vm-release.ts manifest <dir> <version> <build.json>...
 //                                                 <dir>/manifest.json from every build's entries
 //                                                 (and <dir>/components.json's sha256)
-//   bun scripts/vm-release.ts sign <manifest.json> [--public-key <pem>]
-//                                                 <manifest.json>.sig, with the PEM private key
-//                                                 in MIRAB_GUEST_SIGNING_KEY; then checks it
-//                                                 with mirab's own verifier and key
-//   bun scripts/vm-release.ts verify <manifest.json> [--public-key <pem>]
-//                                                 that check alone
+//   bun scripts/vm-release.ts verify <manifest.json> [--keys <keys.json>]
+//                                                 <manifest.json>.sig.lms and .sig.mldsa87 both
+//                                                 verify with mirab's own verifier and keys
+//                                                 (--keys: {"lms","mldsa87"}, base64, instead)
 //   bun scripts/vm-release.ts files <manifest.json>
 //                                                 `<file> <sha256>` for every file it names
 //   bun scripts/vm-release.ts check-latest <latest.json> <version> [--manifest <m> --commit <sha>]
@@ -40,7 +40,7 @@
 //
 // `bun run vm:image` (scripts/build-vm-image.ts) builds the guest with the
 // same recipe for a local install.
-import { createHash, createPrivateKey, sign } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import {
   createReadStream,
@@ -56,17 +56,21 @@ import { pipeline } from 'node:stream/promises'
 import { createGzip } from 'node:zlib'
 import {
   MIN_MIRAB_BY_PROTOCOL,
-  GUEST_PUBLIC_KEY,
+  GUEST_PUBLIC_KEYS,
+  GUEST_SIGNATURES,
+  guestKeyFingerprints,
   guestLatestSchema,
   guestManifestJson,
   guestManifestSchema,
   guestVersion,
+  guestManifestHeaderSchema,
   guestVersionEpoch,
-  keyFingerprint,
   protocolLatestPath,
   publishedManifest,
-  verifyGuestSignature,
+  verifyGuestSignatures,
   type GuestFileEntry,
+  type GuestPublicKeys,
+  type GuestSignatureKind,
   type GuestLayerEntry,
   type GuestManifest,
 } from '../src/isolation/guest-image'
@@ -318,10 +322,10 @@ export async function stageBlob(
  *  build keeps unchanged files from. */
 export async function publishedLatest(
   base: string,
-  publicKeyPem: string = GUEST_PUBLIC_KEY,
+  publicKeys: GuestPublicKeys = GUEST_PUBLIC_KEYS,
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ manifest: GuestManifest; components?: Buffer } | undefined> {
-  const manifest = await latestManifest(base, publicKeyPem, fetchImpl)
+  const manifest = await latestManifest(base, publicKeys, fetchImpl)
   if (!manifest) return undefined
   let components: Buffer | undefined
   if (manifest.components) {
@@ -513,34 +517,34 @@ export async function stageHelper(
   return result
 }
 
-/** The signature file for `manifest` (its exact bytes): base64 of the raw
- *  64-byte Ed25519 signature, one line (src/isolation/guest-image.ts
- *  parseSignature). `privateKeyPem` is PKCS#8, as `openssl genpkey
- *  -algorithm ed25519` writes it. */
-export function signGuestManifest(
-  manifest: Buffer,
-  privateKeyPem: string,
-): string {
-  const key = createPrivateKey(privateKeyPem)
-  if (key.asymmetricKeyType !== 'ed25519')
-    throw new Error(
-      `the signing key is ${key.asymmetricKeyType}, not an Ed25519 key`,
-    )
-  return sign(null, manifest, key).toString('base64') + '\n'
+/** The signature files next to `path` (a manifest.json), by kind; one
+ *  that isn't there is left out (and refused by the check). */
+export async function readSignatures(
+  path: string,
+): Promise<Partial<Record<GuestSignatureKind, string>>> {
+  const dir = resolve(path, '..')
+  const out: Partial<Record<GuestSignatureKind, string>> = {}
+  for (const [kind, name] of Object.entries(GUEST_SIGNATURES)) {
+    const f = join(dir, name)
+    if (existsSync(f))
+      out[kind as GuestSignatureKind] = await readFile(f, 'utf8')
+  }
+  return out
 }
 
-/** `<manifest.json>.sig` verifies with `publicKeyPem` (mirab's own check),
- *  and the manifest parses: what guest.yml checks before uploading. */
+/** Both signatures next to `path` verify with `publicKeys` (mirab's own
+ *  check), and the manifest parses: what guest.yml checks before uploading. */
 export async function checkSignedManifest(
   path: string,
-  publicKeyPem: string = GUEST_PUBLIC_KEY,
+  publicKeys: GuestPublicKeys = GUEST_PUBLIC_KEYS,
 ): Promise<GuestManifest> {
   const bytes = await readFile(path)
-  const sig = await readFile(`${path}.sig`, 'utf8')
-  if (!(await verifyGuestSignature(bytes, sig, publicKeyPem)))
-    throw new Error(
-      `${path}.sig does not verify with the mirab-guest key ${keyFingerprint(publicKeyPem)}`,
-    )
+  const refused = verifyGuestSignatures(
+    bytes,
+    await readSignatures(path),
+    publicKeys,
+  )
+  if (refused) throw new Error(`refusing ${path}: ${refused}`)
   return guestManifestSchema.parse(JSON.parse(bytes.toString('utf8')))
 }
 
@@ -560,28 +564,47 @@ export function checkLatestMoves(
     )
 }
 
+/** The first guest protocol whose images are signed post-quantum (LMS and
+ *  ML-DSA-87). Older ones carry one Ed25519 signature, which no mirab from
+ *  this source checks. */
+export const FIRST_PQ_GUEST_PROTOCOL = 4
+
 /** `latest` never moves to older contents: the current latest's manifest
- *  (signature checked, then read as its own guest protocol's manifest)
+ *  (signatures checked, then read as its own guest protocol's manifest)
  *  names a commit that must be `commit` or an ancestor of it. A rerun of an
  *  old run, or a build of another branch, stops here. The same across a
- *  protocol bump: latest.json moves from a protocol-2 image to a protocol-3
- *  one under exactly these rules. */
+ *  protocol bump: latest.json moves from a protocol-3 image to a protocol-4
+ *  one under exactly these rules. A manifest from before the post-quantum
+ *  signatures (protocol 2 or 3) can't be checked with these keys: it is read
+ *  for its commit only, which decides nothing but whether to refuse. */
 export async function checkLatestCommit(
-  current: { manifest: Buffer; signature: string },
+  current: {
+    manifest: Buffer
+    signatures: Partial<Record<GuestSignatureKind, string>>
+  },
   commit: string,
   isAncestor: (older: string, newer: string) => boolean = gitIsAncestor,
-  publicKeyPem: string = GUEST_PUBLIC_KEY,
+  publicKeys: GuestPublicKeys = GUEST_PUBLIC_KEYS,
 ): Promise<void> {
-  if (
-    !(await verifyGuestSignature(
-      current.manifest,
-      current.signature,
-      publicKeyPem,
-    ))
+  const refused = verifyGuestSignatures(
+    current.manifest,
+    current.signatures,
+    publicKeys,
   )
-    throw new Error(
-      "the current latest's manifest does not verify; not moving latest",
-    )
+  if (refused) {
+    let protocol: number | undefined
+    try {
+      protocol = guestManifestHeaderSchema.parse(
+        JSON.parse(current.manifest.toString('utf8')),
+      ).protocol
+    } catch {
+      protocol = undefined
+    }
+    if (protocol === undefined || protocol >= FIRST_PQ_GUEST_PROTOCOL)
+      throw new Error(
+        `the current latest's manifest does not verify (${refused}); not moving latest`,
+      )
+  }
   // By its own protocol's schema: the pointer may name an image published
   // before this layout (latest.json named a protocol-2, one-rootfs image
   // when the first layered one was published), and still only moves on to
@@ -595,22 +618,22 @@ export async function checkLatestCommit(
 
 /** The floor a release stamps (lib/release.json `guest_floor`): the version
  *  this source's guest protocol pointer names at `base`, once its manifest's
- *  signature verifies with `publicKeyPem` and names that version. Undefined
+ *  signatures verify with `publicKeys` and names that version. Undefined
  *  when nothing is published for the protocol yet. */
 export async function verifiedLatest(
   base: string,
-  publicKeyPem: string = GUEST_PUBLIC_KEY,
+  publicKeys: GuestPublicKeys = GUEST_PUBLIC_KEYS,
   fetchImpl: typeof fetch = fetch,
 ): Promise<string | undefined> {
-  return (await latestManifest(base, publicKeyPem, fetchImpl))?.version
+  return (await latestManifest(base, publicKeys, fetchImpl))?.version
 }
 
-/** The manifest this source's guest protocol pointer names at `base`: its
- *  signature verified with `publicKeyPem` before it is read, and naming the
+/** The manifest this source's guest protocol pointer names at `base`: both
+ *  signatures verified with `publicKeys` before it is read, and naming the
  *  version the pointer does. Undefined when the pointer isn't there yet. */
 async function latestManifest(
   base: string,
-  publicKeyPem: string,
+  publicKeys: GuestPublicKeys,
   fetchImpl: typeof fetch,
 ): Promise<GuestManifest | undefined> {
   const get = async (url: string) => {
@@ -625,16 +648,14 @@ async function latestManifest(
     JSON.parse(pointer.toString('utf8')),
   ).version
   const raw = await get(`${base}/${version}/manifest.json`)
-  const sig = await get(`${base}/${version}/manifest.json.sig`)
-  if (!raw || !sig)
-    throw new Error(`mirab-guest ${version} has no manifest or signature`)
-  const verified = await verifyGuestSignature(
-    raw,
-    sig.toString('utf8'),
-    publicKeyPem,
-  )
-  if (!verified)
-    throw new Error(`mirab-guest ${version}'s manifest does not verify`)
+  if (!raw) throw new Error(`mirab-guest ${version} has no manifest`)
+  const signatures: Partial<Record<GuestSignatureKind, string>> = {}
+  for (const [kind, name] of Object.entries(GUEST_SIGNATURES)) {
+    const sig = await get(`${base}/${version}/${name}`)
+    if (sig) signatures[kind as GuestSignatureKind] = sig.toString('utf8')
+  }
+  const refused = verifyGuestSignatures(raw, signatures, publicKeys)
+  if (refused) throw new Error(`mirab-guest ${version}'s manifest: ${refused}`)
   const manifest = guestManifestSchema.parse(JSON.parse(raw.toString('utf8')))
   if (manifest.version !== version)
     throw new Error(`mirab-guest ${version}'s manifest names another version`)
@@ -774,9 +795,17 @@ if (import.meta.main) {
     const i = process.argv.indexOf(name)
     return i < 0 ? undefined : process.argv[i + 1]
   }
-  const publicKey = async () => {
-    const path = flag('--public-key')
-    return path ? readFile(path, 'utf8') : GUEST_PUBLIC_KEY
+  // --keys <keys.json>: {"lms","mldsa87"} (base64) in place of the keys in
+  // mirab's source, for a dry run with throwaway keys.
+  const publicKey = async (): Promise<GuestPublicKeys> => {
+    const path = flag('--keys')
+    return path
+      ? (JSON.parse(await readFile(path, 'utf8')) as GuestPublicKeys)
+      : GUEST_PUBLIC_KEYS
+  }
+  const fingerprints = async () => {
+    const f = guestKeyFingerprints(await publicKey())
+    return `lms ${f.lms}, mldsa87 ${f.mldsa87}`
   }
   // The published latest a build keeps unchanged files from (signature
   // checked); none yet for this guest protocol: everything is built.
@@ -852,26 +881,10 @@ if (import.meta.main) {
         guestManifestSchema.parse(JSON.parse(await readFile(a, 'utf8'))),
       ))
         console.log(`${e.file} ${e.sha256}`)
-    } else if (command === 'sign' && a) {
-      // The key comes from the environment (guest.yml's release secret),
-      // never a file or an argument.
-      const pem = process.env.MIRAB_GUEST_SIGNING_KEY
-      if (!pem)
-        throw new Error(
-          'MIRAB_GUEST_SIGNING_KEY (the PEM private key) is not set; Needs Sami: MIRAB_GUEST_SIGNING_KEY on addiscorp/mirab, environment release',
-        )
-      await writeFile(
-        `${resolve(a)}.sig`,
-        signGuestManifest(await readFile(resolve(a)), pem),
-      )
-      const m = await checkSignedManifest(resolve(a), await publicKey())
-      console.log(
-        `signed mirab-guest ${m.version}; it verifies with ${keyFingerprint(await publicKey())}`,
-      )
     } else if (command === 'verify' && a) {
       const m = await checkSignedManifest(resolve(a), await publicKey())
       console.log(
-        `mirab-guest ${m.version}: the signature verifies with ${keyFingerprint(await publicKey())}`,
+        `mirab-guest ${m.version}: LMS and ML-DSA-87 both verify (${await fingerprints()})`,
       )
     } else if (command === 'check-latest' && a && b) {
       checkLatestMoves(existsSync(a) ? await readFile(a, 'utf8') : undefined, b)
@@ -887,7 +900,7 @@ if (import.meta.main) {
         await checkLatestCommit(
           {
             manifest: await readFile(current),
-            signature: await readFile(`${current}.sig`, 'utf8'),
+            signatures: await readSignatures(current),
           },
           commit,
           gitIsAncestor,
@@ -907,7 +920,7 @@ if (import.meta.main) {
       )
     } else
       throw new Error(
-        'usage: vm-release.ts build <x64|arm64> <out> [--previous <base url>] | helper <platform> <out> --vz <file> [--agent <file>] [--previous <base url>] | version | manifest <dir> <version> <build.json>... | files <manifest.json> | sign <manifest.json> [--public-key <pem>] | verify <manifest.json> [--public-key <pem>] | check-latest <latest.json> <version> [--manifest <current manifest.json> --commit <sha>] | install <version> --config-dir <dir> | floor [<base url>]',
+        'usage: vm-release.ts build <x64|arm64> <out> [--previous <base url>] | helper <platform> <out> --vz <file> [--agent <file>] [--previous <base url>] | version | manifest <dir> <version> <build.json>... | files <manifest.json> | verify <manifest.json> [--keys <keys.json>] | check-latest <latest.json> <version> [--manifest <current manifest.json> --commit <sha>] | install <version> --config-dir <dir> | floor [<base url>]',
       )
   } catch (e) {
     console.error(`vm-release: ${(e as Error).message}`)

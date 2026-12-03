@@ -1,10 +1,11 @@
 // The release split (APS 29 as amended, 2 Dec): guest.yml builds, signs and
 // publishes mirab-guest; release.yml builds mirab only. These read the
 // workflows as GitHub does (YAML) and check what a careless edit would break:
-// who holds the signing key, the order sign → upload → read back → latest,
-// and that a mirab release no longer builds or pins an image.
+// that only our signer signs (post-quantum, its keys never a secret), the
+// order sign → verify → upload → read back → latest, and that a mirab
+// release no longer builds or pins an image.
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const ROOT = join(import.meta.dir, '..')
@@ -18,6 +19,9 @@ type Job = {
   needs?: string[]
   environment?: string
   if?: string
+  'runs-on'?: unknown
+  concurrency?: unknown
+  outputs?: Record<string, string>
   env?: Record<string, string>
   steps: Step[]
 }
@@ -53,27 +57,83 @@ describe('guest.yml publishes mirab-guest', () => {
     })
   })
 
-  test('only the publish job, in the release environment, sees the signing key, and only its key check and sign step', () => {
-    for (const [name, job] of Object.entries(wf.jobs))
-      if (name !== 'publish')
-        expect(text(job)).not.toContain('MIRAB_GUEST_SIGNING_KEY')
-    const publish = wf.jobs.publish!
-    expect(publish.environment).toBe('release')
-    expect(
-      publish.steps
-        .filter((s) => text(s).includes('secrets.MIRAB_GUEST_SIGNING_KEY'))
-        .map((s) => s.name),
-    ).toEqual(['Keys are present', 'Sign the manifest'])
+  test('no signing key is a secret anywhere, and nothing is Ed25519', () => {
+    for (const f of readdirSync(join(ROOT, '.github/workflows'))) {
+      const body = readFileSync(join(ROOT, '.github/workflows', f), 'utf8')
+      expect({ f, key: body.includes('MIRAB_GUEST_SIGNING_KEY') }).toEqual({
+        f,
+        key: false,
+      })
+      expect({ f, ed: /ed25519/i.test(body) }).toEqual({ f, ed: false })
+      // Files between jobs go through R2 staging or job outputs.
+      expect({ f, art: /(upload|download)-artifact/.test(body) }).toEqual({
+        f,
+        art: false,
+      })
+    }
   })
 
-  test('publish signs, checks the version is new (head-object), uploads, reads back and verifies; it moves no pointer', () => {
-    const steps = wf.jobs.publish!.steps
+  test('only the sign job signs: on our signer, in guest-release, one at a time, with the pinned pq-sign and no secret', () => {
+    const sign = wf.jobs.sign!
+    expect(sign['runs-on']).toEqual(['self-hosted', 'mirab-signer'])
+    expect(sign.environment).toBe('guest-release')
+    expect(sign.if).toContain("github.ref == 'refs/heads/main'")
+    expect(sign.concurrency).toEqual({
+      group: 'mirab-signer',
+      'cancel-in-progress': false,
+    })
+    expect(sign.needs).toEqual(['manifest'])
+    expect(text(sign)).not.toContain('secrets.')
+    const steps = sign.steps
+    const i = (pred: (s: Step) => boolean) => steps.findIndex(pred)
+    const pin = i((s) => !!s.run?.includes('tools/pq-sign/release.json'))
+    const published = i((s) => !!s.run?.includes('signed.json'))
+    const run = i((s) => !!s.run?.includes('pq-sign" sign "$m"'))
+    expect(pin).toBeGreaterThanOrEqual(0)
+    expect(steps[pin]!.run).toContain('shasum -a 256')
+    expect(steps[pin]!.run).toContain('[ "$got" = "$want" ]')
+    // What is already public is read before signing: rewind detection.
+    expect(published).toBeGreaterThan(pin)
+    expect(run).toBeGreaterThan(published)
+    expect(steps[run]!.run).toContain('--key-dir "$KEY_DIR" --state "$STATE"')
+    expect(steps[run]!.env!.KEY_DIR).toContain('vars.MIRAB_SIGNER_KEY_DIR')
+    expect(steps[run]!.env!.PUBLISHED).toBe(
+      '${{ steps.published.outputs.args }}',
+    )
+    // The manifest arrives as the manifest job's output, checked against
+    // its sha256; the signatures leave as this job's outputs.
+    expect(text(steps)).toContain('needs.manifest.outputs.manifest_sha256')
+    expect(sign.outputs).toEqual({
+      lms: '${{ steps.sign.outputs.lms }}',
+      mldsa87: '${{ steps.sign.outputs.mldsa87 }}',
+    })
+    // No other job runs pq-sign or reaches the signer.
+    for (const [name, job] of Object.entries(wf.jobs))
+      if (name !== 'sign') {
+        expect(text(job)).not.toContain('mirab-signer')
+        expect(text(job)).not.toContain('pq-sign" sign')
+      }
+  })
+
+  test("publish checks both signatures with mirab's keys, checks the version is new (head-object), uploads, reads back and verifies; it moves no pointer", () => {
+    const publish = wf.jobs.publish!
+    expect(publish.needs).toEqual(['manifest', 'sign'])
+    const steps = publish.steps
     const at = (pred: (s: Step) => boolean) => {
       const i = steps.findIndex(pred)
       expect(i).toBeGreaterThanOrEqual(0)
       return i
     }
-    const sign = at((s) => !!s.run?.includes('vm-release.ts sign '))
+    const sign = at(
+      (s) =>
+        !!s.run?.includes('vm-release.ts verify "guest/${V}/manifest.json"'),
+    )
+    expect(steps[sign]!.env).toMatchObject({
+      SIG_LMS: '${{ needs.sign.outputs.lms }}',
+      SIG_MLDSA87: '${{ needs.sign.outputs.mldsa87 }}',
+    })
+    // No --keys: the keys in mirab's source, the ones every mirab checks.
+    expect(steps[sign]!.run).not.toContain('--keys')
     const fresh = at((s) => !!s.run?.includes('s3api head-object'))
     const upload = at((s) => !!s.run?.includes('aws s3 sync "guest/'))
     const verify = at((s) => !!s.run?.includes('vm-release.ts verify served/'))
@@ -141,8 +201,9 @@ describe('guest.yml publishes mirab-guest', () => {
       latest.steps.findIndex((s) => s.name === 'Point them at it'),
     )
     expect(latest.steps[check]!.run).toContain(
-      '--manifest current-manifest.json --commit "$GITHUB_SHA"',
+      '--manifest current/manifest.json --commit "$GITHUB_SHA"',
     )
+    expect(latest.steps[check]!.run).toContain('manifest.json.sig.mldsa87')
   })
 
   test("each build keeps the files whose inputs are the published latest's, and publish uploads every new file under its sha256 before the version", () => {
@@ -160,7 +221,9 @@ describe('guest.yml publishes mirab-guest', () => {
       expect(text(build[0])).not.toContain('secrets.')
     }
     const steps = wf.jobs.publish!.steps
-    const layout = steps.find((s) => s.name === 'Version, layout and manifest')!
+    const layout = wf.jobs.manifest!.steps.find(
+      (s) => s.name === 'Version, layout and manifest',
+    )!
     for (const part of [
       'vm-x64',
       'vm-arm64',
@@ -186,7 +249,7 @@ describe('guest.yml publishes mirab-guest', () => {
   })
 
   test('only main publishes; the daily rebuild follows only a successful daily check on main', () => {
-    for (const job of ['publish', 'latest'])
+    for (const job of ['manifest', 'sign', 'publish', 'latest'])
       expect(wf.jobs[job]!.if).toContain("github.ref == 'refs/heads/main'")
     expect(wf.on.workflow_run.branches).toEqual(['main'])
     expect(wf.jobs.resolve!.if).toContain(
@@ -197,7 +260,12 @@ describe('guest.yml publishes mirab-guest', () => {
 })
 
 describe('every job that holds a key runs only the Bun it checked', () => {
-  for (const file of ['guest.yml', 'release.yml', 'promote.yml']) {
+  for (const file of [
+    'guest.yml',
+    'release.yml',
+    'promote.yml',
+    'pq-sign.yml',
+  ]) {
     const wf = load(file)
     test(`${file}: no job-level secrets; pinned Bun by sha256, run by its path`, () => {
       for (const [name, job] of Object.entries(wf.jobs)) {

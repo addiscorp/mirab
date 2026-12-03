@@ -1,12 +1,12 @@
 // A stand-in for mirab-guest on mirab-releases (src/isolation/guest-image.ts
 // has the layout): versions laid out as guest.yml uploads them, the manifest
-// written and signed by scripts/vm-release.ts's own functions, with a
-// throwaway Ed25519 key made per test run (never the release key).
-import { generateKeyPairSync } from 'node:crypto'
+// written by scripts/vm-release.ts's own functions and signed with
+// throwaway LMS and ML-DSA-87 keys made per test run (never the signer's).
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
+  GUEST_SIGNATURES,
   guestManifestJson,
   guestManifestSchema,
   guestVersion,
@@ -16,26 +16,33 @@ import {
 } from '../../src/isolation/guest-image'
 import { GUEST_PROTOCOL } from '../../src/isolation/session'
 import { VM_PLATFORMS, type VmPlatform } from '../../src/isolation/image'
-import {
-  signGuestManifest,
-  stageBlob,
-  writeVmManifest,
-  type PlatformEntries,
-} from '../vm-release'
+import { throwawayKeys, type PqTestKeys } from './pq-keys'
+import { stageBlob, writeVmManifest, type PlatformEntries } from '../vm-release'
 
-export interface GuestKey {
-  privatePem: string
-  publicPem: string
+export type GuestKey = PqTestKeys
+export { throwawayKeys }
+
+/** Both signature files for `manifestPath`'s bytes, next to it. */
+export async function signManifestFile(manifestPath: string, key: GuestKey) {
+  const sigs = key.sign(await readFile(manifestPath))
+  for (const [kind, name] of Object.entries(GUEST_SIGNATURES))
+    await writeFile(
+      join(manifestPath, '..', name),
+      sigs[kind as keyof typeof GUEST_SIGNATURES],
+    )
 }
 
-/** A new Ed25519 key pair, PKCS#8 and SPKI PEM, as `openssl genpkey
- *  -algorithm ed25519` and `openssl pkey -pubout` write them. */
-export function throwawayKey(): GuestKey {
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
-  return {
-    privatePem: privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
-    publicPem: publicKey.export({ type: 'spki', format: 'pem' }) as string,
-  }
+/** `version`'s signature files for `bytes`, by bucket path. */
+export function signatureFiles(
+  version: string,
+  bytes: Uint8Array,
+  key: GuestKey,
+): [string, Buffer][] {
+  const sigs = key.sign(bytes)
+  return Object.entries(GUEST_SIGNATURES).map(([kind, name]) => [
+    `${version}/${name}`,
+    Buffer.from(sigs[kind as keyof typeof GUEST_SIGNATURES]),
+  ])
 }
 
 /** The version of an image published `epoch` seconds after 1970. */
@@ -120,13 +127,10 @@ export async function publishGuest(
     o.edit(m)
     await writeFile(manifestPath, guestManifestJson(m))
   }
-  await writeFile(
-    `${manifestPath}.sig`,
-    signGuestManifest(await readFile(manifestPath), o.key.privatePem),
-  )
+  await signManifestFile(manifestPath, o.key)
   await o.tamper?.(dir)
   const files = new Map<string, Buffer>()
-  for (const name of ['manifest.json', 'manifest.json.sig'])
+  for (const name of ['manifest.json', ...Object.values(GUEST_SIGNATURES)])
     if (existsSync(join(dir, name)))
       files.set(`${o.version}/${name}`, await readFile(join(dir, name)))
   for (const sha of await readdir(join(dir, 'blobs')))

@@ -69,6 +69,22 @@ jobs:
       - run: cargo publish --dry-run --locked
         working-directory: crates/mirab
 
+  pq-sign:
+    # tools/pq-sign, the mirab-guest signer: its LMS against the RFC 8554 and
+    # RFC 9858 vectors, its state safety, and clippy with no warnings.
+    # A pull request never reaches a host runner, even with HOST_RUNNERS on:
+    # the hosts build signed releases.
+    runs-on: ${{ vars.HOST_RUNNERS == 'true' && github.event_name == 'push' && 'host-linux-x64' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo fmt --check
+        working-directory: tools/pq-sign
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        working-directory: tools/pq-sign
+      - run: cargo test --locked --release
+        working-directory: tools/pq-sign
+
   macos:
     # Descriptor-anchored sync and special files behave differently on each Mac.
     strategy:

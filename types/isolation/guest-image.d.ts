@@ -1,8 +1,30 @@
 import { z } from 'zod';
-/** The release workflow's signing key (guest.yml, secret
- *  MIRAB_GUEST_SIGNING_KEY in the `release` environment), public half.
- *  Rotating it is a mirab release with the new key here. */
-export declare const GUEST_PUBLIC_KEY = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAWP06yH1Y7hBgdqWarqKpGq2J2RMrYG+d/4GlP4xTcks=\n-----END PUBLIC KEY-----\n";
+import { GUEST_PUBLIC_KEYS } from './guest-keys';
+export { GUEST_PUBLIC_KEYS };
+/** The two mirab-guest public keys, each base64 of its raw bytes
+ *  (guest-keys.ts). */
+export interface GuestPublicKeys {
+    /** An RFC 8554 LMS public key, LMS_SHA256_M24_H20 / LMOTS_SHA256_N24_W4. */
+    lms: string;
+    /** A FIPS 204 ML-DSA-87 public key. */
+    mldsa87: string;
+}
+/** The LMS parameter sets a mirab-guest key may be: SP 800-208's
+ *  SHA-256/192 with LMOTS_SHA256_N24_W4. The key mirab ships is
+ *  LMS_SHA256_M24_H20 (guest-keys.test.ts); smaller trees are for tests. A
+ *  signature must be of its key's set. */
+export declare const GUEST_LMS_TYPES: {
+    readonly lms: readonly number[];
+    readonly ots: 7;
+    readonly shipped: 13;
+};
+/** What each signature file is called next to `manifest.json`. */
+export declare const GUEST_SIGNATURES: {
+    readonly lms: 'manifest.json.sig.lms';
+    readonly mldsa87: 'manifest.json.sig.mldsa87';
+};
+export type GuestSignatureKind = keyof typeof GUEST_SIGNATURES;
+export declare const GUEST_SIGNATURE_KINDS: GuestSignatureKind[];
 /** The oldest mirab an image speaking each guest protocol runs under. A
  *  protocol's row never changes once an image with it is published: an image
  *  that needs a newer mirab is a new protocol (GUEST_PROTOCOL, with a new
@@ -352,14 +374,29 @@ export declare function incompatibility(image: {
 export declare const protocolLatestPath: (protocol: number) => string;
 /** The newer of two mirab-guest versions (by epoch). */
 export declare const newerGuestVersion: (a: string, b: string) => string;
-/** sha256 of the key's DER (SubjectPublicKeyInfo): what lib/release.json
- *  stamps as `guest_key`. */
-export declare const keyFingerprint: (pem: string) => string;
-/** The signature file's text: base64 of 64 raw bytes, nothing else but
- *  surrounding whitespace. */
-export declare function parseSignature(text: string): Uint8Array<ArrayBuffer> | undefined;
-/** `bytes` were signed by the private half of `publicKeyPem` (Ed25519, as
- *  `openssl pkeyutl -sign -rawin` and node's `sign(null, …)` sign). Any
- *  malformed key or signature is false, never a throw. */
-export declare function verifyGuestSignature(bytes: Uint8Array, signatureText: string, publicKeyPem: string): Promise<boolean>;
-export {};
+/** Base64 of raw bytes, nothing else but a trailing newline; undefined
+ *  when it isn't. */
+export declare function parseBase64Line(text: string): Buffer | undefined;
+/** Why `keys` can't be mirab-guest keys, or undefined when they can. */
+export declare const guestKeysProblem: (keys: GuestPublicKeys) => "this mirab holds no usable mirab-guest keys (an LMS SHA-256/192 W4 key and an ML-DSA-87 key)" | undefined;
+/** sha256 of each key's raw bytes: what lib/release.json stamps as
+ *  `guest_keys`, and what pq-sign keygen prints. A key that isn't base64
+ *  gets the sha256 of its text, marked, so it matches no real key. */
+export declare function guestKeyFingerprints(keys: GuestPublicKeys): {
+    lms: string;
+    mldsa87: string;
+};
+/** One id for the pair (an install record's `key`): an image installed under
+ *  other keys, or the Ed25519 key before them, is fetched again. */
+export declare function guestKeysId(keys: GuestPublicKeys): string;
+/**
+ * Check `bytes` (a manifest, exactly as fetched) against both signature
+ * files' text with both keys: undefined when both verify, otherwise why not.
+ * Both are required; a missing or malformed one, or one that doesn't
+ * verify, refuses. Never throws.
+ */
+export declare function verifyGuestSignatures(bytes: Uint8Array, signatures: Partial<Record<GuestSignatureKind, string>>, keys: GuestPublicKeys): string | undefined;
+/** The LMS leaf a signature used, once it verifies with `keys` (the
+ *  release checks a pointer's q against the signer's state; pq-sign
+ *  refuses to sign below it). */
+export declare function guestLmsLeaf(bytes: Uint8Array, lmsText: string, keys: GuestPublicKeys): number | undefined;

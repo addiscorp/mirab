@@ -3,7 +3,7 @@
 // them, the manifest written and signed by scripts/vm-release.ts's own
 // functions with a throwaway key (scripts/fixtures/guest-bucket.ts).
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import {
@@ -23,7 +23,8 @@ import {
   POINTER,
   setLatest,
   publishGuest,
-  throwawayKey,
+  signatureFiles,
+  throwawayKeys,
   versionAt,
   type GuestKey,
 } from '../../scripts/fixtures/guest-bucket'
@@ -32,18 +33,20 @@ import {
   checkLatestMoves,
   checkSignedManifest,
   installGuest,
-  signGuestManifest,
   verifiedLatest,
 } from '../../scripts/vm-release'
 import {
   MIN_MIRAB_BY_PROTOCOL,
   GUEST_FLOOR,
-  GUEST_PUBLIC_KEY,
+  GUEST_PUBLIC_KEYS,
+  GUEST_SIGNATURES,
+  guestKeyFingerprints,
+  guestKeysId,
   guestVersion,
   guestVersionEpoch,
-  keyFingerprint,
   MIRAB_BASE_VERSION,
-  verifyGuestSignature,
+  verifyGuestSignatures,
+  type GuestPublicKeys,
 } from './guest-image'
 import {
   defaultVz,
@@ -88,7 +91,7 @@ const bytesFor = (tag: string) =>
   ) as Record<string, Buffer>
 const contents = bytesFor('one')
 
-const key: GuestKey = throwawayKey()
+const key: GuestKey = throwawayKeys()
 /** Versions a day apart, oldest first. */
 const V1 = versionAt(1_796_200_000),
   V2 = versionAt(1_796_286_400),
@@ -149,7 +152,7 @@ const at = (configDir: string, more: object = {}) => ({
   configDir,
   base,
   platform,
-  publicKey: key.publicPem,
+  publicKeys: key.publicKeys,
   bundledVz: null,
   stampDamaged: null,
   ...more,
@@ -182,10 +185,11 @@ describe('published VM image', () => {
       expect(
         (await readFile(paths[role as VmRole])).equals(contents[role]!),
       ).toBe(true)
-    expect(requests.slice(0, 3)).toEqual([
+    expect(requests.slice(0, 4)).toEqual([
       POINTER,
       `${V1}/manifest.json`,
-      `${V1}/manifest.json.sig`,
+      `${V1}/manifest.json.sig.lms`,
+      `${V1}/manifest.json.sig.mldsa87`,
     ])
     expect(lines.join('\n')).toMatch(
       /downloading the VM image mirab-guest v.* %|downloading the VM image mirab-guest .*%/s,
@@ -198,7 +202,7 @@ describe('published VM image', () => {
       platform,
       protocol: GUEST_PROTOCOL,
       min_mirab: MIN_MIRAB_BY_PROTOCOL[GUEST_PROTOCOL],
-      key: keyFingerprint(key.publicPem),
+      key: guestKeysId(key.publicKeys),
     })
     expect(installedGuestVersion(dir)).toBe(V1)
     // Installed: a VM start asks the bucket nothing, not even latest.json,
@@ -244,7 +248,7 @@ describe('published VM image', () => {
       want: true,
       base: offline,
       platform,
-      publicKey: key.publicPem,
+      publicKeys: key.publicKeys,
       backendReady: () => true,
     })
     expect(vmUnavailable).toBeUndefined()
@@ -292,8 +296,8 @@ describe('published VM image', () => {
   test('a signed manifest served as another version is refused', async () => {
     bucket = new Map()
     await publish(V1)
-    // V1's manifest and signature, put where V2's go.
-    for (const name of ['manifest.json', 'manifest.json.sig'])
+    // V1's manifest and signatures, put where V2's go.
+    for (const name of ['manifest.json', ...Object.values(GUEST_SIGNATURES)])
       bucket.set(`${V2}/${name}`, bucket.get(`${V1}/${name}`)!)
     setLatest(bucket, V2)
     const dir = await configDir()
@@ -353,9 +357,10 @@ describe('published VM image', () => {
   })
 })
 
-describe('the manifest is signed (option B)', () => {
+describe('the manifest is signed post-quantum: LMS and ML-DSA-87, both required', () => {
+  const SIGS = Object.values(GUEST_SIGNATURES)
   /** Nothing of the image is in <config dir>/vm, and only the manifest and
-   *  its signature were fetched: no file before the signature verified. */
+   *  its two signatures were fetched: no file before both verified. */
   const nothingInstalled = async (dir: string, version: string) => {
     expect(
       existsSync(vmImagePaths(dir).dir) ? await installedFiles(dir) : [],
@@ -363,14 +368,20 @@ describe('the manifest is signed (option B)', () => {
     expect(requests).toEqual([
       POINTER,
       `${version}/manifest.json`,
-      `${version}/manifest.json.sig`,
+      ...SIGS.map((n) => `${version}/${n}`),
     ])
   }
+  /** Replace one signature file in a published version's dir. */
+  const writeSig = (
+    dir: string,
+    kind: keyof typeof GUEST_SIGNATURES,
+    text: string,
+  ) => writeFile(join(dir, GUEST_SIGNATURES[kind]), text)
 
   test('a manifest changed after it was signed is refused, and nothing is installed', async () => {
     bucket = new Map()
     // Whoever controls the bucket swaps the rootfs and rewrites its entry,
-    // keeping the old signature.
+    // keeping the old signatures.
     await publish(V1, {
       tamper: async (dir) => {
         const m = JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8'))
@@ -384,133 +395,239 @@ describe('the manifest is signed (option B)', () => {
     const dir = await configDir()
     requests = []
     await expect(ensureVmImage(at(dir))).rejects.toThrow(
-      /refusing the VM image manifest .*manifest\.json: its signature does not verify with this mirab's mirab-guest key/,
+      /refusing the VM image manifest .*manifest\.json: its LMS signature does not verify with this mirab's key/,
     )
     await nothingInstalled(dir, V1)
   })
 
-  test('a manifest signed by another key is refused', async () => {
-    bucket = new Map()
-    await publish(V1, { signWith: throwawayKey() })
+  test('either signature missing, or made by another key, refuses: one valid signature is never enough', async () => {
+    const other = throwawayKeys()
     const dir = await configDir()
+    for (const [what, tamper, why] of [
+      [
+        'no LMS signature',
+        (d: string) => rm(join(d, GUEST_SIGNATURES.lms)),
+        /it has no LMS signature/,
+      ],
+      [
+        'no ML-DSA-87 signature',
+        (d: string) => rm(join(d, GUEST_SIGNATURES.mldsa87)),
+        /it has no ML-DSA-87 signature/,
+      ],
+      [
+        'neither',
+        async (d: string) => {
+          for (const n of SIGS) await rm(join(d, n))
+        },
+        /it has no LMS signature/,
+      ],
+      [
+        'the LMS signature by another key, ML-DSA-87 by ours',
+        async (d: string) =>
+          writeSig(
+            d,
+            'lms',
+            other.sign(await readFile(join(d, 'manifest.json'))).lms,
+          ),
+        /its LMS signature does not verify/,
+      ],
+      [
+        'the ML-DSA-87 signature by another key, LMS by ours',
+        async (d: string) =>
+          writeSig(
+            d,
+            'mldsa87',
+            other.sign(await readFile(join(d, 'manifest.json'))).mldsa87,
+          ),
+        /its ML-DSA-87 signature does not verify/,
+      ],
+      [
+        'the ML-DSA-87 signature of another manifest (ours), LMS right',
+        (d: string) =>
+          writeSig(d, 'mldsa87', key.sign(Buffer.from('{}\n')).mldsa87),
+        /its ML-DSA-87 signature does not verify/,
+      ],
+    ] as const) {
+      bucket = new Map()
+      await publish(V1, {
+        tamper: (d) => Promise.resolve(tamper(d)).then(() => {}),
+      })
+      requests = []
+      await expect(ensureVmImage(at(dir)), what).rejects.toThrow(why)
+      await nothingInstalled(dir, V1)
+    }
+    // Both by another key.
+    bucket = new Map()
+    await publish(V1, { signWith: other })
     requests = []
     await expect(ensureVmImage(at(dir))).rejects.toThrow(
-      /its signature does not verify/,
+      /its LMS signature does not verify/,
     )
     await nothingInstalled(dir, V1)
-    // The release key in mirab's source refuses the stand-in's signature too.
+    // The keys in mirab's source refuse the stand-in's signatures too.
     await publish(V1)
     requests = []
     await expect(
-      ensureVmImage(at(dir, { publicKey: GUEST_PUBLIC_KEY })),
-    ).rejects.toThrow(/its signature does not verify/)
+      ensureVmImage(at(dir, { publicKeys: GUEST_PUBLIC_KEYS })),
+    ).rejects.toThrow(/refusing the VM image manifest/)
     await nothingInstalled(dir, V1)
+    // And with both of ours: it installs.
+    expect(await ensureVmImage(at(dir))).toBe('downloaded')
   })
 
-  test('a missing or malformed signature is refused', async () => {
-    bucket = new Map()
-    await publish(V1, {
-      tamper: (dir) => rm(join(dir, 'manifest.json.sig')),
-    })
+  test('a malformed signature is refused', async () => {
     const dir = await configDir()
-    requests = []
-    await expect(ensureVmImage(at(dir))).rejects.toThrow(
-      /refusing the VM image manifest .*: it has no signature/,
-    )
-    await nothingInstalled(dir, V1)
-    for (const sig of ['', 'not base64 at all', 'AAAA\n'])
-      await publish(V1, {
-        tamper: (d) => writeFile(join(d, 'manifest.json.sig'), sig),
-      }).then(async () => {
+    for (const kind of ['lms', 'mldsa87'] as const)
+      for (const text of ['', 'not base64 at all', 'AAAA\n', 'AAAA\n\n']) {
+        bucket = new Map()
+        await publish(V1, { tamper: (d) => writeSig(d, kind, text) })
         requests = []
         await expect(ensureVmImage(at(dir))).rejects.toThrow(
-          /its signature does not verify/,
+          kind === 'lms' ? /its LMS signature/ : /its ML-DSA-87 signature/,
         )
         await nothingInstalled(dir, V1)
-      })
+      }
   })
 
-  test('an installed image is trusted only under the key it verified with', async () => {
+  test('the signatures are checked before any field is read: a signed manifest that is not JSON is malformed, an unsigned one is refused for its signature', async () => {
+    const dir = await configDir()
+    // Not JSON at all, and not signed by us: the signature is what refuses.
+    bucket = new Map()
+    await publish(V1, {
+      tamper: (d) => writeFile(join(d, 'manifest.json'), 'not json'),
+    })
+    requests = []
+    await expect(ensureVmImage(at(dir))).rejects.toThrow(
+      /its LMS signature does not verify/,
+    )
+    await nothingInstalled(dir, V1)
+    // Not JSON, but signed with both keys: only then is it read, and refused
+    // as malformed.
+    bucket = new Map()
+    await publish(V1, {
+      tamper: async (d) => {
+        await writeFile(join(d, 'manifest.json'), 'not json')
+        const sigs = key.sign(Buffer.from('not json'))
+        for (const kind of ['lms', 'mldsa87'] as const)
+          await writeSig(d, kind, sigs[kind])
+      },
+    })
+    requests = []
+    await expect(ensureVmImage(at(dir))).rejects.toThrow(/is malformed/)
+  })
+
+  test('an installed image is trusted only under the keys it verified with; one from the Ed25519 key is fetched again, once', async () => {
     bucket = new Map()
     await publish(V1)
     const dir = await configDir()
     await ensureVmImage(at(dir))
     expect(releaseImageInstalled(dir, platform, at(dir))).toBe(true)
-    // A mirab with a rotated key fetches again; it does not take the old one.
+    // A mirab with rotated keys fetches again; it does not take the old one.
     expect(
       releaseImageInstalled(
         dir,
         platform,
-        at(dir, { publicKey: GUEST_PUBLIC_KEY }),
+        at(dir, { publicKeys: throwawayKeys().publicKeys }),
       ),
     ).toBe(false)
+    // The record of an image installed under the Ed25519 key (its `key`, the
+    // fingerprint mirab 0.2.3 canaries wrote): not installed for this mirab.
+    const record = vmImagePaths(dir).record
+    const r = JSON.parse(await readFile(record, 'utf8'))
+    r.key = '2526c0db9d7a53a89585f492ed0d7b8547c0d81a11a5e5512eaa207bd75518ab'
+    await writeFile(record, JSON.stringify(r, null, 2) + '\n')
+    expect(releaseImageInstalled(dir, platform, at(dir))).toBe(false)
+    requests = []
+    expect(await ensureVmImage(at(dir))).toBe('downloaded')
+    expect(JSON.parse(await readFile(record, 'utf8')).key).toBe(
+      guestKeysId(key.publicKeys),
+    )
+    // Once: from then on it is installed, offline.
+    expect(await ensureVmImage(at(dir, { base: offline }))).toBe('installed')
   })
 
-  test('the signer and the verifier agree, and the signer takes only Ed25519', async () => {
+  test('the test signer and the verifier agree; keys of other sets or lengths are no keys', () => {
     const bytes = Buffer.from('{"a":1}\n')
-    const sig = signGuestManifest(bytes, key.privatePem)
-    expect(sig).toMatch(/^[A-Za-z0-9+/]{86}==\n$/)
-    expect(await verifyGuestSignature(bytes, sig, key.publicPem)).toBe(true)
+    const sigs = key.sign(bytes)
+    expect(sigs.lms).toMatch(/^[A-Za-z0-9+/]+={0,2}\n$/)
+    expect(Buffer.from(sigs.lms, 'base64').length).toBe(
+      4 + 4 + 24 + 51 * 24 + 4 + 10 * 24,
+    )
+    expect(Buffer.from(sigs.mldsa87, 'base64').length).toBe(4627)
+    expect(verifyGuestSignatures(bytes, sigs, key.publicKeys)).toBeUndefined()
     expect(
-      await verifyGuestSignature(Buffer.from('{"a":2}\n'), sig, key.publicPem),
-    ).toBe(false)
-    expect(await verifyGuestSignature(bytes, sig, 'not a key')).toBe(false)
-    const x = generateKeyPairSync('x25519').privateKey.export({
-      type: 'pkcs8',
-      format: 'pem',
-    }) as string
-    expect(() => signGuestManifest(bytes, x)).toThrow(/not an Ed25519 key/)
+      verifyGuestSignatures(Buffer.from('{"a":2}\n'), sigs, key.publicKeys),
+    ).toMatch(/does not verify/)
+    const lms = Buffer.from(key.publicKeys.lms, 'base64')
+    const ml = Buffer.from(key.publicKeys.mldsa87, 'base64')
+    const keysWith = (o: Partial<GuestPublicKeys>): GuestPublicKeys => ({
+      ...key.publicKeys,
+      ...o,
+    })
+    // SHA-256/256 LMS types (LMS_SHA256_M32_H5 / N32_W4), a W8 key, a short
+    // ML-DSA key, empty keys: none is a mirab-guest key.
+    const retyped = (lmsType: number, otsType: number) => {
+      const b = Buffer.from(lms)
+      b.writeUInt32BE(lmsType, 0)
+      b.writeUInt32BE(otsType, 4)
+      return b.toString('base64')
+    }
+    for (const bad of [
+      keysWith({ lms: retyped(0x05, 0x03) }),
+      keysWith({ lms: retyped(0x0a, 0x08) }),
+      keysWith({ mldsa87: ml.subarray(1).toString('base64') }),
+      keysWith({ lms: '' }),
+      keysWith({ mldsa87: '' }),
+      GUEST_PUBLIC_KEYS.lms
+        ? keysWith({ lms: 'not base64' })
+        : GUEST_PUBLIC_KEYS,
+    ])
+      expect(verifyGuestSignatures(bytes, sigs, bad)).toMatch(
+        /no usable mirab-guest keys/,
+      )
+    expect(guestKeyFingerprints(key.publicKeys)).toEqual({
+      lms: createHash('sha256').update(lms).digest('hex'),
+      mldsa87: createHash('sha256').update(ml).digest('hex'),
+    })
   })
 
-  test("guest.yml's dry run: a key made in .tmp signs, mirab's verifier checks it, the key is deleted", async () => {
-    const work = await mkdtemp(join(root, 'sign-'))
-    const pem = join(work, 'key.pem'),
-      pub = join(work, 'key.pub.pem')
-    // The secret's format: `openssl genpkey -algorithm ed25519`.
-    const gen = spawnSync('openssl', [
-      'genpkey',
-      '-algorithm',
-      'ed25519',
-      '-out',
-      pem,
-    ])
-    expect(gen.status).toBe(0)
-    expect(
-      spawnSync('openssl', ['pkey', '-in', pem, '-pubout', '-out', pub]).status,
-    ).toBe(0)
+  test("guest.yml's publish check: vm-release verify passes both signatures, and refuses either one missing or wrong", async () => {
+    const work = await mkdtemp(join(root, 'verify-'))
     const dir = join(work, 'guest')
     await publishGuest(dir, {
       version: V1,
       key,
       contents: { [platform]: contents },
     })
+    const keys = join(work, 'keys.json')
+    await writeFile(keys, JSON.stringify(key.publicKeys))
     const manifest = join(dir, 'manifest.json')
-    const cli = (args: string[], env: Record<string, string> = {}) =>
-      spawnSync(process.execPath, [resolve('scripts/vm-release.ts'), ...args], {
-        encoding: 'utf8',
-        env: { ...process.env, MIRAB_GUEST_SIGNING_KEY: '', ...env },
-      })
-    const signed = cli(['sign', manifest, '--public-key', pub], {
-      MIRAB_GUEST_SIGNING_KEY: await readFile(pem, 'utf8'),
-    })
-    expect(signed.stderr).toBe('')
-    expect(signed.status).toBe(0)
-    expect(signed.stdout).toContain(`signed mirab-guest ${V1}`)
-    expect(
-      (await checkSignedManifest(manifest, await readFile(pub, 'utf8')))
-        .version,
-    ).toBe(V1)
-    // Signed with a key that isn't the one mirab holds: the publish step stops.
-    const wrong = cli(['sign', manifest], {
-      MIRAB_GUEST_SIGNING_KEY: await readFile(pem, 'utf8'),
-    })
-    expect(wrong.status).toBe(1)
-    expect(wrong.stderr).toMatch(/does not verify with the mirab-guest key/)
-    const none = cli(['sign', manifest])
-    expect(none.status).toBe(1)
-    expect(none.stderr).toMatch(/Needs Sami: MIRAB_GUEST_SIGNING_KEY/)
+    const verify = (...more: string[]) =>
+      spawnSync(
+        process.execPath,
+        [resolve('scripts/vm-release.ts'), 'verify', manifest, ...more],
+        { encoding: 'utf8' },
+      )
+    const ok = verify('--keys', keys)
+    expect(ok.stderr).toBe('')
+    expect(ok.status).toBe(0)
+    expect(ok.stdout).toContain(
+      `mirab-guest ${V1}: LMS and ML-DSA-87 both verify`,
+    )
+    expect((await checkSignedManifest(manifest, key.publicKeys)).version).toBe(
+      V1,
+    )
+    // With the keys in mirab's source: refused (the stand-in signed it).
+    expect(verify().status).toBe(1)
+    for (const name of SIGS) {
+      const saved = await readFile(join(dir, name))
+      await rm(join(dir, name))
+      const r = verify('--keys', keys)
+      expect(r.status).toBe(1)
+      expect(r.stderr).toMatch(/has no (LMS|ML-DSA-87) signature/)
+      await writeFile(join(dir, name), saved)
+    }
     await rm(work, { recursive: true, force: true })
-    expect(existsSync(pem)).toBe(false)
   })
 })
 
@@ -728,8 +845,12 @@ describe('per-protocol latest: a protocol bump leaves older mirabs an image', ()
     // Bumping either without the other fails here on purpose (see
     // MIN_MIRAB_BY_PROTOCOL): an older mirab's pointer must never lead to an
     // image it can't run.
-    expect(MIN_MIRAB_BY_PROTOCOL).toEqual({ 2: '0.2.3', 3: '0.2.3' })
-    expect(GUEST_PROTOCOL).toBe(3)
+    expect(MIN_MIRAB_BY_PROTOCOL).toEqual({
+      2: '0.2.3',
+      3: '0.2.3',
+      4: '0.2.3',
+    })
+    expect(GUEST_PROTOCOL).toBe(4)
   })
 })
 
@@ -821,7 +942,11 @@ describe('more checks', () => {
       diskBytes: Object.values(contents).reduce((n, b) => n + b.length, 0),
     })
     expect(
-      requests.every((r) => r.endsWith('.json') || r.endsWith('.sig')),
+      requests.every(
+        (r) =>
+          r.endsWith('.json') ||
+          Object.values(GUEST_SIGNATURES).some((n) => r.endsWith(n)),
+      ),
     ).toBe(true)
     await ensureVmImage(at(dir))
     expect(await guestImageInfo(at(dir))).toMatchObject({
@@ -865,7 +990,7 @@ describe('more checks', () => {
       await installGuest(dir, V1, {
         base,
         platform,
-        publicKey: key.publicPem,
+        publicKeys: key.publicKeys,
         bundledVz: null,
         stampDamaged: null,
       }),
@@ -884,7 +1009,7 @@ describe('more checks', () => {
     await installGuest(own, V1, {
       base,
       platform,
-      publicKey: key.publicPem,
+      publicKeys: key.publicKeys,
       bundledVz: null,
       stampDamaged: null,
     })
@@ -928,11 +1053,10 @@ describe('more checks', () => {
     }
   })
 
-  test("the first layered publish: latest.json names a signed protocol-2 image; the protocol-3 version moves it on and gets its own pointer, and protocol 2's stays", async () => {
-    // mirab-guest/ as it was when the first protocol-3 version was
-    // published: latest.json and protocol-2/latest.json both name the last
-    // one-rootfs image, whose manifest lists its files flat
-    // (`<platform>/<name>.gz`), as guest.yml then wrote it.
+  test("the first post-quantum publish: latest.json names an Ed25519-signed image; the protocol-4 version moves it on and gets its own pointer, and protocol 2's and 3's stay", async () => {
+    // mirab-guest/ as it was before the post-quantum keys: latest.json and
+    // protocol-2/latest.json name an image signed with the Ed25519 key
+    // (manifest.json.sig), which no mirab from this source can check.
     const dir = await mkdtemp(join(root, 'p2-latest-'))
     const head = spawnSync('git', ['rev-parse', 'HEAD'], {
       encoding: 'utf8',
@@ -963,21 +1087,25 @@ describe('more checks', () => {
         2,
       ) + '\n',
     )
-    const current = {
-      manifest: old,
-      signature: signGuestManifest(old, key.privatePem),
-    }
+    const ed = generateKeyPairSync('ed25519')
+    const current = { manifest: old, signatures: {} }
     await mkdir(join(dir, V1), { recursive: true })
     await mkdir(join(dir, 'protocol-2'), { recursive: true })
+    await mkdir(join(dir, 'protocol-3'), { recursive: true })
     await writeFile(join(dir, V1, 'manifest.json'), old)
-    await writeFile(join(dir, V1, 'manifest.json.sig'), current.signature)
+    await writeFile(
+      join(dir, V1, 'manifest.json.sig'),
+      sign(null, old, ed.privateKey).toString('base64') + '\n',
+    )
     await writeFile(join(dir, 'latest.json'), latestJson(V1))
     await writeFile(join(dir, 'protocol-2/latest.json'), latestJson(V1))
-    await writeFile(join(dir, 'key.pem'), key.publicPem)
+    await writeFile(join(dir, 'protocol-3/latest.json'), latestJson(V1))
+    await writeFile(join(dir, 'keys.json'), JSON.stringify(key.publicKeys))
 
     // guest.yml's `latest` job for the new version: each of its pointers is
     // checked against what it names now (if anything), then written.
-    for (const pointer of ['protocol-3/latest.json', 'latest.json']) {
+    const mine = `protocol-${GUEST_PROTOCOL}/latest.json`
+    for (const pointer of [mine, 'latest.json']) {
       const path = join(dir, pointer)
       const was = existsSync(path)
         ? JSON.parse(await readFile(path, 'utf8')).version
@@ -995,8 +1123,8 @@ describe('more checks', () => {
                 join(dir, was, 'manifest.json'),
                 '--commit',
                 head,
-                '--public-key',
-                join(dir, 'key.pem'),
+                '--keys',
+                join(dir, 'keys.json'),
               ]
             : []),
         ],
@@ -1013,84 +1141,86 @@ describe('more checks', () => {
     expect(
       (await readFile(join(dir, 'latest.json'))).equals(latestJson(V2)),
     ).toBe(true)
-    expect(
-      (await readFile(join(dir, 'protocol-3/latest.json'))).equals(
-        latestJson(V2),
-      ),
-    ).toBe(true)
-    // What protocol-2 mirabs follow is never touched.
-    expect(
-      (await readFile(join(dir, 'protocol-2/latest.json'))).equals(
-        latestJson(V1),
-      ),
-    ).toBe(true)
+    expect((await readFile(join(dir, mine))).equals(latestJson(V2))).toBe(true)
+    // What protocol-2 and protocol-3 mirabs follow is never touched.
+    for (const p of ['protocol-2/latest.json', 'protocol-3/latest.json'])
+      expect((await readFile(join(dir, p))).equals(latestJson(V1))).toBe(true)
 
     // The same rules hold across the protocols: only a descendant of the
-    // commit latest named, only from a manifest this key signed, only
-    // forward in time.
-    await checkLatestCommit(current, 'def456', () => true, key.publicPem)
+    // commit latest named, only forward in time. A pre-post-quantum
+    // manifest is read for its commit only.
+    await checkLatestCommit(current, 'def456', () => true, key.publicKeys)
     await expect(
-      checkLatestCommit(current, 'def456', () => false, key.publicPem),
+      checkLatestCommit(current, 'def456', () => false, key.publicKeys),
     ).rejects.toThrow(/is not an ancestor of def456/)
-    await expect(
-      checkLatestCommit(
-        {
-          ...current,
-          signature: signGuestManifest(old, throwawayKey().privatePem),
-        },
-        head,
-        () => true,
-        key.publicPem,
-      ),
-    ).rejects.toThrow(/does not verify/)
     expect(() => checkLatestMoves(latestJson(V2).toString(), V1)).toThrow(
       /never moves back/,
     )
+    // A manifest that says it is protocol 4 or later must verify with both
+    // keys: unsigned, or signed by other keys, it stops the move.
+    const parsed = JSON.parse(old.toString('utf8'))
+    const p4 = Buffer.from(JSON.stringify({ ...parsed, protocol: 4 }))
+    await expect(
+      checkLatestCommit(
+        { manifest: p4, signatures: {} },
+        head,
+        () => true,
+        key.publicKeys,
+      ),
+    ).rejects.toThrow(/does not verify \(it has no LMS signature/)
+    await expect(
+      checkLatestCommit(
+        { manifest: p4, signatures: throwawayKeys().sign(p4) },
+        head,
+        () => true,
+        key.publicKeys,
+      ),
+    ).rejects.toThrow(/does not verify/)
     // A manifest is read by its own protocol's schema, and only by one this
-    // source has: a protocol-2 manifest with protocol-3's file paths, or a
-    // protocol it never knew, is refused.
+    // source has: a protocol it never knew, or a layered protocol with the
+    // flat file paths, is refused.
     const signed = (m: object) => {
       const bytes = Buffer.from(JSON.stringify(m))
-      return {
-        manifest: bytes,
-        signature: signGuestManifest(bytes, key.privatePem),
-      }
+      return { manifest: bytes, signatures: key.sign(bytes) }
     }
-    const parsed = JSON.parse(old.toString('utf8'))
     await expect(
       checkLatestCommit(
         signed({ ...parsed, protocol: 1 }),
         head,
         () => true,
-        key.publicPem,
+        key.publicKeys,
       ),
     ).rejects.toThrow(/no schema for a guest protocol 1 manifest/)
     await expect(
       checkLatestCommit(
-        signed({ ...parsed, protocol: 3 }),
+        signed({ ...parsed, protocol: 4 }),
         head,
         () => true,
-        key.publicPem,
+        key.publicKeys,
       ),
     ).rejects.toThrow(/not under its sha256|layers/)
   })
 
-  test("the release's floor is the protocol pointer's version, once its signature verifies", async () => {
+  test("the release's floor is the protocol pointer's version, once both its signatures verify", async () => {
     bucket = new Map()
-    expect(await verifiedLatest(base, key.publicPem)).toBeUndefined()
+    expect(await verifiedLatest(base, key.publicKeys)).toBeUndefined()
     await publish(V2)
-    expect(await verifiedLatest(base, key.publicPem)).toBe(V2)
+    expect(await verifiedLatest(base, key.publicKeys)).toBe(V2)
     await expect(
-      verifiedLatest(base, throwawayKey().publicPem),
+      verifiedLatest(base, throwawayKeys().publicKeys),
     ).rejects.toThrow(/does not verify/)
-    // A pointer naming a version whose manifest names another: refused.
-    bucket.set(`${V3}/manifest.json`, bucket.get(`${V2}/manifest.json`)!)
-    bucket.set(
-      `${V3}/manifest.json.sig`,
-      bucket.get(`${V2}/manifest.json.sig`)!,
+    // Only one of its signatures: refused.
+    const saved = bucket.get(`${V2}/${GUEST_SIGNATURES.mldsa87}`)!
+    bucket.delete(`${V2}/${GUEST_SIGNATURES.mldsa87}`)
+    await expect(verifiedLatest(base, key.publicKeys)).rejects.toThrow(
+      /no ML-DSA-87 signature/,
     )
+    bucket.set(`${V2}/${GUEST_SIGNATURES.mldsa87}`, saved)
+    // A pointer naming a version whose manifest names another: refused.
+    for (const name of ['manifest.json', ...Object.values(GUEST_SIGNATURES)])
+      bucket.set(`${V3}/${name}`, bucket.get(`${V2}/${name}`)!)
     setLatest(bucket, V3)
-    await expect(verifiedLatest(base, key.publicPem)).rejects.toThrow(
+    await expect(verifiedLatest(base, key.publicKeys)).rejects.toThrow(
       /names another version/,
     )
   })
@@ -1102,21 +1232,25 @@ describe('more checks', () => {
       key,
       contents: { [platform]: contents },
     })
+    const manifest = files.get(`${V1}/manifest.json`)!
     const current = {
-      manifest: files.get(`${V1}/manifest.json`)!,
-      signature: files.get(`${V1}/manifest.json.sig`)!.toString(),
+      manifest,
+      signatures: {
+        lms: files.get(`${V1}/${GUEST_SIGNATURES.lms}`)!.toString(),
+        mldsa87: files.get(`${V1}/${GUEST_SIGNATURES.mldsa87}`)!.toString(),
+      },
     }
-    await checkLatestCommit(current, 'abc123', () => false, key.publicPem)
-    await checkLatestCommit(current, 'def456', () => true, key.publicPem)
+    await checkLatestCommit(current, 'abc123', () => false, key.publicKeys)
+    await checkLatestCommit(current, 'def456', () => true, key.publicKeys)
     await expect(
-      checkLatestCommit(current, 'def456', () => false, key.publicPem),
+      checkLatestCommit(current, 'def456', () => false, key.publicKeys),
     ).rejects.toThrow(/built from abc123, which is not an ancestor of def456/)
     await expect(
       checkLatestCommit(
         current,
         'def456',
         () => true,
-        throwawayKey().publicPem,
+        throwawayKeys().publicKeys,
       ),
     ).rejects.toThrow(/does not verify/)
   })
@@ -1335,15 +1469,15 @@ const run = (argv: string[]) => {
 
 describe('a packaged mirab reads its own stamp', () => {
   const release = '9.7.1-canary-abc1234'
-  const guestKey = keyFingerprint(GUEST_PUBLIC_KEY)
+  const guestKeys = guestKeyFingerprints(GUEST_PUBLIC_KEYS)
   const stamp = JSON.stringify({
     version: release,
     platform: 'darwin-arm64',
     commit: 'c',
-    guest_key: guestKey,
+    guest_keys: guestKeys,
   })
 
-  test("the shipped image.ts is its release, stamps its guest key and uses its own mirab-vz (release smoke's check)", async () => {
+  test("the shipped image.ts is its release, stamps its guest keys and uses its own mirab-vz (release smoke's check)", async () => {
     const { lib } = await packagedLayout(stamp)
     const r = run([resolve('scripts/check-packaged.ts'), lib, release, '--vz'])
     expect(r.err).toBe('')
@@ -1353,7 +1487,7 @@ describe('a packaged mirab reads its own stamp', () => {
     expect(other.err).toMatch(
       /MIRAB_RELEASE is 9\.7\.1-canary-abc1234, not 9\.7\.2/,
     )
-    // An archive packaged without the key's stamp is not a release.
+    // An archive packaged without the keys' stamp is not a release.
     const bare = await packagedLayout(JSON.stringify({ version: release }))
     const unstamped = run([
       resolve('scripts/check-packaged.ts'),
@@ -1361,7 +1495,7 @@ describe('a packaged mirab reads its own stamp', () => {
       release,
     ])
     expect(unstamped.code).toBe(1)
-    expect(unstamped.err).toMatch(/its stamp names guest key none/)
+    expect(unstamped.err).toMatch(/its stamp names guest keys null/)
   })
 
   test('readStamp: only a missing release.json means unpackaged', async () => {
@@ -1369,13 +1503,13 @@ describe('a packaged mirab reads its own stamp', () => {
     expect(readStamp(lib)).toEqual({
       packaged: true,
       release,
-      guestKey,
+      guestKeys,
       bundledVz: join(lib, '..', 'libexec', 'mirab-vz'),
     })
     const bare = await packagedLayout(undefined)
     expect(readStamp(bare.lib)).toEqual({ packaged: false })
     expect(readStamp(undefined)).toEqual({ packaged: false })
-    // A stamp with no guest key (a local package.sh from before): not damaged.
+    // A stamp with no guest keys (a local package.sh from before): not damaged.
     const local = await packagedLayout(JSON.stringify({ version: release }))
     expect(readStamp(local.lib)).toMatchObject({ packaged: true, release })
     expect(readStamp(local.lib).damaged).toBeUndefined()
@@ -1386,16 +1520,52 @@ describe('a packaged mirab reads its own stamp', () => {
       ['empty', '', /is malformed/],
       ['truncated', stamp.slice(0, 40), /is malformed/],
       ['not an object', '[]', /is malformed/],
-      ['no version', JSON.stringify({ guest_key: guestKey }), /is malformed/],
+      ['no version', JSON.stringify({ guest_keys: guestKeys }), /is malformed/],
       [
-        'bad key',
-        JSON.stringify({ version: release, guest_key: 'x' }),
+        'bad keys',
+        JSON.stringify({
+          version: release,
+          guest_keys: { lms: 'x', mldsa87: 'y' },
+        }),
         /is malformed/,
       ],
       [
-        'another key',
+        'one key only',
+        JSON.stringify({
+          version: release,
+          guest_keys: { lms: guestKeys.lms },
+        }),
+        /is malformed/,
+      ],
+      [
+        'a third key',
+        JSON.stringify({
+          version: release,
+          guest_keys: { ...guestKeys, ed25519: 'c'.repeat(64) },
+        }),
+        /is malformed/,
+      ],
+      [
+        'other keys',
+        JSON.stringify({
+          version: release,
+          guest_keys: { lms: 'c'.repeat(64), mldsa87: guestKeys.mldsa87 },
+        }),
+        /names guest keys lms c{64} .*, but this mirab's source holds/,
+      ],
+      [
+        'the Ed25519 key, from before',
         JSON.stringify({ version: release, guest_key: 'c'.repeat(64) }),
-        /names guest key c{64}, but this mirab's source holds/,
+        /names an Ed25519 guest key/,
+      ],
+      [
+        'the Ed25519 key beside ours',
+        JSON.stringify({
+          version: release,
+          guest_keys: guestKeys,
+          guest_key: 'c'.repeat(64),
+        }),
+        /names an Ed25519 guest key/,
       ],
     ]
     for (const [, text, why] of cases) {

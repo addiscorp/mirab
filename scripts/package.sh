@@ -9,13 +9,14 @@
 #                      platform (<vz dir>/<platform>/mirab-vz.gz; ad hoc signed,
 #                      an app embedding mirab signs it with its own identity)
 #   lib/               mirab's source, release.json and node_modules
-# lib/release.json stamps `guest_key`, the fingerprint of the mirab-guest key
-# in this source (src/isolation/guest-image.ts): mirab refuses every guest
-# image if its stamp names another. With a <guest floor> (release.yml: the
+# lib/release.json stamps `guest_keys`, the sha256 of each mirab-guest public
+# key in this source (LMS and ML-DSA-87, src/isolation/guest-keys.ts): mirab
+# refuses every guest image if its stamp names others. A source without
+# usable keys is never packaged. With a <guest floor> (release.yml: the
 # verified mirab-guest latest when packaging) it also stamps `guest_floor`:
 # that mirab takes no older image from a pointer. The guest image itself is not in the
-# archive or pinned by it: mirab fetches mirab-guest's latest and verifies its
-# signature with that key. Without a <vz dir> a macOS archive ships no
+# archive or pinned by it: mirab fetches mirab-guest's latest and verifies
+# both its signatures with those keys. Without a <vz dir> a macOS archive ships no
 # mirab-vz: fine for a local build, never for a release (release.yml always
 # passes it; its smoke job checks the archive uses its own).
 # Needs bun (and the checkout's node_modules), curl, unzip and tar on the
@@ -32,13 +33,13 @@ field() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(eva
 # mirab itself: the tracked source, and which release this is.
 (cd "$here" && git archive --format=tar HEAD package.json bun.lock tsconfig.json src) | tar -xf - -C "$stage/lib"
 commit=$(cd "$here" && git rev-parse HEAD)
-guest_key=$(cd "$here" && bun -e "import { GUEST_PUBLIC_KEY, keyFingerprint } from './src/isolation/guest-image'; console.log(keyFingerprint(GUEST_PUBLIC_KEY))")
+guest_keys=$(cd "$here" && bun -e "import { GUEST_PUBLIC_KEYS, guestKeyFingerprints, guestKeysProblem } from './src/isolation/guest-image'; const p = guestKeysProblem(GUEST_PUBLIC_KEYS); if (p) { console.error('package.sh: ' + p); process.exit(1) } const f = guestKeyFingerprints(GUEST_PUBLIC_KEYS); console.log(JSON.stringify({ lms: f.lms, mldsa87: f.mldsa87 }))")
 floor_field=""
 if [ -n "$floor" ]; then
   case "$floor" in v[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9]*) ;; *) echo "package.sh: $floor is not a mirab-guest version" >&2; exit 1 ;; esac
   floor_field=$(printf ',\n  "guest_floor": "%s"' "$floor")
 fi
-printf '{\n  "version": "%s",\n  "platform": "%s",\n  "commit": "%s",\n  "guest_key": "%s"%s\n}\n' "$release" "$platform" "$commit" "$guest_key" "$floor_field" > "$stage/lib/release.json"
+printf '{\n  "version": "%s",\n  "platform": "%s",\n  "commit": "%s",\n  "guest_keys": %s%s\n}\n' "$release" "$platform" "$commit" "$guest_keys" "$floor_field" > "$stage/lib/release.json"
 # Its modules (node-pty carries prebuilt binaries for every platform).
 (cd "$stage/lib" && bun install --production --frozen-lockfile --ignore-scripts >/dev/null)
 

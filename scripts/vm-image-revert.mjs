@@ -1,6 +1,8 @@
 // Disable each published-VM-image safeguard in turn and require its test
 // (src/isolation/image.test.ts unless the mutation names another file) to
-// fail: the signed manifest and its checks, and the layers (APS 29 §1-2):
+// fail: the signed manifest and its checks (both post-quantum signatures,
+// LMS and ML-DSA-87, each required, checked before any field is read; the
+// LMS verifier against the official vectors), and the layers (APS 29 §1-2):
 // only what changed is downloaded, a file in the store is never fetched
 // again, every layer is verified, `programs` fetches a subset, a version
 // switch never touches the files a running VM uses, a layer is attached and
@@ -25,8 +27,13 @@ const layersSh = 'guest-agent/layers.sh'
 const layersShTest = 'scripts/guest-layers-sh.test.ts'
 const present =
   'const missing = targets.filter((t) => !present(dir, refOf(t.entry)))'
+const lms = 'src/isolation/lms.ts'
+const lmsTest = 'src/isolation/lms.test.ts'
+/** The one check in image.ts: both signatures, before the manifest is read. */
 const signature =
-  "if (!(await verifyGuestSignature(raw, sigText.toString('utf8'), publicKey)))"
+  'const refused = verifyGuestSignatures(raw, signatures, publicKeys)\n  if (refused)'
+const noSignatureCheck =
+  'const refused = verifyGuestSignatures(raw, signatures, publicKeys)\n  if (false)'
 const mutations = [
   [
     'packed sha256',
@@ -46,38 +53,89 @@ const mutations = [
     'different unpacked bytes',
   ],
   [
-    'signature checked',
+    'signatures checked',
     image,
-    [
-      [
-        "if (!(await verifyGuestSignature(raw, sigText.toString('utf8'), publicKey)))",
-        'if (false)',
-      ],
-    ],
+    [[signature, noSignatureCheck]],
     'changed after it was signed',
   ],
   [
-    'signature checked (another key)',
+    'signatures checked before any field is read',
     image,
+    [[signature, noSignatureCheck]],
+    'checked before any field is read',
+  ],
+  [
+    'the LMS signature is required',
+    guest,
+    [['if (verifyLms(k.lms, bytes, lmsSig) === undefined)', 'if (false)']],
+    'either signature missing',
+  ],
+  [
+    'the ML-DSA-87 signature is required',
+    guest,
     [
       [
-        "if (!(await verifyGuestSignature(raw, sigText.toString('utf8'), publicKey)))",
-        'if (false)',
+        'mlSig.length === MLDSA87_SIGNATURE_LENGTH &&\n      ml_dsa87.verify(mlSig, bytes, k.mldsa87)',
+        'true',
       ],
     ],
-    'signed by another key',
+    'either signature missing',
   ],
   [
-    'signature present',
-    image,
-    [['  if (!sigText)\n', '  if (false)\n']],
-    'missing or malformed signature',
-  ],
-  [
-    'signature format',
+    'a missing LMS signature file',
     guest,
-    [['if (!sig) return false', 'if (!sig) return true']],
-    'missing or malformed signature',
+    [['  if (lmsText === undefined)\n', '  if (false)\n']],
+    'either signature missing',
+  ],
+  [
+    'a missing ML-DSA-87 signature file',
+    guest,
+    [['  if (mlText === undefined)\n', '  if (false)\n']],
+    'either signature missing',
+  ],
+  [
+    'an ML-DSA-87 key of another length',
+    guest,
+    [
+      [
+        'if (mldsa87.length !== MLDSA87_PUBLIC_KEY_LENGTH) return undefined',
+        '',
+      ],
+    ],
+    'keys of other sets or lengths are no keys',
+  ],
+  [
+    'LMS: the checksum',
+    lms,
+    [['u16((sum << p.ls) & 0xffff)', 'u16(0)']],
+    'official vectors',
+    lmsTest,
+  ],
+  [
+    'LMS: left and right in the path',
+    lms,
+    [['node % 2 === 1', 'node % 2 === 0']],
+    'official vectors',
+    lmsTest,
+  ],
+  [
+    "LMS: the signature's LM-OTS type",
+    lms,
+    [['if (sig.readUInt32BE(4) !== p.otsType) return undefined', '']],
+    'never a throw',
+    lmsTest,
+  ],
+  [
+    'LMS: SHA-256/192 is the first 24 bytes',
+    lms,
+    [
+      [
+        'return h.digest().subarray(0, n)',
+        'return h.digest().subarray(32 - n)',
+      ],
+    ],
+    'official vectors',
+    lmsTest,
   ],
   [
     'version',
@@ -119,11 +177,23 @@ const mutations = [
     image,
     [
       [
-        'if (record.key !== keyFingerprint(trust.publicKey)) return undefined',
+        'if (record.key !== guestKeysId(trust.publicKeys)) return undefined',
         '',
       ],
     ],
-    'trusted only under the key',
+    'trusted only under the keys it verified with',
+  ],
+  [
+    'stamped keys',
+    image,
+    [['    (parsed.guest_keys.lms !== keys.lms ||', '    (false &&']],
+    'a damaged stamp fails closed',
+  ],
+  [
+    'an Ed25519 stamp',
+    image,
+    [['  if (parsed.guest_key !== undefined)\n', '  if (false)\n']],
+    'a damaged stamp fails closed',
   ],
   [
     'damaged stamp',
@@ -721,9 +791,25 @@ const mutations = [
   [
     'the previous manifest is verified',
     release,
-    [['  if (!verified)\n', '  if (false)\n']],
+    [
+      [
+        "  if (refused) throw new Error(`mirab-guest ${version}'s manifest: ${refused}`)",
+        "  if (false) throw new Error(`mirab-guest ${version}'s manifest: ${refused}`)",
+      ],
+    ],
     'names the same files',
     releaseTest,
+  ],
+  [
+    'a manifest of protocol 4 or later must verify to move latest',
+    release,
+    [
+      [
+        'if (protocol === undefined || protocol >= FIRST_PQ_GUEST_PROTOCOL)',
+        'if (protocol === undefined)',
+      ],
+    ],
+    'the first post-quantum publish',
   ],
   [
     'Bun and the tools are layers',

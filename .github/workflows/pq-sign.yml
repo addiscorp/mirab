@@ -1,0 +1,158 @@
+# pq-sign, the mirab-guest signer (tools/pq-sign), built for the signing
+# machine ([simien], darwin-arm64) and published as one immutable file:
+#   https://mirab-releases.addis.gg/pq-sign/v<version>/pq-sign-darwin-arm64
+# guest.yml's sign job runs only the bytes tools/pq-sign/release.json pins
+# by sha256, so a new pq-sign reaches the signer in two steps: this workflow
+# publishes it (on main), then a pull request pins its sha256. A version is
+# never rewritten: a second run for the same version must give the same
+# bytes, or it stops.
+#
+# Files go from the build job to the publish job through R2 staging
+# (scripts/r2.ts), never GitHub artifacts. Our hardware only (APS 11 as
+# amended): the build on host-macos-arm64, the upload on host-linux-x64.
+name: pq-sign (the signer's binary)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/pq-sign/**'
+      - '!tools/pq-sign/release.json'
+      - '.github/workflows/pq-sign.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pq-sign-release
+  cancel-in-progress: false
+
+env:
+  R2_BUCKET_RELEASES: mirab-releases
+  STAGING_R2_BUCKET: mirab-staging
+  STAGING: pq-sign-${{ github.run_id }}
+
+jobs:
+  build:
+    name: Build pq-sign (darwin-arm64)
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: host-macos-arm64
+    environment: release-staging # the mirab-staging key, for the staging step only
+    outputs:
+      version: ${{ steps.out.outputs.version }}
+      sha256: ${{ steps.out.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun, in a job that holds keys.
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
+      - name: Test and build
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/pq-sign-target
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --manifest-path tools/pq-sign/Cargo.toml
+          cargo build --locked --release --target aarch64-apple-darwin --manifest-path tools/pq-sign/Cargo.toml
+      # Self-contained: AWS-LC is linked in; it needs nothing but macOS.
+      - name: One file, linked only against the system
+        id: out
+        env:
+          BIN: ${{ runner.temp }}/pq-sign-target/aarch64-apple-darwin/release/pq-sign
+        run: |
+          set -euo pipefail
+          file "$BIN" | grep -q 'Mach-O 64-bit executable arm64'
+          libs="$(otool -L "$BIN" | tail -n +2 | awk '{print $1}')"
+          echo "$libs"
+          if echo "$libs" | grep -v '^/usr/lib/' | grep -q .; then
+            echo "::error::pq-sign links against something outside /usr/lib"
+            exit 1
+          fi
+          "$BIN" version
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' tools/pq-sign/Cargo.toml | head -1)"
+          [ "$(plutil -extract version raw -o - tools/pq-sign/release.json)" = "$version" ] || {
+            echo "::error::tools/pq-sign/release.json is for another version than Cargo.toml's $version"
+            exit 1
+          }
+          mkdir -p out
+          cp "$BIN" out/pq-sign-darwin-arm64
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(shasum -a 256 out/pq-sign-darwin-arm64 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Stage on R2
+        env:
+          STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
+          STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
+          STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
+        run: |
+          "$BUN" scripts/r2.ts stage out "${STAGING}/build/"
+
+  publish:
+    name: Publish pq-sign v${{ needs.build.outputs.version }}
+    needs: [build]
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: host-linux-x64
+    environment: release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
+      - name: Fetch the build from R2 staging
+        env:
+          STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
+          STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
+          STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
+          WANT: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          "$BUN" scripts/r2.ts fetch "${STAGING}/build/" out
+          [ "$(sha256sum out/pq-sign-darwin-arm64 | cut -d' ' -f1)" = "$WANT" ]
+      - name: Upload, never over another version's bytes
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          VERSION: ${{ needs.build.outputs.version }}
+          WANT: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          key="pq-sign/v${VERSION}/pq-sign-darwin-arm64"
+          url="https://mirab-releases.addis.gg/${key}"
+          if aws s3api head-object --bucket "${R2_BUCKET_RELEASES}" --key "$key" \
+            --endpoint-url="${R2_ENDPOINT}" > head.json 2> head.err; then
+            got="$(curl -fsSL "$url" | sha256sum | cut -d' ' -f1)"
+            if [ "$got" != "$WANT" ]; then
+              echo "::error::pq-sign v${VERSION} is published already with sha256 $got; this build is $WANT. Bump tools/pq-sign's version."
+              exit 1
+            fi
+            echo "pq-sign v${VERSION} is published already, the same bytes"
+          elif grep -qE '\(404\)|Not Found|NoSuchKey' head.err; then
+            aws s3 cp out/pq-sign-darwin-arm64 "s3://${R2_BUCKET_RELEASES}/${key}" --endpoint-url="${R2_ENDPOINT}" \
+              --content-type application/octet-stream --cache-control "public, max-age=31536000, immutable"
+          else
+            cat head.err >&2
+            exit 1
+          fi
+          [ "$(curl -fsSL "$url" | sha256sum | cut -d' ' -f1)" = "$WANT" ]
+          {
+            echo "### pq-sign v${VERSION}"
+            echo "- ${url}"
+            echo "- sha256 \`${WANT}\`"
+            echo "- next: pin it in tools/pq-sign/release.json (darwin-arm64.sha256) in a pull request"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove this run's staging
+        env:
+          STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
+          STAGING_AWS_ACCESS_KEY_ID: ${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
+          STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
+        run: |
+          "$BUN" scripts/r2.ts clean "${STAGING}/"

@@ -1,0 +1,239 @@
+{
+  "name": "mirab-guest",
+  "version": "v2026-12-02-1796274891",
+  "protocol": 3,
+  "min_mirab": "0.2.3",
+  "commit": "1c23659f3105ca3d1e85407c17e7131810cfff03",
+  "published_at": "2026-12-03T05:14:52.411Z",
+  "components": {
+    "sha256": "6693ce7de1b8f514127ca810bda044968b84fdea409f986e5596adb44f69cc08",
+    "size": 42799
+  },
+  "platforms": {
+    "linux-x64": {
+      "kernel": {
+        "file": "blobs/9f9bd75d6d068c39d1e67fda7e5a6892f725ad007a8915017627a82e62a7eef5/vmlinux.gz",
+        "sha256": "9f9bd75d6d068c39d1e67fda7e5a6892f725ad007a8915017627a82e62a7eef5",
+        "size": 4707886,
+        "unpacked": {
+          "sha256": "16496807438b026991380258014f5382becf1551818c795f14b609f6417fa8b4",
+          "size": 19989256
+        },
+        "inputs": "039c578203d418543082fd9cc5d7ddde42bb95d77e54f31b952adc8bff7251ac"
+      },
+      "rootfs": {
+        "file": "blobs/729d5d9cffc22a53cf72846793d98a6fe824f50382168b7f2c59c970b599c8d2/rootfs.ext4.gz",
+        "sha256": "729d5d9cffc22a53cf72846793d98a6fe824f50382168b7f2c59c970b599c8d2",
+        "size": 137959935,
+        "unpacked": {
+          "sha256": "21420aa151d637bb517cb6ba766750ba419e420c098602c5cab867e12b8be0f3",
+          "size": 3221225472
+        },
+        "inputs": "f901b69aba1e4cefca675525a785b509a710d200d8ec82ae18fbadadcaf5238c"
+      },
+      "layers": [
+        {
+          "file": "blobs/75f305a3fb3439fb74fc2a8db8dedf776f733fefb837908aaac15b57e0c594d5/bun.sqfs",
+          "sha256": "75f305a3fb3439fb74fc2a8db8dedf776f733fefb837908aaac15b57e0c594d5",
+          "size": 46301184,
+          "unpacked": {
+            "sha256": "75f305a3fb3439fb74fc2a8db8dedf776f733fefb837908aaac15b57e0c594d5",
+            "size": 46301184
+          },
+          "inputs": "aa7b2a490099c7fa8256759ddfc1588125ce6bb238a48898d55bf45381a35f33",
+          "name": "bun",
+          "version": "1.4.5",
+          "requires": []
+        },
+        {
+          "file": "blobs/04faa1c927320cfc916915ade3931d9946c17bade3048fa9397cc8d8ec5233c0/claude.sqfs",
+          "sha256": "04faa1c927320cfc916915ade3931d9946c17bade3048fa9397cc8d8ec5233c0",
+          "size": 163987456,
+          "unpacked": {
+            "sha256": "04faa1c927320cfc916915ade3931d9946c17bade3048fa9397cc8d8ec5233c0",
+            "size": 163987456
+          },
+          "inputs": "7ac594a69750021185e17540111e49a1e6db839de39acc8eb77ab21150e9eef8",
+          "name": "claude",
+          "version": "2.1.331",
+          "requires": []
+        },
+        {
+          "file": "blobs/ecb69fda082d9fd594f22f3c8303056ae9c6e3368c438e6c0a789e7c252889c9/codex.sqfs",
+          "sha256": "ecb69fda082d9fd594f22f3c8303056ae9c6e3368c438e6c0a789e7c252889c9",
+          "size": 141606912,
+          "unpacked": {
+            "sha256": "ecb69fda082d9fd594f22f3c8303056ae9c6e3368c438e6c0a789e7c252889c9",
+            "size": 141606912
+          },
+          "inputs": "22a77efcdfb1225dce85dbb65e3c73953c3b28616f72612d8985fb676a8f5216",
+          "name": "codex",
+          "version": "0.173.0",
+          "requires": [
+            "bun"
+          ]
+        }
+      ]
+    },
+    "darwin-x64": {
+      "kernel": {
+        "file": "blobs/67a773250067ac55b73c37048cc32fefd8a27f0d62b7a45e8c5de0dd345ac0df/bzImage.gz",
+        "sha256": "67a773250067ac55b73c37048cc32fefd8a27f0d62b7a45e8c5de0dd345ac0df",
+        "size": 3910807,
+        "unpacked": {
+          "sha256": "3128fde1ad820710919264d3b055a23c125b0bdce60699d492a500995f53f4d7",
+          "size": 3965952
+        },
+        "inputs": "039c578203d418543082fd9cc5d7ddde42bb95d77e54f31b952adc8bff7251ac"
+      },
+      "rootfs": {
+        "file": "blobs/729d5d9cffc22a53cf72846793d98a6fe824f50382168b7f2c59c970b599c8d2/rootfs.ext4.gz",
+        "sha256": "729d5d9cffc22a53cf72846793d98a6fe824f50382168b7f2c59c970b599c8d2",
+        "size": 137959935,
+        "unpacked": {
+          "sha256": "21420aa151d637bb517cb6ba766750ba419e420c098602c5cab867e12b8be0f3",
+          "size": 3221225472
+        },
+        "inputs": "f901b69aba1e4cefca675525a785b509a710d200d8ec82ae18fbadadcaf5238c"
+      },
+      "layers": [
+        {
+          "file": "blobs/75f305a3fb3439fb74fc2a8db8dedf776f733fefb837908aaac15b57e0c594d5/bun.sqfs",
+          "sha256": "75f305a3fb3439fb74fc2a8db8dedf776f733fefb837908aaac15b57e0c594d5",
+          "size": 46301184,
+          "unpacked": {
+            "sha256": "75f305a3fb3439fb74fc2a8db8dedf776f733fefb837908aaac15b57e0c594d5",
+            "size": 46301184
+          },
+          "inputs": "aa7b2a490099c7fa8256759ddfc1588125ce6bb238a48898d55bf45381a35f33",
+          "name": "bun",
+          "version": "1.4.5",
+          "requires": []
+        },
+        {
+          "file": "blobs/04faa1c927320cfc916915ade3931d9946c17bade3048fa9397cc8d8ec5233c0/claude.sqfs",
+          "sha256": "04faa1c927320cfc916915ade3931d9946c17bade3048fa9397cc8d8ec5233c0",
+          "size": 163987456,
+          "unpacked": {
+            "sha256": "04faa1c927320cfc916915ade3931d9946c17bade3048fa9397cc8d8ec5233c0",
+            "size": 163987456
+          },
+          "inputs": "7ac594a69750021185e17540111e49a1e6db839de39acc8eb77ab21150e9eef8",
+          "name": "claude",
+          "version": "2.1.331",
+          "requires": []
+        },
+        {
+          "file": "blobs/ecb69fda082d9fd594f22f3c8303056ae9c6e3368c438e6c0a789e7c252889c9/codex.sqfs",
+          "sha256": "ecb69fda082d9fd594f22f3c8303056ae9c6e3368c438e6c0a789e7c252889c9",
+          "size": 141606912,
+          "unpacked": {
+            "sha256": "ecb69fda082d9fd594f22f3c8303056ae9c6e3368c438e6c0a789e7c252889c9",
+            "size": 141606912
+          },
+          "inputs": "22a77efcdfb1225dce85dbb65e3c73953c3b28616f72612d8985fb676a8f5216",
+          "name": "codex",
+          "version": "0.173.0",
+          "requires": [
+            "bun"
+          ]
+        }
+      ],
+      "vz": {
+        "file": "blobs/11f2d2209a6210dadb04974085516dd9e562eeaee2b22f9f84fcc42d0d781f1d/mirab-vz.gz",
+        "sha256": "11f2d2209a6210dadb04974085516dd9e562eeaee2b22f9f84fcc42d0d781f1d",
+        "size": 54406,
+        "unpacked": {
+          "sha256": "474986e92fdc86122da8bc178108bc776b88267a65cb357e7098263cc81fa0cd",
+          "size": 162736
+        },
+        "inputs": "1a41d6f9914dff70879d67ecc5525428af27d34717244daafe9eded3b60ff726"
+      }
+    },
+    "darwin-arm64": {
+      "kernel": {
+        "file": "blobs/c8082411471c05f2b2c9bac4210e7bea8621bd20db9c02758ba258013f7aff43/Image.gz",
+        "sha256": "c8082411471c05f2b2c9bac4210e7bea8621bd20db9c02758ba258013f7aff43",
+        "size": 3227410,
+        "unpacked": {
+          "sha256": "06c41f886094df732bf282bbfec29f69724c8f94b68186da0d655250643762f7",
+          "size": 7542792
+        },
+        "inputs": "8b6922f95dfe78b008116a7aafd867dfdb13ac097a70acaf1215628105609d00"
+      },
+      "rootfs": {
+        "file": "blobs/d37353d89b80d91230485af7fcdb61d0a5637dfc961a1228cdc4e1837cbf2a4b/rootfs.ext4.gz",
+        "sha256": "d37353d89b80d91230485af7fcdb61d0a5637dfc961a1228cdc4e1837cbf2a4b",
+        "size": 135249850,
+        "unpacked": {
+          "sha256": "019d92a77bf3f2520e8bf1009ab938cb10ea00a50ace0d521e26486b6261d72c",
+          "size": 3221225472
+        },
+        "inputs": "4a627c1a6b6a9810b37783464e5feaaed4ecd5e8f6df7e8590d6c416e7ed3059"
+      },
+      "layers": [
+        {
+          "file": "blobs/ba68808382fded478b419d2bb8436ee8b056069537a79a1d1da66060a744c580/bun.sqfs",
+          "sha256": "ba68808382fded478b419d2bb8436ee8b056069537a79a1d1da66060a744c580",
+          "size": 45408256,
+          "unpacked": {
+            "sha256": "ba68808382fded478b419d2bb8436ee8b056069537a79a1d1da66060a744c580",
+            "size": 45408256
+          },
+          "inputs": "dc36742c22dcd819bdf22cf15a0cd3ff73a3554a2f01060225bfc1e7efd37cfb",
+          "name": "bun",
+          "version": "1.4.5",
+          "requires": []
+        },
+        {
+          "file": "blobs/fe0d57dcd4147feeccf5068d687b61cf23e3465605ef2d9c9fd06548359c421b/claude.sqfs",
+          "sha256": "fe0d57dcd4147feeccf5068d687b61cf23e3465605ef2d9c9fd06548359c421b",
+          "size": 162340864,
+          "unpacked": {
+            "sha256": "fe0d57dcd4147feeccf5068d687b61cf23e3465605ef2d9c9fd06548359c421b",
+            "size": 162340864
+          },
+          "inputs": "0a6597d8ea77ad14d24820af01ceea70913eaaf4ddfd745bb8aa2c368a5107ea",
+          "name": "claude",
+          "version": "2.1.331",
+          "requires": []
+        },
+        {
+          "file": "blobs/ff6e8712389fae4673f29dbdaf19943bca37967cf3d28065040a7ddf54c28801/codex.sqfs",
+          "sha256": "ff6e8712389fae4673f29dbdaf19943bca37967cf3d28065040a7ddf54c28801",
+          "size": 143265792,
+          "unpacked": {
+            "sha256": "ff6e8712389fae4673f29dbdaf19943bca37967cf3d28065040a7ddf54c28801",
+            "size": 143265792
+          },
+          "inputs": "a60a7877c145fbe2c4f8693922b0329a044643d09d036df59a0e9c5e0acb0668",
+          "name": "codex",
+          "version": "0.173.0",
+          "requires": [
+            "bun"
+          ]
+        }
+      ],
+      "vz": {
+        "file": "blobs/a415f66b1d190d74e7a478213fc3580dac3bbd792276e6f0df9ee4f3beba788c/mirab-vz.gz",
+        "sha256": "a415f66b1d190d74e7a478213fc3580dac3bbd792276e6f0df9ee4f3beba788c",
+        "size": 64789,
+        "unpacked": {
+          "sha256": "0b615c3bdfda77295979a7e358cd9922ef07d1638ae2874b76df3ad7527bb8e2",
+          "size": 210912
+        },
+        "inputs": "b1e89459dbc77ee00124d99c91d22ec2bdb23772dceb56f8b4466b445d716db1"
+      },
+      "agent": {
+        "file": "blobs/2c23667e1e53885b8640621f37c4f6c6caa51f8f51ea59cb6b133f0ac1963375/mirab-guest-agent.gz",
+        "sha256": "2c23667e1e53885b8640621f37c4f6c6caa51f8f51ea59cb6b133f0ac1963375",
+        "size": 243452,
+        "unpacked": {
+          "sha256": "cedd99ac19d2c69c096f34ed268833abf095320d3a0e84d4410683034035226b",
+          "size": 488576
+        },
+        "inputs": "0ee78fc8bfb4a588cfa160a20f830dacff0f07f42d28870dc3e1e00c39a82200"
+      }
+    }
+  }
+}

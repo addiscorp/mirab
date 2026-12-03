@@ -17,7 +17,7 @@ import {
   POINTER,
   setLatest,
   publishGuest,
-  throwawayKey,
+  throwawayKeys,
   versionAt,
 } from '../../scripts/fixtures/guest-bucket'
 import { prepareVm } from '../isolation'
@@ -138,7 +138,7 @@ const base = `http://127.0.0.1:${server.port}`
 const offline = 'http://127.0.0.1:9' // discard port: connection refused
 
 /** The stand-in bucket's key and its one mirab-guest version. */
-const key = throwawayKey()
+const key = throwawayKeys()
 const VERSION = versionAt(1_796_225_574)
 
 /** Where the bucket serves the rootfs: under its sha256 (set by publish). */
@@ -172,7 +172,7 @@ async function publish(dir: string, corrupt = false) {
 /** A machine whose backend is ready, fetching from `from`. */
 const machine = (from: string, ready = true): ControlOptions['vm'] => ({
   base: from,
-  publicKey: key.publicPem,
+  publicKeys: key.publicKeys,
   platform,
   backendReady: () => ready,
   available: () => true,
@@ -427,7 +427,7 @@ describe('mirab control', () => {
       const task = prepareVm(config, {
         want: true,
         base,
-        publicKey: key.publicPem,
+        publicKeys: key.publicKeys,
         platform,
         backendReady: () => true,
       })
@@ -461,7 +461,7 @@ describe('mirab control', () => {
         configDir: other,
         base,
         platform,
-        publicKey: key.publicPem,
+        publicKeys: key.publicKeys,
       })
       const config = join(root, 'config')
       const paths = vmImagePaths(config)
@@ -473,7 +473,7 @@ describe('mirab control', () => {
         configDir: config,
         base,
         platform,
-        publicKey: key.publicPem,
+        publicKeys: key.publicKeys,
       })
       waiting.finally(() => (settled = true)).catch(() => {})
       await new Promise((r) => setTimeout(r, 300))

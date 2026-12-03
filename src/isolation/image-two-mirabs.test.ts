@@ -4,9 +4,11 @@
 // (image.json, guest.json) and its own files, so both keep starting VMs and
 // preparing. The old side is that mirab's own code, verbatim
 // (scripts/fixtures/protocol-2), against a stand-in bucket holding what
-// guest.yml published for each protocol.
+// guest.yml published for each protocol: protocol-2 images signed with an
+// Ed25519 key, as they were (the old mirab checks that, and only that), and
+// this mirab's signed with LMS and ML-DSA-87.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -15,7 +17,7 @@ import {
   latestJson,
   publishGuest,
   setLatest,
-  throwawayKey,
+  throwawayKeys,
   versionAt,
 } from '../../scripts/fixtures/guest-bucket'
 import {
@@ -24,7 +26,7 @@ import {
   releaseImageInstalled as oldReleaseInstalled,
   vmImagePaths as oldPaths,
 } from '../../scripts/fixtures/protocol-2/image'
-import { signGuestManifest } from '../../scripts/vm-release'
+import { GUEST_PROTOCOL } from './session'
 import {
   ensureVmImage,
   installedGuestVersion,
@@ -34,7 +36,13 @@ import {
 import { hostConfigSchema } from './index'
 
 const platform = 'linux-x64' as const
-const key = throwawayKey()
+const key = throwawayKeys()
+/** The old mirab's key: Ed25519, as protocol-2 images were signed. */
+const oldKey = generateKeyPairSync('ed25519')
+const oldPem = oldKey.publicKey.export({
+  type: 'spki',
+  format: 'pem',
+}) as string
 /** Protocol-2 images (one rootfs), then protocol-3 ones, in time. */
 const P1 = versionAt(1_796_200_000),
   V1 = versionAt(1_796_286_400),
@@ -92,7 +100,9 @@ function publishOld(version: string, tag: string) {
   bucket.set(`${version}/manifest.json`, manifest)
   bucket.set(
     `${version}/manifest.json.sig`,
-    Buffer.from(signGuestManifest(manifest, key.privatePem)),
+    Buffer.from(
+      sign(null, manifest, oldKey.privateKey).toString('base64') + '\n',
+    ),
   )
   bucket.set('protocol-2/latest.json', latestJson(version))
   return files
@@ -116,7 +126,7 @@ async function publishNew(version: string, tag: string) {
   })
   for (const [k, v] of files) bucket.set(k, v)
   // guest.yml moves this protocol's pointer and latest.json; never protocol 2's.
-  setLatest(bucket, version, 3)
+  setLatest(bucket, version, GUEST_PROTOCOL)
 }
 
 const configDir = async () => {
@@ -127,7 +137,8 @@ const opts = (configDir: string, more: object = {}) => ({
   configDir,
   base,
   platform,
-  publicKey: key.publicPem,
+  publicKey: oldPem,
+  publicKeys: key.publicKeys,
   bundledVz: null,
   stampDamaged: null,
   ...more,
@@ -151,9 +162,10 @@ describe('a protocol-2 mirab and this one share a config dir', () => {
     expect(await oldEnsure(opts(dir))).toBe('downloaded')
     const oldRecord = await readFile(oldPaths(dir).record)
 
-    // This mirab, on the same dir: it boots that image as it is, then
-    // `prepare` installs the layered one, beside it.
-    expect(releaseImageInstalled(dir, platform, opts(dir))).toBe(true)
+    // This mirab, on the same dir: it doesn't take that image (signed with
+    // the Ed25519 key, before the post-quantum keys), so `prepare` installs
+    // the layered one, beside it.
+    expect(releaseImageInstalled(dir, platform, opts(dir))).toBe(false)
     await publishNew(V1, 'one')
     expect(await ensureVmImage(opts(dir, { update: true }))).toBe('downloaded')
     expect(installedGuestVersion(dir)).toBe(V1)

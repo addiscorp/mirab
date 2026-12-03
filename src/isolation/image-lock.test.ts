@@ -11,7 +11,7 @@ import {
   POINTER,
   setLatest,
   publishGuest,
-  throwawayKey,
+  throwawayKeys,
   versionAt,
 } from '../../scripts/fixtures/guest-bucket'
 import {
@@ -29,7 +29,7 @@ const contents = Object.fromEntries(
     Buffer.from(`${role} bytes for the lock test `.repeat(20_000)),
   ]),
 ) as Record<string, Buffer>
-const key = throwawayKey()
+const key = throwawayKeys()
 const version = versionAt(1_796_225_574)
 /** Where the bucket serves the rootfs: under its sha256 (set by publish). */
 let rootfsPath = ''
@@ -92,11 +92,11 @@ async function publish(dir: string) {
 const image = resolve(import.meta.dir, 'image.ts')
 /** Each child waits for the same instant, then asks for the image. */
 const child = `
-const [configDir, base, at, publicKey] = process.argv.slice(-4)
+const [configDir, base, at, keys] = process.argv.slice(-4)
 const { ensureVmImage } = await import(${JSON.stringify(image)})
 await Bun.sleep(Math.max(0, Number(at) - Date.now()))
 try {
-  console.log(JSON.stringify({ ok: await ensureVmImage({ configDir, base, platform: 'linux-x64', publicKey, bundledVz: null, stampDamaged: null }) }))
+  console.log(JSON.stringify({ ok: await ensureVmImage({ configDir, base, platform: 'linux-x64', publicKeys: JSON.parse(keys), bundledVz: null, stampDamaged: null }) }))
 } catch (e) {
   console.log(JSON.stringify({ error: e.message }))
 }
@@ -113,7 +113,7 @@ async function together(configDir: string, n: number) {
         configDir,
         base,
         String(at),
-        key.publicPem,
+        JSON.stringify(key.publicKeys),
       ],
       {
         stdout: 'pipe',
@@ -196,7 +196,7 @@ describe('the stall timeout', () => {
           base,
           platform,
           idleMs: 300,
-          publicKey: key.publicPem,
+          publicKeys: key.publicKeys,
         }),
       ).rejects.toThrow(/stalled: no bytes for 300 ms/)
       expect(Date.now() - started).toBeLessThan(5_000)
@@ -224,7 +224,7 @@ describe('the stall timeout', () => {
           base,
           platform,
           idleMs: 300,
-          publicKey: key.publicPem,
+          publicKeys: key.publicKeys,
         }),
       ).toBe('downloaded')
       expect(Date.now() - started).toBeGreaterThan(

@@ -27,6 +27,42 @@ opens the next section.
 
 ### Breaking
 
+- **mirab-guest is signed post-quantum only: LMS (SHA-256/192) and
+  ML-DSA-87, both required; guest protocol 4** (addiscorp/aps#29, Sami 3 Dec,
+  following CNSA 2.0). Each manifest now has `manifest.json.sig.lms` (NIST
+  SP 800-208, `LMS_SHA256_M24_H20` / `LMOTS_SHA256_N24_W4`) and
+  `manifest.json.sig.mldsa87` (FIPS 204) beside it, and mirab verifies both,
+  before reading any field, against the keys in its source
+  (`src/isolation/guest-keys.ts`); there is no Ed25519 and no fallback. Who
+  it affects, and what to do:
+  - **Every installed image is fetched again, once.** Images installed under
+    the Ed25519 key (any protocol-2 or protocol-3 image) are not used: the
+    next `prepare`, or the first VM start with none installed, downloads the
+    newest protocol-4 image. Nothing to do but let it download; offline,
+    `--vm` reports `image_missing` until it has.
+  - **Older mirabs are untouched.** Protocol-4 images have their own pointer,
+    `mirab-guest/protocol-4/latest.json`; `protocol-2/latest.json` and
+    `protocol-3/latest.json` stay on their last images.
+  - **Library options renamed:** `publicKey` (a PEM string) is now
+    `publicKeys` (`{ lms, mldsa87 }`, each the base64 of the raw key) on
+    `ensureVmImage`, `prepareVm`, `guestImageInfo` and `installGuest`:
+    ```diff
+    -ensureVmImage({ configDir, publicKey: pem })
+    +ensureVmImage({ configDir, publicKeys: { lms, mldsa87 } })
+    ```
+    `GUEST_PUBLIC_KEY`, `keyFingerprint`, `verifyGuestSignature` and
+    `parseSignature` are gone; use `GUEST_PUBLIC_KEYS`,
+    `guestKeyFingerprints`/`guestKeysId` and `verifyGuestSignatures`.
+  - **`lib/release.json`** stamps `guest_keys` (`{ "lms", "mldsa87" }`, the
+    sha256 of each raw public key) instead of `guest_key`. A stamp that still
+    names `guest_key` is damaged and refuses every image.
+  - **Code that pins the key** (an app embedding mirab, Ava) pins both
+    `guest_keys` fingerprints where it pinned `guest_key`; code that fetches
+    a manifest's signature itself fetches both files.
+  The keys are made and kept only on our signing machine (`tools/pq-sign`,
+  docs/VM.md "Signing mirab-guest"), never uploaded: no
+  `MIRAB_GUEST_SIGNING_KEY` secret any more.
+
 - **mirab-guest is a base plus one layer per tool; guest protocol 3**
   (APS 29 §1-2). The image's one rootfs became a base (`rootfs.ext4`:
   Ubuntu, Node, the guest agent, init; no agent CLI and no Bun) and one

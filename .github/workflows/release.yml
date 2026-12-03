@@ -4,8 +4,9 @@
 #
 # The guest image is not built here: it is mirab-guest, a rolling release of
 # its own (guest.yml; src/isolation/guest-image.ts). A mirab archive carries
-# the mirab-guest public key in its source (stamped as lib/release.json
-# `guest_key`) and fetches and verifies the latest image itself.
+# the mirab-guest public keys in its source (LMS and ML-DSA-87,
+# src/isolation/guest-keys.ts; stamped as lib/release.json `guest_keys`) and
+# fetches the latest image itself, verifying both signatures.
 #
 # R2 layout (mirab-releases, served at https://mirab-releases.addis.gg); directories
 # are the release's full version with no "v":
@@ -168,8 +169,8 @@ jobs:
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
         run: |
           "$BUN" scripts/r2.ts fetch "${STAGING}/vz-${{ matrix.platform }}/" vz
-      # guest_floor: the mirab-guest latest for this guest protocol now, its
-      # signature checked with the key in this source; this mirab takes no
+      # guest_floor: the mirab-guest latest for this guest protocol now, both
+      # its signatures checked with the keys in this source; this mirab takes no
       # older image from a pointer. Nothing published yet: no floor.
       - name: Package, with the verified mirab-guest floor
         run: |
