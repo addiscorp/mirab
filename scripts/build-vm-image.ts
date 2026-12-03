@@ -3,8 +3,11 @@
 //   bun run vm:image [--config-dir <dir>]
 // Needs Docker with BuildKit (rootfs) and network access (pinned downloads).
 // The kernel is mirab's own (guest-agent/kernel-x86_64.config, the same
-// compile vz boots on Intel Macs); the rootfs is guest-agent/rootfs.Dockerfile.
-// Both come from scripts/build-vm-guest.sh, with the guest agent built from
+// compile vz boots on Intel Macs); the base rootfs is
+// guest-agent/rootfs.Dockerfile, and each tool (bun, claude, codex) is a
+// layer of its own from guest-agent/layers.Dockerfile, installed as
+// <config dir>/vm/layers/<name>.sqfs and attached to every VM read-only.
+// All come from scripts/build-vm-guest.sh, with the guest agent built from
 // this checkout, so it always speaks this checkout's protocol.
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
@@ -22,7 +25,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { vmImagePaths } from '../src/isolation'
 import { GUEST_PROTOCOL } from '../src/isolation/session'
-import { kernelSpec, loadGuestComponents } from './guest-components'
+import { kernelSpec, layerSpecs, loadGuestComponents } from './guest-components'
 import { buildGuest, enableVm } from './vm-release'
 
 const ROOT = resolve(import.meta.dir, '..')
@@ -72,8 +75,17 @@ try {
   await mkdir(kernelCache, { recursive: true, mode: 0o700 })
   for (const f of KERNEL_FILES)
     await copyFile(join(work, f), join(kernelCache, f))
-  await rename(join(work, 'vmlinux'), paths.kernel)
-  await rename(join(work, 'rootfs.ext4'), paths.rootfs)
+  const vm = join(configDir, 'vm')
+  await rename(join(work, 'vmlinux'), join(vm, 'vmlinux'))
+  await rename(join(work, 'rootfs.ext4'), join(vm, 'rootfs.ext4'))
+  // Each layer under its own name; a VM attaches the ones the record lists.
+  await mkdir(join(vm, 'layers'), { recursive: true, mode: 0o700 })
+  const layers = []
+  for (const l of layerSpecs(loadGuestComponents())) {
+    const path = join(vm, 'layers', `${l.name}.sqfs`)
+    await rename(join(work, 'layers', `${l.name}.sqfs`), path)
+    layers.push({ name: l.name, path, sha256: sha256(await readFile(path)) })
+  }
 
   const commit = spawnSync('git', ['rev-parse', 'HEAD'], {
     cwd: ROOT,
@@ -86,13 +98,14 @@ try {
     )?.[1],
     commit,
     kernel: {
-      path: paths.kernel,
-      sha256: sha256(await readFile(paths.kernel)),
+      path: join(vm, 'vmlinux'),
+      sha256: sha256(await readFile(join(vm, 'vmlinux'))),
     },
     rootfs: {
-      path: paths.rootfs,
-      sha256: sha256(await readFile(paths.rootfs)),
+      path: join(vm, 'rootfs.ext4'),
+      sha256: sha256(await readFile(join(vm, 'rootfs.ext4'))),
     },
+    layers,
     built: new Date().toISOString(),
   }
   // Written whole, then renamed: a cut record reads as no image at all.
@@ -106,10 +119,13 @@ try {
     console.error(`vm:image: enabled vm in ${isolation}`)
   else {
     const current = JSON.parse(await readFile(isolation, 'utf8'))
-    for (const key of ['kernel', 'rootfs'] as const)
-      if (current.vm[key] && resolve(current.vm[key]) !== paths[key])
+    for (const [key, file] of [
+      ['kernel', 'vmlinux'],
+      ['rootfs', 'rootfs.ext4'],
+    ] as const)
+      if (current.vm[key] && resolve(current.vm[key]) !== join(vm, file))
         console.error(
-          `vm:image: note: ${isolation} sets vm.${key} to ${current.vm[key]}; remove it to use ${paths[key]}`,
+          `vm:image: note: ${isolation} sets vm.${key} to ${current.vm[key]}; remove it to use ${join(vm, file)}`,
         )
   }
   console.log(JSON.stringify(manifest, null, 2))

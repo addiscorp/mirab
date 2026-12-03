@@ -185,7 +185,10 @@ export async function startVmChild(opts: {
     opened?: (host: string) => Promise<Upstream>
   }
 }): Promise<VmChild> {
-  const vm = await requireVm(opts.configDir, opts.log)
+  // The agent CLI's own layer (and the layers it needs).
+  const vm = await requireVm(opts.configDir, opts.log, undefined, undefined, [
+    basename(opts.binary),
+  ])
   const kb = Number(
     execFileSync('du', ['-sk', opts.cwd], { encoding: 'utf8' }).split(/\s+/)[0],
   )

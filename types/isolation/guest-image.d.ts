@@ -33,6 +33,10 @@ export declare const guestLatestSchema: z.ZodObject<{
     name: z.ZodLiteral<"mirab-guest">;
     version: z.ZodString;
 }, z.core.$strip>;
+/** What a download's progress and a manifest call a platform's own files;
+ *  a layer can't take one of these names. */
+export declare const GUEST_ROLES: readonly ['kernel', 'rootfs', 'vz', 'agent'];
+export type GuestRole = (typeof GUEST_ROLES)[number];
 declare const entry: z.ZodObject<{
     file: z.ZodString;
     sha256: z.ZodString;
@@ -41,8 +45,32 @@ declare const entry: z.ZodObject<{
         sha256: z.ZodString;
         size: z.ZodNumber;
     }, z.core.$strip>;
+    inputs: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export type GuestFileEntry = z.infer<typeof entry>;
+/** One tool layer: a read-only image mounted at /opt/tools/<name>. */
+declare const layer: z.ZodObject<{
+    file: z.ZodString;
+    sha256: z.ZodString;
+    size: z.ZodNumber;
+    unpacked: z.ZodObject<{
+        sha256: z.ZodString;
+        size: z.ZodNumber;
+    }, z.core.$strip>;
+    inputs: z.ZodOptional<z.ZodString>;
+    name: z.ZodString;
+    version: z.ZodString;
+    requires: z.ZodArray<z.ZodString>;
+}, z.core.$strip>;
+export type GuestLayerEntry = z.infer<typeof layer>;
+/** What any mirab-guest manifest says about itself, whatever its protocol:
+ *  read first, so an image this mirab can't run is refused for that reason. */
+export declare const guestManifestHeaderSchema: z.ZodObject<{
+    name: z.ZodLiteral<"mirab-guest">;
+    version: z.ZodString;
+    protocol: z.ZodNumber;
+    min_mirab: z.ZodString;
+}, z.core.$strip>;
 /** mirab-guest/<version>/manifest.json. */
 export declare const guestManifestSchema: z.ZodObject<{
     name: z.ZodLiteral<"mirab-guest">;
@@ -65,6 +93,7 @@ export declare const guestManifestSchema: z.ZodObject<{
                     sha256: z.ZodString;
                     size: z.ZodNumber;
                 }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
             }, z.core.$strip>;
             rootfs: z.ZodObject<{
                 file: z.ZodString;
@@ -74,7 +103,21 @@ export declare const guestManifestSchema: z.ZodObject<{
                     sha256: z.ZodString;
                     size: z.ZodNumber;
                 }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
             }, z.core.$strip>;
+            layers: z.ZodArray<z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
+                name: z.ZodString;
+                version: z.ZodString;
+                requires: z.ZodArray<z.ZodString>;
+            }, z.core.$strip>>;
         }, z.core.$strip>>;
         'darwin-x64': z.ZodOptional<z.ZodObject<{
             kernel: z.ZodObject<{
@@ -85,6 +128,7 @@ export declare const guestManifestSchema: z.ZodObject<{
                     sha256: z.ZodString;
                     size: z.ZodNumber;
                 }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
             }, z.core.$strip>;
             rootfs: z.ZodObject<{
                 file: z.ZodString;
@@ -94,7 +138,21 @@ export declare const guestManifestSchema: z.ZodObject<{
                     sha256: z.ZodString;
                     size: z.ZodNumber;
                 }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
             }, z.core.$strip>;
+            layers: z.ZodArray<z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
+                name: z.ZodString;
+                version: z.ZodString;
+                requires: z.ZodArray<z.ZodString>;
+            }, z.core.$strip>>;
             vz: z.ZodObject<{
                 file: z.ZodString;
                 sha256: z.ZodString;
@@ -103,6 +161,7 @@ export declare const guestManifestSchema: z.ZodObject<{
                     sha256: z.ZodString;
                     size: z.ZodNumber;
                 }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
             }, z.core.$strip>;
         }, z.core.$strip>>;
         'darwin-arm64': z.ZodOptional<z.ZodObject<{
@@ -114,6 +173,7 @@ export declare const guestManifestSchema: z.ZodObject<{
                     sha256: z.ZodString;
                     size: z.ZodNumber;
                 }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
             }, z.core.$strip>;
             rootfs: z.ZodObject<{
                 file: z.ZodString;
@@ -123,7 +183,21 @@ export declare const guestManifestSchema: z.ZodObject<{
                     sha256: z.ZodString;
                     size: z.ZodNumber;
                 }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
             }, z.core.$strip>;
+            layers: z.ZodArray<z.ZodObject<{
+                file: z.ZodString;
+                sha256: z.ZodString;
+                size: z.ZodNumber;
+                unpacked: z.ZodObject<{
+                    sha256: z.ZodString;
+                    size: z.ZodNumber;
+                }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
+                name: z.ZodString;
+                version: z.ZodString;
+                requires: z.ZodArray<z.ZodString>;
+            }, z.core.$strip>>;
             vz: z.ZodObject<{
                 file: z.ZodString;
                 sha256: z.ZodString;
@@ -132,6 +206,7 @@ export declare const guestManifestSchema: z.ZodObject<{
                     sha256: z.ZodString;
                     size: z.ZodNumber;
                 }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
             }, z.core.$strip>;
             agent: z.ZodOptional<z.ZodObject<{
                 file: z.ZodString;
@@ -141,11 +216,19 @@ export declare const guestManifestSchema: z.ZodObject<{
                     sha256: z.ZodString;
                     size: z.ZodNumber;
                 }, z.core.$strip>;
+                inputs: z.ZodOptional<z.ZodString>;
             }, z.core.$strip>>;
         }, z.core.$strip>>;
     }, z.core.$strip>;
 }, z.core.$strip>;
 export type GuestManifest = z.infer<typeof guestManifestSchema>;
+/** `names` and every layer they need, in the manifest's order. A name that
+ *  is no layer of this image is left out: it isn't a layer's to supply (a
+ *  task's `program` may be anything on the base's PATH, `sh` or `git`). */
+export declare function layerClosure<L extends {
+    name: string;
+    requires: string[];
+}>(layers: readonly L[], names: readonly string[]): L[];
 /** The manifest's bytes, as the release writes them (and signs them). */
 export declare const guestManifestJson: (m: GuestManifest) => string;
 /** Why this mirab can't run an image that speaks `protocol` and needs

@@ -18,7 +18,7 @@ import {
 } from 'node:fs/promises'
 import { availableParallelism, hostname, totalmem } from 'node:os'
 import { join } from 'node:path'
-import { startVm, vmBackend, type VmConfig } from '../isolation'
+import { refreshVm, startVm, vmBackend, type VmConfig } from '../isolation'
 import { networkState } from '../isolation/network'
 import type { Isolation } from '../isolation/session'
 import { vzNetworkState } from '../isolation/vz'
@@ -431,7 +431,10 @@ async function serveOne(def: RunnerDefinition, ctx: ServeContext) {
       phase('booting')
       iso = await deps.startVm(
         {
-          ...o.vm,
+          // The kernel and tool layers of the guest image as installed now:
+          // serve outlives image updates, and the files it named at its
+          // start are removed two installs later.
+          ...refreshVm(o.configDir, o.vm),
           rootfs: image.rootfs,
           // A macOS image boots macOS; any other boots the host's Linux guest.
           macos: image.macos,

@@ -6,17 +6,22 @@ import { generateKeyPairSync } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { gzipSync } from 'node:zlib'
 import {
   guestManifestJson,
   guestManifestSchema,
   guestVersion,
   protocolLatestPath,
+  type GuestLayerEntry,
   type GuestManifest,
 } from '../../src/isolation/guest-image'
 import { GUEST_PROTOCOL } from '../../src/isolation/session'
 import { VM_PLATFORMS, type VmPlatform } from '../../src/isolation/image'
-import { signGuestManifest, writeVmManifest } from '../vm-release'
+import {
+  signGuestManifest,
+  stageBlob,
+  writeVmManifest,
+  type PlatformEntries,
+} from '../vm-release'
 
 export interface GuestKey {
   privatePem: string
@@ -53,11 +58,23 @@ export function setLatest(
   bucket.set(protocolLatestPath(protocol), latestJson(version))
 }
 
+/** A tool layer for a stand-in version: its bytes are published as they are
+ *  (`<name>.sqfs`), as a real layer's squashfs image is. */
+export interface FixtureLayer {
+  name: string
+  bytes: Buffer
+  version?: string
+  requires?: string[]
+  /** The input key the build would have given it. */
+  inputs?: string
+}
+
 /**
  * Lay mirab-guest `version` out in `<dir>` and return its files by bucket
- * path (`<version>/manifest.json`, `<version>/<platform>/<name>.gz`, …).
- * `contents` gives each platform's role bytes (gzipped here); `edit`
- * changes the manifest before it is signed; `tamper` changes anything after.
+ * path (`<version>/manifest.json`, `blobs/<sha256>/<name>`, …), as guest.yml
+ * uploads them. `contents` gives each platform's role bytes (gzipped here)
+ * and `layers` its tool layers; `edit` changes the manifest before it is
+ * signed; `tamper` changes anything after.
  */
 export async function publishGuest(
   dir: string,
@@ -65,18 +82,39 @@ export async function publishGuest(
     version: string
     key: GuestKey
     contents: Partial<Record<VmPlatform, Record<string, Buffer>>>
+    layers?: Partial<Record<VmPlatform, FixtureLayer[]>>
     edit?: (m: GuestManifest) => void
     tamper?: (dir: string) => Promise<void>
   },
 ): Promise<Map<string, Buffer>> {
+  const platforms: Partial<Record<VmPlatform, PlatformEntries>> = {}
+  const raw = join(dir, '.raw')
+  await mkdir(raw, { recursive: true })
+  const blob = async (bytes: Buffer, name: string, inputs?: string) => {
+    await writeFile(join(raw, name), bytes)
+    return stageBlob(dir, join(raw, name), name, inputs)
+  }
   for (const [platform, roles] of Object.entries(o.contents)) {
-    await mkdir(join(dir, platform), { recursive: true })
     const names = VM_PLATFORMS[platform as VmPlatform] as Record<string, string>
+    const entries: Record<string, unknown> = {}
     for (const [role, bytes] of Object.entries(roles))
-      await writeFile(join(dir, platform, `${names[role]}.gz`), gzipSync(bytes))
+      entries[role] = await blob(bytes, `${names[role]}.gz`)
+    const layers: GuestLayerEntry[] = []
+    for (const l of o.layers?.[platform as VmPlatform] ?? [])
+      layers.push({
+        ...(await blob(l.bytes, `${l.name}.sqfs`, l.inputs)),
+        name: l.name,
+        version: l.version ?? '1.0.0',
+        requires: l.requires ?? [],
+      })
+    platforms[platform as VmPlatform] = { ...entries, layers }
   }
   const manifestPath = join(dir, 'manifest.json')
-  await writeVmManifest(dir, { version: o.version, commit: 'abc123' })
+  await writeVmManifest(dir, {
+    version: o.version,
+    platforms,
+    commit: 'abc123',
+  })
   if (o.edit) {
     const m = JSON.parse(await readFile(manifestPath, 'utf8'))
     o.edit(m)
@@ -91,13 +129,12 @@ export async function publishGuest(
   for (const name of ['manifest.json', 'manifest.json.sig'])
     if (existsSync(join(dir, name)))
       files.set(`${o.version}/${name}`, await readFile(join(dir, name)))
-  for (const platform of Object.keys(VM_PLATFORMS))
-    if (existsSync(join(dir, platform)))
-      for (const name of await readdir(join(dir, platform)))
-        files.set(
-          `${o.version}/${platform}/${name}`,
-          await readFile(join(dir, platform, name)),
-        )
+  for (const sha of await readdir(join(dir, 'blobs')))
+    for (const name of await readdir(join(dir, 'blobs', sha)))
+      files.set(
+        `blobs/${sha}/${name}`,
+        await readFile(join(dir, 'blobs', sha, name)),
+      )
   return files
 }
 

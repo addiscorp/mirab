@@ -126,7 +126,8 @@ export async function agentManifest(o: {
   /** The caller left: an image download for this VM stops. */
   signal?: AbortSignal
 }): Promise<{ manifest: Manifest; vm: VmConfig }> {
-  const vm = await requireVm(o.configDir, o.log, undefined, o.signal)
+  // The agent's loop runs on the image's Bun layer.
+  const vm = await requireVm(o.configDir, o.log, undefined, o.signal, ['bun'])
   const vmDir = await mkdtemp(
     join(await privateSessionsDirectory(), 'manifest-'),
   )
@@ -186,7 +187,8 @@ export async function startDev(o: {
     throw new Error(
       'station.json has no models.anthropic.key: the harar secret with the API key',
     )
-  const vm = await requireVm(o.configDir, o.log, undefined, o.signal)
+  // The agent's loop runs on the image's Bun layer.
+  const vm = await requireVm(o.configDir, o.log, undefined, o.signal, ['bun'])
   const loop = await guestLoop()
   let vmDir = ''
   const boot = async (rootfs: string) => {

@@ -356,7 +356,11 @@ export async function startTask(o: TaskOptions): Promise<Task> {
       // No network device: the station is the only way out.
       startVm(
         {
-          ...(await requireVm(o.configDir, o.log, undefined, o.signal)),
+          // The program's own layer (and the layers it needs) is fetched
+          // first when this machine doesn't have it yet.
+          ...(await requireVm(o.configDir, o.log, undefined, o.signal, [
+            spec.program,
+          ])),
           egress: 'block',
         },
         workspace,

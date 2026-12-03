@@ -4,17 +4,30 @@
 # pointers. No canary or stable for the image; mirab itself keeps semver
 # (release.yml, promote.yml, APS 9).
 #
+# The image is a base plus one layer per tool (APS 29 §1-2): the kernel, the
+# base rootfs, and bun, claude, codex, each a file of its own. A run builds
+# only what changed: each file's entry carries the sha256 of everything it
+# was built from (scripts/vm-release.ts inputKeys), and a file whose inputs
+# are the published latest's keeps that version's entry, the same bytes at the
+# same address. So a new Codex publishes a version whose manifest names one
+# new file, and a machine downloads the codex layer alone. The base is built
+# every run (today's Ubuntu packages) and published again only when its
+# inputs or its installed packages changed.
+#
 # Runs on a merge to main that changes what the image is built from, after
 # the daily update check succeeds on main (09:00 UTC, 02:00 MST: fresh Ubuntu
 # packages even when no pin moved), and by hand. Only main publishes.
 #
 # R2 (mirab-releases, served at https://mirab-releases.addis.gg), under
 # mirab-guest/ (src/isolation/guest-image.ts):
-#   <version>/manifest.json           protocol, min_mirab, published_at, the sha256 and
-#                                     size of every file and of components.json
+#   <version>/manifest.json           protocol, min_mirab, published_at, and per platform
+#                                     the kernel, base rootfs, vz helper (+ macOS guest
+#                                     agent) and every tool layer: file, sha256, size,
+#                                     what it needs; and components.json's sha256
 #   <version>/manifest.json.sig       base64 Ed25519 signature of manifest.json's bytes
-#   <version>/<platform>/<name>.gz    kernel, rootfs, vz helper (+ macOS guest agent)
 #   <version>/components.json         guest inventory plus each image's Ubuntu packages
+#   blobs/<sha256>/<name>             every file, under the sha256 of its bytes, shared
+#                                     by every version that names it; never rewritten
 #   protocol-<N>/latest.json          the newest image for guest protocol N: what a
 #                                     mirab speaking N follows; a bump leaves it in place
 #   latest.json                       the newest image of all (for people and the site)
@@ -38,7 +51,8 @@
 #
 # Runners: our hardware, the ci-release group (APS 11 as amended): images
 # build on host-linux-x64 and in Colima on host-macos-arm64; the vz helper on
-# each Mac; the boot job where KVM is (as ci.yml's vm-linux).
+# each Mac; the boot job where KVM is (as ci.yml's vm-linux), and the Apple
+# silicon boot under vz on host-macos-arm64.
 name: Guest image (mirab-guest)
 
 on:
@@ -136,23 +150,18 @@ jobs:
             colima start --cpu 2 --memory 3 --disk 60
             echo "started=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Build
+      # The base, every layer and the kernel; put together in docker as a VM
+      # has them, where each CLI makes a real tool call. A file built from
+      # the same inputs as the published latest's (its manifest, signature
+      # checked with the key in mirab's source) is kept, not built again or
+      # uploaded: out/build.json names that version's entry for it. out/blobs
+      # holds only what this run built, and build.json the base's Ubuntu
+      # packages for the version's components.json.
+      - name: Build what changed
         run: |
-          "$BUN" scripts/vm-release.ts build ${{ matrix.arch }} out
-      # The image's Ubuntu packages and versions (build-vm-guest.sh wrote
-      # them), for the version's components.json.
-      - name: Installed packages
-        run: |
-          set -euo pipefail
-          mkdir -p dpkg
-          cp out/.guest/dpkg.tsv "dpkg/dpkg-${{ matrix.arch }}.tsv"
-          wc -l "dpkg/dpkg-${{ matrix.arch }}.tsv"
-      - name: Compress
-        run: |
-          set -euo pipefail
-          rm -rf out/.guest
-          for f in out/*/*; do gzip -n -6 "$f"; done
-          ls -la out/*/
+          "$BUN" scripts/vm-release.ts build ${{ matrix.arch }} out \
+            --previous https://mirab-releases.addis.gg/mirab-guest
+          cat out/build.json
       - name: Stage on R2
         env:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
@@ -161,7 +170,6 @@ jobs:
         run: |
           set -euo pipefail
           "$BUN" scripts/r2.ts stage out "${STAGING}/vm-${{ matrix.arch }}/"
-          "$BUN" scripts/r2.ts stage dpkg "${STAGING}/dpkg-${{ matrix.arch }}/"
       - name: Stop Colima
         if: always() && steps.colima.outputs.started == 'true'
         run: colima stop
@@ -191,8 +199,9 @@ jobs:
         run: |
           scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
-      - run: scripts/build-vz-helper.sh "out/${{ matrix.platform }}/mirab-vz"
-      - run: gzip -n -9 "out/${{ matrix.platform }}/mirab-vz"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
+      - run: scripts/build-vz-helper.sh build/mirab-vz
       # macOS guests (Apple silicon only) run this guest agent;
       # `mirab image pull macos` installs it into the base.
       - name: macOS guest agent
@@ -202,8 +211,16 @@ jobs:
         # dylibs dyld refuses ("mis-aligned LINKEDIT string pool").
         run: |
           cargo build --locked --release --manifest-path guest-agent/Cargo.toml
-          cp guest-agent/target/release/mirab-guest-agent out/darwin-arm64/mirab-guest-agent
-          gzip -n -9 out/darwin-arm64/mirab-guest-agent
+          cp guest-agent/target/release/mirab-guest-agent build/mirab-guest-agent
+      # As the images: a helper (or agent) built from the published latest's
+      # inputs keeps that version's entry and bytes.
+      - name: Entries for the manifest
+        run: |
+          set -euo pipefail
+          if [ -f build/mirab-guest-agent ]; then set -- --agent build/mirab-guest-agent; else set --; fi
+          "$BUN" scripts/vm-release.ts helper "${{ matrix.platform }}" out --vz build/mirab-vz "$@" \
+            --previous https://mirab-releases.addis.gg/mirab-guest
+          cat out/build.json
       - name: Stage on R2
         env:
           STAGING_R2_ENDPOINT: ${{ secrets.STAGING_R2_ENDPOINT }}
@@ -260,7 +277,7 @@ jobs:
           STAGING_AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          for part in vm-x64 vm-arm64 dpkg-x64 dpkg-arm64 vz-darwin-x64 vz-darwin-arm64; do
+          for part in vm-x64 vm-arm64 vz-darwin-x64 vz-darwin-arm64; do
             "$BUN" scripts/r2.ts fetch "${STAGING}/${part}/" "artifacts/${part}"
           done
       - name: Version, layout and manifest
@@ -269,17 +286,24 @@ jobs:
           set -euo pipefail
           V="$("$BUN" scripts/vm-release.ts version)"
           out="guest/${V}"
-          mkdir -p "$out"
+          mkdir -p "$out" guest/blobs
+          # The files this run built, each under its own sha256 (a file kept
+          # from the published latest has none here: it is on the bucket).
           for a in artifacts/vm-x64 artifacts/vm-arm64 artifacts/vz-darwin-x64 artifacts/vz-darwin-arm64; do
-            cp -R "$a"/. "$out/"
+            if [ -d "$a/blobs" ]; then cp -R "$a/blobs/." guest/blobs/; fi
           done
-          rm -f "$out"/files.json
-          # The inventory (checked against the Dockerfile and each tool's
-          # lockfile), plus every Ubuntu package each image has installed.
+          # The inventory (checked against the Dockerfiles and each tool's
+          # lockfile), plus every Ubuntu package each base has installed.
+          for arch in x64 arm64; do
+            python3 -c "import json,sys; sys.stdout.write(json.load(open('artifacts/vm-${arch}/build.json'))['dpkg']['${arch}'])" > "artifacts/dpkg-${arch}.tsv"
+          done
           "$BUN" scripts/guest-components.ts --publish "$out/components.json" \
-            --dpkg x64=artifacts/dpkg-x64/dpkg-x64.tsv \
-            --dpkg arm64=artifacts/dpkg-arm64/dpkg-arm64.tsv
-          "$BUN" scripts/vm-release.ts manifest "$out" "$V" > /dev/null
+            --dpkg x64=artifacts/dpkg-x64.tsv \
+            --dpkg arm64=artifacts/dpkg-arm64.tsv
+          # One manifest: every build's entries, new files and kept ones.
+          "$BUN" scripts/vm-release.ts manifest "$out" "$V" \
+            artifacts/vm-x64/build.json artifacts/vm-arm64/build.json \
+            artifacts/vz-darwin-x64/build.json artifacts/vz-darwin-arm64/build.json > /dev/null
           cat "$out/manifest.json"
           echo "version=${V}" >> "$GITHUB_OUTPUT"
           echo "protocol=$(python3 -c "import json; print(json.load(open('$out/manifest.json'))['protocol'])")" >> "$GITHUB_OUTPUT"
@@ -320,6 +344,10 @@ jobs:
         run: |
           set -euo pipefail
           V="${{ steps.layout.outputs.version }}"
+          # The files first, each at the address its sha256 gives it: one that
+          # is there already is those same bytes, and is left alone.
+          aws s3 sync guest/blobs/ "s3://${R2_BUCKET_RELEASES}/mirab-guest/blobs/" --endpoint-url="${R2_ENDPOINT}" \
+            --size-only --cache-control "public, max-age=31536000, immutable"
           # Immutable: a version is never rewritten (AGENTS.md §7c).
           aws s3 sync "guest/${V}/" "s3://${R2_BUCKET_RELEASES}/mirab-guest/${V}/" --endpoint-url="${R2_ENDPOINT}" \
             --cache-control "public, max-age=31536000, immutable"
@@ -340,13 +368,16 @@ jobs:
           done
           # What mirab checks, on the served bytes.
           "$BUN" scripts/vm-release.ts verify served/manifest.json
-          # curl, like mirab itself (Cloudflare turns away Python's default user agent).
-          python3 -c "import json; m=json.load(open('served/manifest.json')); [print(e['file'], e['sha256']) for r in m['platforms'].values() for e in r.values()]" |
-            while read -r file want; do
-              got="$(curl -fsSL "$base/$file" | sha256sum | cut -d' ' -f1)"
-              [ "$want" = "$got" ] || { echo "::error::$file served from R2 does not match manifest.json"; exit 1; }
-            done
-          echo "every mirab-guest ${V} file matches its signed manifest"
+          # Every file the manifest names, new or kept from an earlier
+          # version, as the bucket serves it now. curl, like mirab itself
+          # (Cloudflare turns away Python's default user agent).
+          "$BUN" scripts/vm-release.ts files served/manifest.json > served/files.txt
+          test -s served/files.txt
+          while read -r file want; do
+            got="$(curl -fsSL "https://mirab-releases.addis.gg/mirab-guest/$file" | sha256sum | cut -d' ' -f1)"
+            [ "$want" = "$got" ] || { echo "::error::$file served from R2 does not match manifest.json"; exit 1; }
+          done < served/files.txt
+          echo "every mirab-guest ${V} file ($(wc -l < served/files.txt)) matches its signed manifest"
       # Only after everything above succeeded; a failed run keeps its staging
       # for "Re-run failed jobs" (stale prefixes expire by the bucket's rule).
       - name: Remove this run's staging
@@ -359,7 +390,9 @@ jobs:
 
   boot:
     # The new version by name, from the public bucket, verified as any mirab
-    # verifies it (signature, then every file), booted by the live VM tests,
+    # verifies it (signature, then the base and every layer), booted by the
+    # live VM tests with every layer attached (each CLI makes a real tool
+    # call in the VM: guest-agent/tools-check.sh, src/task.e2e.test.ts),
     # before any pointer moves. No secrets: the published bytes are public.
     name: Boot mirab-guest before latest moves
     needs: [publish]
@@ -407,11 +440,46 @@ jobs:
           export TMPDIR="$PWD/.tmp"
           "$BUN" test $(git ls-files 'src/*.e2e.test.ts') --timeout 300000
 
+  boot-arm64:
+    # The same for the Apple silicon image, which shares no file with x64:
+    # its own kernel (squashfs and overlay built in), base and layers, under
+    # vz on our own Apple silicon Mac. A layer kept from an earlier version
+    # is booted here on the base it now ships with. Installed by name from
+    # the public bucket (the published mirab-vz with it), then every layer
+    # is checked in a VM and each CLI makes its tool call there. No secrets.
+    name: Boot mirab-guest on Apple silicon before latest moves
+    needs: [publish]
+    runs-on: host-macos-arm64
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners).
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
+      - name: This Mac can run VMs
+        run: test "$(sysctl -n kern.hv_support)" = 1
+      - name: Install it by name, as mirab does
+        run: |
+          "$BUN" scripts/vm-release.ts install "${{ needs.publish.outputs.version }}" --config-dir "$RUNNER_TEMP/mirab"
+      - name: Every layer in a VM, and each CLI's tool call
+        env:
+          TEST_VM_CONFIG_DIR: ${{ runner.temp }}/mirab
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp
+          export TMPDIR="$PWD/.tmp"
+          "$BUN" test src/isolation/guest-layers.e2e.test.ts src/task.e2e.test.ts --timeout 300000
+
   latest:
     # Only now: the protocol's pointer (what a mirab follows) and latest.json,
     # each only forward in time and in history.
     name: Move latest to it
-    needs: [publish, boot]
+    needs: [publish, boot, boot-arm64]
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: host-linux-x64
     environment: release

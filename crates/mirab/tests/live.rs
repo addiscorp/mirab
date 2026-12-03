@@ -73,7 +73,10 @@ impl World {
         let mut parsed: serde_json::Value = serde_json::from_str(&isolation).unwrap();
         // Unset paths default to the config directory's own vm/ (as `bun run
         // vm:image` leaves them). This test runs mirab with another config
-        // directory, so name them where they are.
+        // directory, so name them where they are. The image's tool layers
+        // (bun, claude, codex) come with its rootfs however it is named:
+        // mirab finds them in the record beside it (layersOfRootfs), so the
+        // agent's loop has its Bun. `layers` set in isolation.json is kept.
         let vm = parsed["vm"]
             .as_object_mut()
             .expect("isolation.json has a vm block");

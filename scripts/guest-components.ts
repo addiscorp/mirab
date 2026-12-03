@@ -4,7 +4,10 @@
 // here so versions and digests cannot drift.
 //
 //   bun scripts/guest-components.ts --shell        shell-safe vars for build-vm-guest.sh
-//   bun scripts/guest-components.ts --docker-args  one KEY=VALUE per line for docker build
+//   bun scripts/guest-components.ts --docker-args rootfs|layers
+//                                                  one KEY=VALUE per line for that Dockerfile's build
+//   bun scripts/guest-components.ts --layers       `<name>\t<version>\t<requires, comma separated>`
+//                                                  per tool layer, in build order
 //   bun scripts/guest-components.ts --bun-version  pinned Bun version
 //   bun scripts/guest-components.ts --tools        `<id>\t<dir>\t<version>` per agent CLI
 //   bun scripts/guest-components.ts --check-installed x64|arm64 <listing.json>
@@ -162,6 +165,12 @@ export const guestComponentSchema = z
     installed: installedPackagesSchema.optional(),
     sha256: sha256MapSchema.optional(),
     install: toolInstallSchema.optional(),
+    /** It is a layer of mirab-guest, not part of the base (APS 29 §1): its own
+     *  read-only image, named by its id and mounted at /opt/tools/<id>.
+     *  `requires`: the layers it needs beside it (codex's launcher runs on bun). */
+    layer: z
+      .object({ requires: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]*$/)) })
+      .optional(),
     license: z.string().min(1),
     licenseNote: z.string().optional(),
     releaseUrl: z.string().url().nullable(),
@@ -223,13 +232,71 @@ export function loadGuestComponents(
       }
     }
     if (c.install) checkToolEntry(c, c.install)
+    if (c.layer && c.kind !== 'runtime' && c.kind !== 'program') {
+      throw new Error(
+        `component ${c.id}: only a runtime or a program is a layer`,
+      )
+    }
     if (c.installed && c.kind !== 'base-os') {
       throw new Error(
         `component ${c.id}: only the base OS lists installed packages`,
       )
     }
   }
+  checkLayers(parsed)
   return parsed
+}
+
+/** A layer of mirab-guest: `name`.sqfs, mounted at /opt/tools/<name>. */
+export interface LayerSpec {
+  name: string
+  version: string
+  /** The layers it needs beside it, by name. */
+  requires: string[]
+}
+
+/** Names a layer can't take: a manifest's file roles (a download's progress
+ *  names a file by its role, or its layer). */
+const RESERVED_LAYER_NAMES = ['kernel', 'rootfs', 'vz', 'agent']
+
+/** Every layer, in build order (inventory order: Bun first, as the tools
+ *  install with it). */
+export function layerSpecs(inventory: GuestComponents): LayerSpec[] {
+  return inventory.components.flatMap((c) =>
+    c.layer
+      ? [{ name: c.id, version: c.version, requires: c.layer.requires }]
+      : [],
+  )
+}
+
+/** Bun and every lockfile tool is a layer (the base holds neither); a layer
+ *  requires only layers, and a tool whose launcher runs on Bun requires it. */
+function checkLayers(inventory: GuestComponents): void {
+  const layers = layerSpecs(inventory)
+  const names = new Set(layers.map((l) => l.name))
+  for (const c of inventory.components) {
+    if ((c.id === 'bun' || c.install) && !c.layer) {
+      throw new Error(
+        `component ${c.id} must be a layer ("layer": {"requires": [...]}): the base holds no Bun and no agent CLI`,
+      )
+    }
+    if (!c.layer) continue
+    if (RESERVED_LAYER_NAMES.includes(c.id)) {
+      throw new Error(`component ${c.id}: a layer can't be named ${c.id}`)
+    }
+    for (const r of c.layer.requires) {
+      if (r === c.id || !names.has(r)) {
+        throw new Error(
+          `component ${c.id} requires '${r}', which is not another layer`,
+        )
+      }
+    }
+    if (c.install?.entry === 'bun' && !c.layer.requires.includes('bun')) {
+      throw new Error(
+        `component ${c.id} starts with Bun (install.entry), so its layer must require 'bun'`,
+      )
+    }
+  }
 }
 
 /** A tool installed from its lockfile: the registry package is its upstream,
@@ -415,8 +482,9 @@ export function checkToolFiles(
   }
 }
 
-/** The Dockerfile installs each tool from its lockfile, in its own layer, and
- *  nothing else from guest-agent/tools. */
+/** guest-agent/layers.Dockerfile installs each tool from its lockfile, in its
+ *  own stage, puts every one in the `assembled` stage, and uses nothing else
+ *  from guest-agent/tools. */
 export function checkToolDockerfile(
   dockerfile: string,
   tools: ToolSpec[],
@@ -428,7 +496,12 @@ export function checkToolDockerfile(
     const copy = `COPY tools/${t.id}/package.json tools/${t.id}/bun.lock ${prefix}/`
     const at = lines.findIndex((l) => l.trim() === copy)
     if (at < 0) {
-      throw new Error(`guest-agent/rootfs.Dockerfile must ${copy}`)
+      throw new Error(`guest-agent/layers.Dockerfile must ${copy}`)
+    }
+    if (lines[at - 1]?.trim() !== `FROM bun AS ${t.id}`) {
+      throw new Error(
+        `guest-agent/layers.Dockerfile: '${copy}' must open the stage 'FROM bun AS ${t.id}'`,
+      )
     }
     // The RUN right after it, with its continuation lines.
     const run: string[] = []
@@ -443,12 +516,20 @@ export function checkToolDockerfile(
       `RUN cd ${prefix} \\`,
       toolInstallCommand(t.install.trustedDependencies),
       toolEntryCommand(t, binPath),
+      `printf '${t.id}\\n' > .mirab/name`,
     ]) {
       if (!step.includes(want)) {
         throw new Error(
-          `guest-agent/rootfs.Dockerfile: the step after '${copy}' must include '${want}'`,
+          `guest-agent/layers.Dockerfile: the step after '${copy}' must include '${want}'`,
         )
       }
+    }
+    if (
+      !lines.some((l) => l.trim() === `COPY --from=${t.id} ${prefix} ${prefix}`)
+    ) {
+      throw new Error(
+        `guest-agent/layers.Dockerfile: the assembled stage must COPY --from=${t.id} ${prefix} ${prefix}`,
+      )
     }
     if (
       (t.install.trustedDependencies.length > 0 &&
@@ -456,15 +537,22 @@ export function checkToolDockerfile(
       step.includes('--no-save')
     ) {
       throw new Error(
-        `guest-agent/rootfs.Dockerfile installs ${t.id} with a flag that changes what its lockfile says`,
+        `guest-agent/layers.Dockerfile installs ${t.id} with a flag that changes what its lockfile says`,
       )
     }
   }
+  const link = `RUN /bin/sh /usr/local/lib/mirab/layers.sh link ${tools.map((t) => t.id).join(' ')}`
+  if (!lines.some((l) => l.trim() === link)) {
+    throw new Error(
+      `guest-agent/layers.Dockerfile: the assembled stage must '${link}'`,
+    )
+  }
   const known = new Set(tools.map((t) => t.id))
-  for (const m of dockerfile.matchAll(/tools\/([a-z0-9-]+)\//g)) {
+  // Build-context paths (`COPY tools/<id>/…`), not /opt/tools/<name>.
+  for (const m of dockerfile.matchAll(/(?<![\w/])tools\/([a-z0-9-]+)\//g)) {
     if (!known.has(m[1]!)) {
       throw new Error(
-        `guest-agent/rootfs.Dockerfile uses tools/${m[1]}/, which components.json does not list`,
+        `guest-agent/layers.Dockerfile uses tools/${m[1]}/, which components.json does not list`,
       )
     }
   }
@@ -477,12 +565,13 @@ export function toolInstallCommand(trusted: string[]): string {
   return `bun install --frozen-lockfile --production${trusted.length === 0 ? ' --ignore-scripts' : ''}`
 }
 
-/** How the Dockerfile puts a tool on PATH (`entry`). */
+/** How a tool's layer names its command (`entry`), in `.mirab/bin`, which
+ *  guest-agent/layers.sh links into /usr/local/bin when the layer mounts. */
 export function toolEntryCommand(t: ToolSpec, binPath: string): string {
   const { prefix, bin, entry } = t.install
   return entry === 'link'
-    ? `ln -s ${prefix}/node_modules/.bin/${bin} /usr/local/bin/${bin}`
-    : `printf '#!/bin/sh\\nexec /usr/local/bin/bun ${prefix}/node_modules/${t.package}/${binPath} "$@"\\n' > /usr/local/bin/${bin}`
+    ? `ln -s ../../node_modules/.bin/${bin} .mirab/bin/${bin}`
+    : `printf '#!/bin/sh\\nexec /usr/local/bin/bun ${prefix}/node_modules/${t.package}/${binPath} "$@"\\n' > .mirab/bin/${bin}`
 }
 
 /** The top package's bin `name`, as its lockfile entry declares it. */
@@ -781,10 +870,14 @@ export function bunPackageSpec(
   }
 }
 
-/** Build args for guest-agent/rootfs.Dockerfile, derived directly from components.json. */
-export function dockerBuildArgs(
-  inventory: GuestComponents,
-): Record<string, string> {
+/** Build args for guest-agent/rootfs.Dockerfile (the base) and
+ *  guest-agent/layers.Dockerfile (Bun and the agent CLIs), derived directly
+ *  from components.json. ROOTFS_IMAGE, the base the layers build on, is the
+ *  build's own (scripts/build-vm-guest.sh). */
+export function dockerBuildArgs(inventory: GuestComponents): {
+  rootfs: Record<string, string>
+  layers: Record<string, string>
+} {
   const base = getComponent(inventory, 'ubuntu')
   if (!base.image) throw new Error("component 'ubuntu' is missing image")
   if (!base.packages?.length)
@@ -805,14 +898,18 @@ export function dockerBuildArgs(
     }
   }
   return {
-    BASE_IMAGE: baseImage,
-    BASE_PACKAGES: base.packages.join(' '),
-    BUN_VERSION: bun.version,
-    BUN_SHA256_X64: requireSha(bun, 'x64'),
-    BUN_SHA256_ARM64: requireSha(bun, 'arm64'),
-    NODE_VERSION: node.version,
-    NODE_SHA256_X64: requireSha(node, 'x64'),
-    NODE_SHA256_ARM64: requireSha(node, 'arm64'),
+    rootfs: {
+      BASE_IMAGE: baseImage,
+      BASE_PACKAGES: base.packages.join(' '),
+      NODE_VERSION: node.version,
+      NODE_SHA256_X64: requireSha(node, 'x64'),
+      NODE_SHA256_ARM64: requireSha(node, 'arm64'),
+    },
+    layers: {
+      BUN_VERSION: bun.version,
+      BUN_SHA256_X64: requireSha(bun, 'x64'),
+      BUN_SHA256_ARM64: requireSha(bun, 'arm64'),
+    },
   }
 }
 
@@ -847,35 +944,51 @@ export function checkConsistency(
     )
   }
 
-  // Every ARG in guest-agent/rootfs.Dockerfile must be supplied without a hardcoded default.
-  const dockerfile = readFileSync(
-    join(root, 'guest-agent/rootfs.Dockerfile'),
-    'utf8',
-  )
-  const declared = new Set<string>()
-  for (const line of dockerfile.split('\n')) {
-    const m = /^ARG\s+([A-Z0-9_]+)(?:=(.*))?$/.exec(line.trim())
-    if (!m) continue
-    if (m[2] !== undefined) {
-      throw new Error(
-        `guest-agent/rootfs.Dockerfile must not hardcode default for ARG ${m[1]}; values come from guest-agent/components.json`,
-      )
+  // Every ARG in each Dockerfile must be supplied without a hardcoded default.
+  const read = (name: string) =>
+    readFileSync(join(root, 'guest-agent', name), 'utf8')
+  const checkArgs = (
+    name: string,
+    supplied: Set<string>,
+    own: string[] = [],
+  ) => {
+    const declared = new Set<string>()
+    for (const line of read(name).split('\n')) {
+      const m = /^ARG\s+([A-Z0-9_]+)(?:=(.*))?$/.exec(line.trim())
+      if (!m) continue
+      if (m[2] !== undefined) {
+        throw new Error(
+          `guest-agent/${name} must not hardcode default for ARG ${m[1]}; values come from guest-agent/components.json`,
+        )
+      }
+      declared.add(m[1]!)
     }
-    declared.add(m[1]!)
+    for (const k of declared) {
+      if (!supplied.has(k) && !own.includes(k))
+        throw new Error(
+          `guest-agent/${name} declares ARG ${k} not supplied by components.json`,
+        )
+    }
+    for (const k of [...supplied, ...own]) {
+      if (!declared.has(k))
+        throw new Error(
+          `components.json supplies ARG ${k} not declared in guest-agent/${name}`,
+        )
+    }
   }
-  const supplied = new Set(Object.keys(args))
-  for (const k of declared) {
-    if (!supplied.has(k))
-      throw new Error(
-        `Dockerfile declares ARG ${k} not supplied by components.json`,
-      )
+  checkArgs('rootfs.Dockerfile', new Set(Object.keys(args.rootfs)))
+  checkArgs('layers.Dockerfile', new Set(Object.keys(args.layers)), [
+    'ROOTFS_IMAGE',
+  ])
+  // The base holds no layer's files: Bun and the tools are layers.Dockerfile's.
+  if (
+    /tools\/|\bbun\b/i.test(read('rootfs.Dockerfile').replace(/^#.*$/gm, ''))
+  ) {
+    throw new Error(
+      'guest-agent/rootfs.Dockerfile is the base: Bun and the agent CLIs are layers (guest-agent/layers.Dockerfile)',
+    )
   }
-  for (const k of supplied) {
-    if (!declared.has(k))
-      throw new Error(
-        `components.json supplies ARG ${k} not declared in Dockerfile`,
-      )
-  }
+  const dockerfile = read('layers.Dockerfile')
 
   // The agent CLIs: lockfiles agree with the inventory, and the Dockerfile
   // installs from them. Every guest-agent/tools/<name> is an inventory tool.
@@ -927,8 +1040,16 @@ if (import.meta.main) {
       console.log(`kernel_sha256=${shQuote(k.sha256)}`)
     } else if (flag === '--docker-args') {
       const inv = loadGuestComponents()
-      for (const [k, v] of Object.entries(dockerBuildArgs(inv))) {
+      const which = process.argv[3]
+      if (which !== 'rootfs' && which !== 'layers') {
+        throw new Error('--docker-args rootfs|layers')
+      }
+      for (const [k, v] of Object.entries(dockerBuildArgs(inv)[which])) {
         console.log(`${k}=${v}`)
+      }
+    } else if (flag === '--layers') {
+      for (const l of layerSpecs(loadGuestComponents())) {
+        console.log(`${l.name}\t${l.version}\t${l.requires.join(',')}`)
       }
     } else if (flag === '--bun-version') {
       const inv = loadGuestComponents()
@@ -970,7 +1091,7 @@ if (import.meta.main) {
       writeFileSync(out, JSON.stringify(published, null, 2) + '\n')
     } else {
       throw new Error(
-        'usage: guest-components.ts --shell | --docker-args | --bun-version | --tools | --check | --check-installed x64|arm64 <listing.json> | --publish <out> --dpkg x64=<file> --dpkg arm64=<file>',
+        'usage: guest-components.ts --shell | --docker-args rootfs|layers | --layers | --bun-version | --tools | --check | --check-installed x64|arm64 <listing.json> | --publish <out> --dpkg x64=<file> --dpkg arm64=<file>',
       )
     }
   } catch (e) {

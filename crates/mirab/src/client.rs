@@ -323,8 +323,12 @@ impl Client {
     /// (a `prepare_log` line says why) when `latest` can't be reached, is
     /// older, or needs a newer mirab. Call it before the first
     /// [`Client::task`] so the download doesn't run inside the task's start,
-    /// and whenever you want the newest image. A first download is about
-    /// 400 MB ([`Client::image_info`] says how much first). Its progress is on
+    /// and whenever you want the newest image. The image is a base plus one
+    /// layer per tool (`bun`, `claude`, `codex`), and only the files this
+    /// machine lacks are downloaded: about 470 MiB the first time, one layer
+    /// when a later version changes one tool ([`Client::image_info`] says how
+    /// much first). It never touches a running VM, and a task can start while
+    /// it runs (it boots the image installed until then). Its progress is on
     /// [`Client::prepare_events`]; a second `prepare` while one runs joins it
     /// and sees its events from that point on.
     ///
@@ -333,7 +337,26 @@ impl Client {
     /// [`ControlErrorCode::BadRequest`](crate::ControlErrorCode::BadRequest) and
     /// whose message is `no operation prepare`.
     pub async fn prepare(&self) -> Result<PrepareResult, Error> {
-        self.shared.call(&PrepareParams { version: None }).await
+        self.shared
+            .call(&PrepareParams {
+                version: None,
+                programs: None,
+            })
+            .await
+    }
+
+    /// [`Client::prepare`] for these tools only (`&["codex"]`): the base and
+    /// their layers, each with the layers it requires (`codex` brings
+    /// `bun`), not the other tools'. For a provider that was just turned on.
+    /// Layers already installed stay, and move to a newer version with the
+    /// rest; a name that is no layer of the image is ignored.
+    pub async fn prepare_programs(&self, programs: &[&str]) -> Result<PrepareResult, Error> {
+        self.shared
+            .call(&PrepareParams {
+                version: None,
+                programs: Some(programs.iter().map(|p| (*p).to_owned()).collect()),
+            })
+            .await
     }
 
     /// [`Client::prepare`] for one mirab-guest version
@@ -343,20 +366,39 @@ impl Client {
         self.shared
             .call(&PrepareParams {
                 version: Some(version.to_owned()),
+                programs: None,
             })
             .await
     }
 
     /// What [`Client::prepare`] would install (`version`: that version, else
     /// the latest), its download and on-disk sizes for this machine, and
-    /// whether this mirab can run it. Reads the signed manifest only; no
-    /// image file is downloaded. A mirab without `image_info` answers with
+    /// whether this mirab can run it. `download_bytes` counts only the files
+    /// this machine lacks, and `files` lists the base and every tool layer
+    /// with its share. Reads the signed manifest only; no image file is
+    /// downloaded. A mirab without `image_info` answers with
     /// [`Error::Control`] whose code is
     /// [`ControlErrorCode::BadRequest`](crate::ControlErrorCode::BadRequest).
     pub async fn image_info(&self, version: Option<&str>) -> Result<ImageInfoResult, Error> {
         self.shared
             .call(&ImageInfoParams {
                 version: version.map(str::to_owned),
+                programs: None,
+            })
+            .await
+    }
+
+    /// [`Client::image_info`] for what [`Client::prepare_programs`] would
+    /// install: what turning these tools on would download.
+    pub async fn image_info_programs(
+        &self,
+        version: Option<&str>,
+        programs: &[&str],
+    ) -> Result<ImageInfoResult, Error> {
+        self.shared
+            .call(&ImageInfoParams {
+                version: version.map(str::to_owned),
+                programs: Some(programs.iter().map(|p| (*p).to_owned()).collect()),
             })
             .await
     }

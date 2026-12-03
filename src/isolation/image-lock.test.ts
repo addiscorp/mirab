@@ -31,7 +31,8 @@ const contents = Object.fromEntries(
 ) as Record<string, Buffer>
 const key = throwawayKey()
 const version = versionAt(1_796_225_574)
-const rootfsPath = `${version}/${platform}/${names.rootfs}.gz`
+/** Where the bucket serves the rootfs: under its sha256 (set by publish). */
+let rootfsPath = ''
 
 let requests: string[] = []
 let bucket = new Map<string, Buffer>()
@@ -83,6 +84,9 @@ async function publish(dir: string) {
     contents: { [platform]: contents },
   })
   setLatest(bucket, version)
+  rootfsPath = JSON.parse(
+    bucket.get(`${version}/manifest.json`)!.toString('utf8'),
+  ).platforms[platform].rootfs.file
 }
 
 const image = resolve(import.meta.dir, 'image.ts')
@@ -157,12 +161,19 @@ describe('the image lock, across real processes', () => {
             requests.filter((r) => r.endsWith('manifest.json')),
           ).toHaveLength(1)
           expect(requests.filter((r) => r === rootfsPath)).toHaveLength(1)
-          expect(readdirSync(paths.dir).sort()).toEqual(
-            ['image.json', 'rootfs.ext4', 'vmlinux'].sort(),
-          )
-          expect((await readFile(paths.rootfs)).equals(contents.rootfs!)).toBe(
-            true,
-          )
+          // The record and the store, with one file per role: no stage, no
+          // lock, nothing a second download left.
+          expect(readdirSync(paths.dir).sort()).toEqual(['guest.json', 'store'])
+          expect(
+            readdirSync(join(paths.dir, 'store'))
+              .flatMap((sha) => readdirSync(join(paths.dir, 'store', sha)))
+              .sort(),
+          ).toEqual(['rootfs.ext4', 'vmlinux'])
+          expect(
+            (await readFile(vmImagePaths(config).rootfs)).equals(
+              contents.rootfs!,
+            ),
+          ).toBe(true)
         }
       } finally {
         await rm(root, { recursive: true, force: true })

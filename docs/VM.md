@@ -1,8 +1,10 @@
 # microVM guest image
 
 `mirab spawn --vm`, agent sessions and CI runners (docs/RUNNERS.md) boot a microVM from a
-kernel and a read-only ext4 root filesystem holding `mirab-guest-agent` and
-`/init-mirab.sh`. All of it comes out of this repository.
+kernel, a base ext4 root filesystem holding `mirab-guest-agent` and
+`/init-mirab.sh` (each VM boots its own copy), and one read-only layer per
+tool (Bun, Claude Code, Codex), each attached as a disk of its own. All of it
+comes out of this repository.
 
 Which VM `--vm` uses:
 
@@ -96,9 +98,116 @@ hand (`workflow_dispatch`).
 
 | platform | files | built on |
 |---|---|---|
-| `linux-x64` (Firecracker) | `vmlinux`, `rootfs.ext4` | `host-linux-x64`: `bun scripts/vm-release.ts build x64` (one kernel compile gives this `vmlinux` and darwin-x64's `bzImage`) |
-| `darwin-x64` (vz) | `bzImage`, `rootfs.ext4`, `mirab-vz` | the same x64 build; `host-macos-x64`: `scripts/build-vz-helper.sh` (ad hoc signed) |
-| `darwin-arm64` (vz) | `Image`, `rootfs.ext4`, `mirab-vz`, `mirab-guest-agent` | `host-macos-arm64`: `bun scripts/vm-release.ts build arm64` (Colima), `scripts/build-vz-helper.sh`, the macOS guest agent |
+| `linux-x64` (Firecracker) | `vmlinux`, `rootfs.ext4`, the layers | `host-linux-x64`: `bun scripts/vm-release.ts build x64` (one kernel compile gives this `vmlinux` and darwin-x64's `bzImage`; one x64 base and set of layers serves both) |
+| `darwin-x64` (vz) | `bzImage`, `rootfs.ext4`, the layers, `mirab-vz` | the same x64 build; `host-macos-x64`: `scripts/build-vz-helper.sh` (ad hoc signed) |
+| `darwin-arm64` (vz) | `Image`, `rootfs.ext4`, the layers, `mirab-vz`, `mirab-guest-agent` | `host-macos-arm64`: `bun scripts/vm-release.ts build arm64` (Colima), `scripts/build-vz-helper.sh`, the macOS guest agent |
+
+### A base plus one layer per tool
+
+A version is not one image (APS 29 §1-2). It is:
+
+- **the base**: the kernel, and `rootfs.ext4` (Ubuntu and its packages, Node,
+  the guest agent, init, the users). It holds no agent CLI and no Bun;
+- **one layer per tool**: `bun`, `claude`, `codex`. Each is a squashfs image
+  (zstd), read-only by format, holding exactly that tool's install
+  (`/opt/tools/<name>`) and nothing of the base. The manifest lists each with
+  its name, the tool's version, its file, sha256, size, and the layers it
+  needs beside it (`codex` requires `bun`: its launcher runs on Bun; `claude`
+  is a native binary and requires none).
+
+Sizes, x64, as built on 2 Dec (Bun 1.4.5, Claude Code 2.1.331, Codex 0.173.0):
+
+| file | download | on disk | holds |
+|---|---|---|---|
+| kernel (`bzImage` / `vmlinux`) | 3.7 / 4.5 MiB | 3.8 / 19.1 MiB | mirab's kernel |
+| base `rootfs.ext4` | 131.6 MiB | 3 GiB image, 432 MB used (installed sparse) | Ubuntu, Node, guest agent, init |
+| layer `bun` | 44.2 MiB | 44.2 MiB | 102 MiB of files |
+| layer `claude` | 156.4 MiB | 156.4 MiB | 380 MiB of files |
+| layer `codex` (requires `bun`) | 135.0 MiB | 135.0 MiB | 404 MiB of files |
+| **everything** | **471 MiB** | | |
+| base, `bun` and `codex` only | 315 MiB | | |
+
+squashfs, not ext4, for the layers: an ext4 image would be the size of its
+files (bun 102 MiB, claude 380 MiB, codex 404 MiB) on disk and need gzip on
+top for the download; squashfs is both the download and the installed file
+at about 40% of that, has no write path at all, and has no free space or
+timestamps to pad, so the same files give the same image byte for byte (two
+builds here gave the same three sha256s). The cost is two kernel options
+(`CONFIG_SQUASHFS`, `CONFIG_SQUASHFS_ZSTD`) and decompressing on first read: a
+cold `claude --version` or `codex --version` takes about 0.3 s in a VM, 20 ms
+after that.
+
+**Every file is published under the sha256 of its own bytes**
+(`blobs/<sha256>/<name>`), and a version's manifest names the files it is
+made of. guest.yml builds only what changed: each entry carries `inputs`, the
+sha256 of everything the file was built from (a layer: its stage of
+`guest-agent/layers.Dockerfile`, Bun's version and sha256, the tool's
+`package.json` and `bun.lock`, and the commands that pack it; the base: its
+Dockerfile and build args, init, `layers.sh`, the guest agent's source; the
+kernel: its config and pinned source), and a file whose inputs are the
+published latest's keeps that version's entry, same bytes, same address
+(`scripts/vm-release.ts inputKeys`, `keptEntries`). "Kept" means not packed
+and not uploaded: every layer's stage is still installed on each run, on the
+base that run built, and `tools-check.sh` runs against that fresh install;
+only `mksquashfs` and the upload are skipped. The base is rebuilt on
+every run for today's Ubuntu packages, and published again only when its
+inputs or its installed package versions changed. So when Codex ships a new
+version, the next mirab-guest names one new file, and a machine that updates
+downloads the codex layer (135 MiB today) and nothing else.
+
+**In a VM** the host attaches the base as the root disk (a copy of its own,
+as before) and each layer as one more virtio disk, read-only (`mirab-vz
+--disk`, a read-only Firecracker drive): the same file for every VM, never
+copied and never written. The guest's init (`guest-agent/layers.sh`) takes
+every disk after the root that starts with squashfs's magic, mounts it, reads
+the layer's name from it (`.mirab/name`), and puts an overlay over it at
+`/opt/tools/<name>` whose upper is a tmpfs directory in `/run`: a program
+that writes under `/opt/tools/<name>` writes to memory that goes with the
+VM, and the layer itself can't be written from inside (the filesystem has no
+write path, the device is read-only, and so is the file on the host side).
+
+Then it links what the layer names, and **a layer only adds; it never
+replaces anything of the base**:
+
+- `.mirab/bin/<cmd>` becomes `/usr/local/bin/<cmd>` only when no command of
+  that name exists anywhere on the base's PATH. So never
+  `mirab-guest-agent` (refused by name as well), never `git` or `sh`, never
+  another layer's command, and no hidden or odd name;
+- `.mirab/etc/` becomes `/etc/<the layer's name>` (one link), only when the
+  base has no such path: `/etc/codex` for codex's `config.toml`, `/etc/claude`
+  for Claude Code's `managed-settings.json` (which Claude Code reads as
+  `/etc/claude-code`: the base names `/etc/claude` that too). A layer can put
+  nothing else in `/etc`: not a file directly in it, not a file in a
+  directory the base has.
+
+What is refused is said on the console and left out; boot goes on, and the
+image build fails on it. Both are tested: `scripts/guest-layers-sh.test.ts`
+runs the script against hostile layers, and every image build runs
+`guest-agent/layers-check.sh` in the assembled guest (a layer after the
+guest agent, `git`, `sh`, another layer's `bun` and `codex`, `/etc/passwd`
+and `/etc/ssl`; the base must come out unchanged). A layer describes itself,
+so the base knows no tool by name (but for `/etc/claude-code`), and a new
+tool is a new layer with no new base.
+
+Nothing is guessed about a disk. A layer is a disk that starts with
+squashfs's magic, and nothing else is tried as one; the Firecracker work
+drive is the ext4 disk labelled `mirab-work` (the host labels it), found by
+that label, and when it won't mount the virtio-fs workspace is still tried.
+A layer that doesn't mount is an `ERROR` line on the console, and then the
+VM start fails on the host: after the guest agent answers, mirab reads the
+list of layers the guest mounted, and a layer it attached that isn't there
+stops the VM with its name (`the guest did not mount the tool layer codex:
+…`), rather than a task finding no `codex` later.
+
+**Which layers a VM gets:** every layer installed on the machine. Attaching
+one costs nothing until it is read, and a task's program may call another
+tool. What decides is which layers are *installed* (next section): a `task`
+names its `program`, and a program that is a layer of the installed image
+but not on this machine yet (`codex`, with the `bun` it requires) is
+fetched before its VM starts; a program that is no layer (`sh`, `git`) needs
+nothing. `mirab dev` asks for `bun` (the agent's loop runs on it) and `mirab
+spawn --vm <agent>` for the agent's layer the same way. The control
+protocol's `task` is unchanged.
 
 It lives in the same bucket as mirab's releases, under its own prefix
 (`mirab-releases`, APS 12; mirab's own directories are version numbers, so
@@ -109,12 +218,21 @@ https://mirab-releases.addis.gg/mirab-guest/
   protocol-<N>/latest.json           {"name":"mirab-guest","version":"v2026-12-02-1796225574"}:
                                      the newest image for guest protocol N (what a mirab follows)
   latest.json                        the newest image of all (for people and the site)
-  <version>/manifest.json            name, version, protocol, min_mirab, commit, published_at,
-                                     sha256 and size of every file and of components.json
+  <version>/manifest.json            name, version, protocol, min_mirab, commit, published_at;
+                                     per platform: kernel, rootfs, vz, agent and `layers`
+                                     (name, version, requires), each with file, sha256, size,
+                                     unpacked sha256 and size, and inputs; and the sha256
+                                     of components.json
   <version>/manifest.json.sig        the manifest's Ed25519 signature
-  <version>/<platform>/<name>.gz     one gzip per file
-  <version>/components.json          guest-agent/components.json plus each image's Ubuntu packages
+  <version>/components.json          guest-agent/components.json plus each base's Ubuntu packages
+  blobs/<sha256>/<name>              every file, under the sha256 of its bytes: `<name>.gz`
+                                     (kernel, rootfs, vz helper, macOS guest agent) or
+                                     `<name>.sqfs` (a layer, as it is). Shared by every
+                                     version that names it; never rewritten
 ```
+
+One signed manifest per version, as before: it covers the base and every
+layer.
 
 A version is `v<YYYY-MM-DD>-<unix epoch seconds>`: the date is the MST
 calendar date (fixed at UTC−7 all year, the daily run's zone) of that epoch,
@@ -172,7 +290,7 @@ On first VM use (`--vm`, `--isolation vm`, a job or host default asking for
    names a version older than this mirab's floor (`GUEST_FLOOR`, raised by
    hand to retire an image, or the release's stamped `guest_floor`, the
    verified latest when it was packaged), or older than the version
-   `vm/image.json` records, even with a file of it missing. A named version
+   the record names, even with a file of it missing. A named version
    may go below both;
 2. fetches that version's `manifest.json` and `manifest.json.sig`, and
    verifies the signature with its own key **before reading any field**. A
@@ -181,16 +299,99 @@ On first VM use (`--vm`, `--isolation vm`, a job or host default asking for
    installed);
 3. checks the manifest names that version, a guest protocol this mirab speaks
    and a `min_mirab` it meets;
-4. downloads each file into a stage and checks it against the manifest's
-   sha256 and size, gzipped and unpacked; nothing is replaced until every file
-   checks out (a file that unpacks past its size is stopped at the first
-   extra byte), and `vm/image.json` records the version, protocol,
-   `min_mirab`, the manifest's sha256 and the key's fingerprint.
+4. works out what to have installed: the base files, and the layers asked
+   for. That is every layer by default; with `programs` (`prepare` and
+   `image_info`'s field, `ensureVmImage`'s option), the named tools' layers,
+   each with the layers it requires, plus every layer installed already (an
+   update never takes a tool away);
+5. downloads **only the files the store lacks**, each into a stage, and
+   checks each against the manifest's sha256 and size, as downloaded and
+   unpacked (a `.gz` is gunzipped; a layer is installed as it is). A file
+   that unpacks past its size is stopped at the first extra byte. A layer
+   gets every check a kernel does;
+6. installs with one rename (below), and `vm/guest.json` records the
+   version, protocol, `min_mirab`, the manifest's sha256, the key's
+   fingerprint, and each file's sha256, size and place in the store.
+
+#### Installed files, and switching versions
+
+```
+<config dir>/vm/
+  guest.json              the record: the one pointer. It names the version and, for
+                          each role and layer, its file in the store
+  store/<sha256>/<name>   every installed file, under the sha256 of its unpacked
+                          bytes (store/3f…/rootfs.ext4, store/9a…/codex.sqfs),
+                          read-only
+  image.json, vmlinux, rootfs.ext4
+                          a mirab from before the layers (guest protocol 2) keeps
+                          its record and its flat files here; so does a hand build
+```
+
+A file enters the store once, by a rename after it verified, under a name no
+other content can have, and is never written again. Installing a version
+downloads what the store lacks, renames those files in, then replaces
+`guest.json` with one rename: before it, every VM start reads the old record
+and gets the old kernel, rootfs and layers; after it, the new ones. No VM
+start sees a mix, and nothing a running VM has attached changes: its root
+disk is its own copy, and its layers are files the new version either still
+uses or no longer names. Files the new record doesn't name stay until the
+install *after* it, for a VM that read the old record a moment before the
+switch and is still opening them; a file removed while a VM has it open
+stays readable until that VM ends.
+
+So an update never touches a running VM, and a task can start while
+`prepare` installs: its VM start finds the installed image and returns at
+once, without waiting for the download or its lock. An embedding app does
+not need to hold tasks back during an update.
+
+A process that starts VMs for longer than two installs must not keep the
+paths it read at its start. `mirab runner serve` reads the installed
+image's kernel and layers again for each VM (`refreshVm`); the base its
+runner images were built from is its own copy.
+
+**A VM start trusts an installed file by its size; `prepare` reads every one
+again.** Each `prepare` re-hashes the installed files (about 770 MB on
+disk; 8 s on an Intel iMac) against the record. A file that is not what was installed is named
+in a `prepare_log` line, removed and fetched again, whatever `programs`
+says. A version is also immutable on this side: when a layer is added to an
+installed version, the manifest fetched must be the one that version was
+installed from (its sha256), or the install is refused.
+
+**The layers go with the rootfs, however `isolation.json` names it.**
+- `vm` defaults (`kernel`, `rootfs`, `layers`) are read from `guest.json`
+  once per VM start.
+- One of mirab's flat names in this config dir (`<config dir>/vm/vmlinux`,
+  `vm/rootfs.ext4`) means the installed image's file, wherever it is now:
+  a `vm` block written when images were flat boots the installed image,
+  whole, with its layers.
+- A rootfs named by path that is an image mirab installed or built, in any
+  config dir (`<other dir>/vm/rootfs.ext4`, or a store file), gets that
+  image's layers from the record beside it.
+- Only a rootfs of your own gets none: name them in `vm.layers`
+  (`[{"name", "path"}]`), or its VMs have no `bun`, `claude` or `codex`.
+
+**A mirab from before the layers on the same config dir** (an app rolled
+back, an older CLI beside a newer app) keeps working. It reads and writes
+only `image.json` and its flat files, which this mirab never writes; this
+mirab keeps its record in `guest.json`. So:
+- this mirab boots the one-rootfs image that mirab installed (protocol 2;
+  its guest agent answers the same way), offline, until `prepare` installs
+  the layered one beside it;
+- the old mirab then still finds its own image, starts VMs offline, and
+  prepares from `protocol-2/latest.json` as before;
+- the old image goes (record and files together) when this mirab installs
+  its *next* version, and only if `image.json` is still the record this
+  mirab replaced. If the old mirab has installed since, its image is left
+  alone for good. An old mirab that comes back after its image went finds
+  nothing installed and fetches protocol 2's latest again.
 
 A `latest` published more than 14 days ago is installed, with a log line
 saying it may be frozen (images are rebuilt daily).
 
-Later VM starts use the installed image offline and ask the bucket nothing.
+Later VM starts use the installed image offline and ask the bucket nothing
+(unless the VM's program is a layer this machine lacks: that layer of the
+installed version is fetched first, and the image never moves to a newer
+version on a VM start).
 `prepare` (the control protocol, below) looks for a newer `latest` each time,
 and installs it when this mirab can run it. With an image installed it keeps
 that image, and logs why, when:
@@ -270,15 +471,29 @@ It writes:
 | file | what |
 |---|---|
 | `vm/vmlinux` | mirab's kernel (version and sha256 pinned in `guest-agent/components.json`, built with `guest-agent/kernel-x86_64.config`, Landlock and seccomp filters for sandboxes in the guest): the same compile Intel Macs boot as `bzImage` under vz |
-| `vm/rootfs.ext4` | `guest-agent/rootfs.Dockerfile` (one recipe for every platform): Ubuntu 24.04 (pinned by OCI image digest) with bash, git, curl, python3, ripgrep, Node and Bun (pinned by sha256 in `guest-agent/components.json`), Claude Code and Codex (below), plus the guest agent compiled from this checkout |
-| `vm/image.json` | protocol, agent version, commit and sha256 of both files |
+| `vm/rootfs.ext4` | the base, `guest-agent/rootfs.Dockerfile` (one recipe for every platform): Ubuntu 24.04 (pinned by OCI image digest) with bash, git, curl, python3, ripgrep and Node (pinned by sha256 in `guest-agent/components.json`), plus the guest agent compiled from this checkout. No agent CLI and no Bun |
+| `vm/layers/<name>.sqfs` | one layer per tool, `guest-agent/layers.Dockerfile`: `bun` (pinned by sha256), `claude` and `codex` (below), each a read-only squashfs image of `/opt/tools/<name>` |
+| `vm/image.json` | protocol, agent version, commit, the sha256 of each file, and the layers to attach |
 
 and, if `isolation.json` has no `vm` block yet, adds `"vm": {}`. With no
-`kernel`/`rootfs` in that block, mirab uses `vm/vmlinux` and `vm/rootfs.ext4`.
+`kernel`/`rootfs` in that block, mirab uses `vm/vmlinux` and `vm/rootfs.ext4`
+and attaches the layers `vm/image.json` lists.
 If the block names other files, the script says so and leaves it alone.
 
 The mke2fs step uses a fixed UUID, hash seed and timestamp, so the same tree
-packs to the same bytes; apt packages still follow the Ubuntu mirror.
+packs to the same bytes; apt packages still follow the Ubuntu mirror. A
+layer is packed root-owned, with every time 0 and its files in name order,
+so the same install gives the same image, byte for byte. The tools that
+pack (`mke2fs`, `mksquashfs`, `tar`) are pinned in the script: Alpine by
+digest and each package by version, so that holds from run to run; moving
+one is an edit there, and it changes the keys of the files it packs.
+
+`scripts/build-vm-guest.sh <dir>` is the one recipe behind it and behind
+guest.yml. `MIRAB_GUEST_PARTS` chooses which files it writes (`rootfs`,
+`kernel` and layer names); whenever the base or a layer is built it also
+puts the whole guest together in docker as a VM has it (the `assembled`
+stage: the base, every layer at `/opt/tools/<name>`, linked by the same
+`layers.sh` init runs) and runs the checks below on that.
 
 ### The agent CLIs
 
@@ -291,13 +506,18 @@ of a release archive by hand. Each tool is a small package directory,
 `bun.lock` pinning every package it pulls in, for every platform (os, cpu and
 libc), by the registry's sha512. The image build runs
 `bun install --frozen-lockfile --production --ignore-scripts` there into
-`/opt/tools/<name>` (one layer per tool):
+`/opt/tools/<name>`, each tool in its own stage of
+`guest-agent/layers.Dockerfile`, and that directory becomes the tool's
+layer. Each layer names its own command and settings (`.mirab/`), which
+init links when the layer mounts:
 
-- `/usr/local/bin/claude` links to Claude Code's native binary (Bun links it
-  itself; the package's postinstall, which would copy it over a stub, never
-  runs);
-- `/usr/local/bin/codex` runs Codex's JS launcher with the image's Bun, which
-  execs the native `codex` (APS 29 §3: Bun, not Node).
+- `/usr/local/bin/claude` → the layer's `.mirab/bin/claude`, a link to Claude
+  Code's native binary (Bun links it itself; the package's postinstall, which
+  would copy it over a stub, never runs);
+- `/usr/local/bin/codex` → the layer's `.mirab/bin/codex`, which runs Codex's
+  JS launcher with the Bun layer's Bun, which execs the native `codex` (APS 29
+  §3: Bun, not Node). So the `codex` layer requires `bun`;
+- `/usr/local/bin/bun` → the `bun` layer's `.mirab/bin/bun`.
 
 No install script runs, twice over: each `package.json` has
 `"trustedDependencies": []` (without the field, Bun would run the scripts of
@@ -305,7 +525,9 @@ packages on its built-in list), and the install says `--ignore-scripts`.
 Neither CLI updates itself: `/etc/claude-code/managed-settings.json` sets
 `DISABLE_AUTOUPDATER=1` for every Claude Code session, and
 `/etc/codex/config.toml` sets `check_for_update_on_startup = false` (Codex
-reads it even with `--ignore-user-config`).
+reads it even with `--ignore-user-config`). Each file is its layer's own
+(`.mirab/etc/`), linked as `/etc/<layer name>` with the layer: `/etc/codex`,
+and `/etc/claude`, which the base also names `/etc/claude-code`.
 
 `guest-agent/components.json` lists each tool's version and every package in
 its lockfile with its integrity. `bun scripts/guest-components.ts --check`
@@ -313,16 +535,21 @@ refuses: a `package.json` without `trustedDependencies` or naming another
 version; a lockfile made for another `package.json`, without `libc` where one
 platform has two builds, or holding anything but the tool's package and the
 platform packages it names; an inventory list that differs from the
-lockfile; and a Dockerfile step that doesn't install from the lockfile this
-way. To update a tool, bump the version in its `package.json`, run
+lockfile; a `layers.Dockerfile` stage that doesn't install from the lockfile
+this way, name its layer, or reach the `assembled` stage; Bun or a tool that
+isn't a layer (`"layer": {"requires": […]}` in its inventory entry), or one
+that starts on Bun without requiring `bun`; and a base Dockerfile that holds
+Bun or a tool. To update a tool, bump the version in its `package.json`, run
 `bun install --lockfile-only` there with the inventory's pinned Bun, and copy
 the lockfile's packages into its entry. `scripts/check-updates.ts` does all
 three for its update PRs, relocks every tool when the pinned Bun moves, and
 lists in the PR the packages a relock added or removed and those that declare
 install scripts.
 
-Every rootfs build (`scripts/build-vm-guest.sh`) then checks the image:
+Every build of the base or a layer (`scripts/build-vm-guest.sh`) then checks
+the assembled guest:
 
+- the base alone holds no tool and no Bun;
 - `--check-installed`: the packages under `/opt/tools/*/node_modules` are
   exactly each lockfile's for this platform (a platform package that 404'd is
   only a warning to Bun; a lockfile without `libc` installs the musl build
@@ -335,8 +562,16 @@ Every rootfs build (`scripts/build-vm-guest.sh`) then checks the image:
   exec tool in its code-mode host, and the stand-in reads it in the tool's
   result. No account and no secret.
 
-The vm-linux CI job runs the same script inside a task VM. That is CI's
-check: no sign-in goes into CI. A real, signed-in task through each CLI runs
+The vm-linux CI job runs the same script inside a task VM whose tools come
+from the attached layers, and `src/isolation/guest-layers.e2e.test.ts` checks
+the assembly itself there (each layer a read-only disk under a tmpfs
+overlay, its links, a write that never reaches it, a layer that can't be
+mounted failing the start). guest.yml's boot job runs both on the published
+version, installed by name, before any pointer moves; and its `boot-arm64`
+job does the same for the Apple silicon image (its own kernel, base and
+layers, which share no file with x64's) under vz on `host-macos-arm64`, so
+an arm64 layer kept from an earlier version is booted on the base it now
+ships with. That is CI's check: no sign-in goes into CI. A real, signed-in task through each CLI runs
 only on a person's own machine, with their own sign-ins (Ava's opt-in live
 test).
 
@@ -357,11 +592,14 @@ On an Intel Mac (proven on a 2020 iMac, i9, macOS 26):
 
 ```sh
 scripts/build-vz-helper.sh <bin>/mirab-vz            # x86_64, ad hoc signed; prints ok
-scripts/build-vm-guest.sh <dir>                       # mirab-guest-agent, rootfs.ext4, bzImage
+scripts/build-vm-guest.sh <dir>                       # mirab-guest-agent, rootfs.ext4, layers/*.sqfs, bzImage
 ```
 
 ```json
-{ "vm": { "vz": "<bin>/mirab-vz", "kernel": "<dir>/bzImage", "rootfs": "<dir>/rootfs.ext4" } }
+{ "vm": { "vz": "<bin>/mirab-vz", "kernel": "<dir>/bzImage", "rootfs": "<dir>/rootfs.ext4",
+          "layers": [ { "name": "bun", "path": "<dir>/layers/bun.sqfs" },
+                      { "name": "claude", "path": "<dir>/layers/claude.sqfs" },
+                      { "name": "codex", "path": "<dir>/layers/codex.sqfs" } ] } }
 ```
 
 The x86_64 kernel must be relocatable (`CONFIG_RELOCATABLE`, in
@@ -385,12 +623,20 @@ any difference stops the VM before the session starts:
 ```
 --vm failed: The guest image /home/me/.config/mirab/vm/rootfs.ext4 is outdated:
 its mirab-guest-agent (no version, before 0.2.0) speaks protocol 1, this mirab
-needs 2. Rebuild the guest image from a mirab checkout at this version:
+needs 3. Rebuild the guest image from a mirab checkout at this version:
 `bun run vm:image` (docs/VM.md).
 ```
 
-Bump the number with any new guest op. Protocol 1 was ping, pty, put and
-exec; protocol 2 added list and get (`mirab sync`).
+Bump the number with any new guest op, or when an image needs something of
+the host that an older mirab doesn't do. Protocol 1 was ping, pty, put and
+exec; protocol 2 added list and get (`mirab sync`); protocol 3 is protocol
+2's wire with the image split into a base and tool layers that the host
+attaches (APS 29 §1): a mirab that speaks 2 would boot the base with no
+tools, so it never sees a layered image (it follows
+`protocol-2/latest.json`, which stays on the last one-rootfs image). A
+protocol-2 agent answers this mirab exactly as a protocol-3 one does, so
+this mirab still boots a one-rootfs image installed before it
+(`LEGACY_GUEST_PROTOCOL`), and installs only protocol-3 images.
 
 ## Live VM tests
 

@@ -190,9 +190,21 @@ export const operations = {
    *  answers as `availability` does. With an image installed, it keeps that
    *  one when `latest` can't be reached, is older, or needs a newer mirab
    *  (a `prepare_log` line says why). `version` installs that mirab-guest
-   *  version instead (a pin, or a rollback: it may be older). */
+   *  version instead (a pin, or a rollback: it may be older).
+   *
+   *  The image is a base plus one layer per tool (`bun`, `claude`, `codex`),
+   *  and only the files this machine lacks are downloaded: a new version
+   *  that changes one tool downloads that tool's layer. `programs` names the
+   *  tools to have (each brings the layers it requires; a name that is no
+   *  layer is ignored): only their layers, and the base, are fetched. Layers
+   *  already installed stay and move to the new version too. Default: every
+   *  layer. Installing never touches a running VM, and a task can start
+   *  while `prepare` runs: it uses the image installed until then. */
   prepare: {
-    params: z.object({ version: z.string().optional() }),
+    params: z.object({
+      version: z.string().optional(),
+      programs: z.array(z.string()).max(64).optional(),
+    }),
     result: z.object({
       ...availabilityFields,
       /** `image_unavailable`: the image couldn't be fetched or was refused
@@ -213,10 +225,14 @@ export const operations = {
       detail: z.string().optional(),
     }),
   },
-  /** What `prepare` would install, before it downloads anything: reads the
-   *  pointer and the signed manifest (a few KB), never an image file. */
+  /** What `prepare` (with the same `version` and `programs`) would install,
+   *  before it downloads anything: reads the pointer and the signed manifest
+   *  (a few KB), never an image file. */
   image_info: {
-    params: z.object({ version: z.string().optional() }),
+    params: z.object({
+      version: z.string().optional(),
+      programs: z.array(z.string()).max(64).optional(),
+    }),
     result: z.object({
       /** The mirab-guest version `prepare` would install, or keep. */
       version: z.string(),
@@ -224,10 +240,35 @@ export const operations = {
       compatible: z.boolean(),
       /** Why not, or why `prepare` would keep the installed image. */
       detail: z.string().optional(),
-      /** Compressed bytes `prepare` would download, and bytes on disk once
-       *  unpacked, for this machine. */
+      /** Compressed bytes `prepare` would download (only the files this
+       *  machine lacks), and bytes on disk of everything it would have
+       *  installed, for this machine. */
       download_bytes: z.number().int(),
       disk_bytes: z.number().int(),
+      /** The base files and every tool layer of the version, each with its
+       *  share: what one provider's layer costs before it is turned on. */
+      files: z
+        .array(
+          z.object({
+            /** `kernel`, `rootfs`, `vz`, `agent`, or a layer's name (`codex`). */
+            name: z.string(),
+            kind: z.enum(['base', 'layer']),
+            /** A layer's tool version, and the layers it needs beside it. */
+            version: z.string().optional(),
+            requires: z.array(z.string()).optional(),
+            /** `prepare` with the same `programs` would have it installed. */
+            wanted: z.boolean(),
+            /** It is on this machine already: nothing to download for it. */
+            installed: z.boolean(),
+            /** Its size as downloaded, and on disk. */
+            size: z.number().int(),
+            disk_bytes: z.number().int(),
+            /** What `prepare` would download for it: `size`, or 0 when it is
+             *  installed or not wanted. */
+            download_bytes: z.number().int(),
+          }),
+        )
+        .optional(),
       /** The version installed now, if any; `current`: it is this one. */
       installed: z.string().optional(),
       current: z.boolean(),
@@ -442,11 +483,12 @@ export const eventSchema = z
     /** How far `prepare`'s download is, in compressed bytes: at most once
      *  per whole percent of each file. Belongs to no session. */
     event('prepare_progress', {
-      /** `kernel`, `rootfs`, `vz` (macOS) or `agent` (Apple silicon). */
+      /** `kernel`, `rootfs`, `vz` (macOS), `agent` (Apple silicon), or a
+       *  tool layer's name (`codex`). */
       file: z.string(),
       done: z.number().int(),
       total: z.number().int(),
-      /** Over every file of the image. */
+      /** Over every file being downloaded (a file already installed isn't). */
       image_done: z.number().int(),
       image_total: z.number().int(),
     }),

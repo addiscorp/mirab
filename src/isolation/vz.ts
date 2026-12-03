@@ -23,6 +23,7 @@ import type { Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  checkLayersMounted,
   growDisk,
   vsockChannel,
   vsockMembers,
@@ -46,6 +47,9 @@ export interface VzConfig {
   /** Base ext4 image; each VM boots an APFS clone of it. For a macOS guest,
    *  the base macOS disk (`<macos>/disk.img`). */
   rootfs: string
+  /** Tool layers (Linux guests): each a read-only disk of its own, the same
+   *  file for every VM, never cloned and never written. */
+  layers?: { name: string; path: string }[]
   /** A macOS guest (Apple silicon): the base directory `mirab-vz
    *  macos-install` wrote (hardware-model, machine-id, aux.img, disk.img),
    *  provisioned with the guest agent. `kernel` is unused then. */
@@ -189,6 +193,8 @@ export function vzRunArgs(o: {
     macos?: string
   }
   root: string
+  /** Read-only disks after the root: the tool layers. */
+  disks?: string[]
   uds: string
   vmDir: string
   share: string | null
@@ -209,6 +215,7 @@ export function vzRunArgs(o: {
     ...boot,
     '--rootfs',
     o.root,
+    ...(o.disks ?? []).flatMap((d) => ['--disk', d]),
     '--cpus',
     String(o.cfg.vcpus),
     '--memory',
@@ -277,6 +284,8 @@ export async function startVz(
     const args = vzRunArgs({
       cfg: { ...cfg, macos },
       root,
+      // A macOS guest has no layers: they are the Linux image's.
+      disks: macos ? [] : (cfg.layers ?? []).map((l) => l.path),
       uds,
       vmDir,
       share: work === null ? null : share,
@@ -313,6 +322,8 @@ export async function startVz(
         await wait(cfg.macos ? 500 : 5)
       }
     }
+    if (!macos)
+      await checkLayersMounted(open, cfg.layers, join(vmDir, 'serial.log'))
     timings.bootToAgentMs = Date.now() - t1
     log(
       `microVM ready in ${timings.bootToAgentMs} ms (clone ${timings.imageMs} ms)`,

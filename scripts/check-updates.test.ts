@@ -3138,7 +3138,12 @@ describe('agent CLIs update by version and a regenerated lockfile', () => {
   /** A checkout's worth of what checkConsistency reads. */
   function guestTree(dir: string) {
     mkdirSync(join(dir, 'guest-agent'), { recursive: true })
-    for (const f of ['components.json', 'Cargo.toml', 'rootfs.Dockerfile']) {
+    for (const f of [
+      'components.json',
+      'Cargo.toml',
+      'rootfs.Dockerfile',
+      'layers.Dockerfile',
+    ]) {
       cpSync(join(ROOT, 'guest-agent', f), join(dir, 'guest-agent', f))
     }
     cpSync(join(ROOT, 'guest-agent/tools'), join(dir, 'guest-agent/tools'), {

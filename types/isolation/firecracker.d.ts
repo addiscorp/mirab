@@ -5,6 +5,12 @@ export interface FirecrackerConfig {
     kernel: string;
     /** Read-only base image containing mirab-guest-agent and /init-mirab.sh. */
     rootfs: string;
+    /** Tool layers: each a read-only drive of its own, the same file for every
+     *  VM, never copied and never written. */
+    layers?: {
+        name: string;
+        path: string;
+    }[];
     memoryMiB: number;
     vcpus: number;
     /** Guest vsock port the agent listens on. */
@@ -13,6 +19,8 @@ export interface FirecrackerConfig {
     egress: 'auto' | 'block' | 'allow';
 }
 export declare const GUEST_WORK = "/workspace";
+/** The ext4 label of a VM's work drive (guest-agent/init-mirab.sh). */
+export declare const WORK_LABEL = "mirab-work";
 /**
  * The Firecracker to run when isolation.json names none: the one shipped next
  * to the mirab executable (where mirab's packaging will put it), else
@@ -30,6 +38,14 @@ export declare function vsockChannel(uds: string, port: number): Promise<Channel
  * helper follows too).
  */
 export declare function vsockMembers(open: Opener, uds: string, work: string | null, listeners: Server[]): Pick<Isolation, 'guestPath' | 'put' | 'exec' | 'pty' | 'files' | 'onGuestMessage' | 'onGuestConnect'>;
+/** Every tool layer the host attached is mounted in the guest: its init
+ *  (guest-agent/layers.sh) lists the ones it mounted. A layer that isn't
+ *  there (a damaged image, a kernel without squashfs, a rootfs that mounts
+ *  no layers) fails the VM start here, with its name, instead of a task
+ *  finding no `codex` later. */
+export declare function checkLayersMounted(open: Opener, layers: {
+    name: string;
+}[] | undefined, serialLog: string): Promise<void>;
 /** What a VM start may add to the backend's config. */
 export interface VmStartOptions {
     /** Grow this VM's root disk clone to this size before boot (sparse; never

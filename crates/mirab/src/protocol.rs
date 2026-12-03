@@ -368,6 +368,8 @@ pub struct HelloResult {
 pub struct ImageInfoParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -379,8 +381,34 @@ pub struct ImageInfoResult {
     pub download_bytes: i64,
     pub disk_bytes: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<ImageInfoResultFilesItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed: Option<String>,
     pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageInfoResultFilesItem {
+    pub name: String,
+    pub kind: ImageInfoResultFilesItemKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<Vec<String>>,
+    pub wanted: bool,
+    pub installed: bool,
+    pub size: i64,
+    pub disk_bytes: i64,
+    pub download_bytes: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ImageInfoResultFilesItemKind {
+    #[serde(rename = "base")]
+    Base,
+    #[serde(rename = "layer")]
+    Layer,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -517,6 +545,8 @@ pub struct PendingReachGatewaySecretsValue {
 pub struct PrepareParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
