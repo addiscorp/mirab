@@ -1,14 +1,15 @@
-# Guest root filesystem for the microVM backends, any architecture (the
-# docker host's). Same package set and layout as the Firecracker image
-# (blue.git build-ubuntu.sh): Ubuntu 24.04, ca-certificates, git, iproute2,
-# unzip, bun, node, claude, the runtime user, /workspace; plus python3 (fixture
-# agents), busybox (udhcpc for NAT networking) and the tools agent CLIs expect
-# (bash, ripgrep, ssh, procps). One recipe for every platform, vz and
-# Firecracker alike.
+# The base of mirab-guest, the microVM guest image, for any architecture (the
+# docker host's): Ubuntu 24.04, ca-certificates, git, iproute2, unzip, node,
+# the runtime user, /workspace, mirab's guest agent and init; plus python3
+# (fixture agents), busybox (udhcpc for NAT networking) and the tools agent
+# CLIs expect (bash, ripgrep, ssh, procps). One recipe for every platform, vz
+# and Firecracker alike.
+# It holds no agent CLI and no Bun (APS 29 §1): each is a layer of its own
+# (guest-agent/layers.Dockerfile), attached to a VM as a read-only disk and
+# mounted at /opt/tools/<name> by init (guest-agent/layers.sh).
 # scripts/build-vm-guest.sh turns it into an ext4 image without root on the host.
 # Every pinned version, package list and sha256 comes from
-# guest-agent/components.json via scripts/guest-components.ts (APS 29); the
-# agent CLIs come from their lockfiles in guest-agent/tools/<name>/.
+# guest-agent/components.json via scripts/guest-components.ts (APS 29).
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 ARG BASE_PACKAGES
@@ -17,19 +18,7 @@ RUN : "${BASE_PACKAGES:?BASE_PACKAGES build arg required (see guest-agent/compon
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     $BASE_PACKAGES \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
-# Pinned: the station's TLS checks rely on this Bun (1.4 sends no
-# encrypted ClientHello). Digests from the release's SHASUMS256.txt.
-ARG BUN_VERSION
-ARG BUN_SHA256_X64
-ARG BUN_SHA256_ARM64
-RUN : "${BUN_VERSION:?BUN_VERSION build arg required}" \
- && arch=$(uname -m | sed 's/x86_64/x64/;s/aarch64/aarch64/') \
- && case "$arch" in x64) sum=$BUN_SHA256_X64 ;; aarch64) sum=$BUN_SHA256_ARM64 ;; *) echo "no pinned bun for $arch" >&2; exit 1 ;; esac \
- && : "${sum:?BUN_SHA256 build arg required for $arch}" \
- && curl -fsSL -o /tmp/bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${arch}.zip" \
- && echo "$sum  /tmp/bun.zip" | sha256sum -c - \
- && unzip -p /tmp/bun.zip "*/bun" > /usr/local/bin/bun && chmod 755 /usr/local/bin/bun && rm /tmp/bun.zip
-# Node, for agent CLIs that ship on npm. Digests from the release's SHASUMS256.txt.
+# Node, for programs a task brings that ship on npm. Digests from the release's SHASUMS256.txt.
 ARG NODE_VERSION
 ARG NODE_SHA256_X64
 ARG NODE_SHA256_ARM64
@@ -41,50 +30,12 @@ RUN : "${NODE_VERSION:?NODE_VERSION build arg required}" \
  && echo "$sum  /tmp/node.tar.xz" | sha256sum -c - \
  && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --exclude='*/CHANGELOG.md' --exclude='*/README.md' --exclude='*/LICENSE' \
  && rm /tmp/node.tar.xz
-# The agent CLIs, each installed the way its makers ship it: their own npm
-# package, with its launcher, its per-platform package (optionalDependencies:
-# only this machine's os/cpu/libc build is installed) and nothing copied out
-# by hand. Bun installs guest-agent/tools/<name>/ into /opt/tools/<name> from
-# its bun.lock (--frozen-lockfile: every package at the locked version and
-# sha512 integrity, or the build stops), one layer per tool (APS 29), and puts
-# the tool's own bin on PATH. No install script runs: each package.json has
-# "trustedDependencies": [] (absent, Bun would run the scripts of packages on
-# its built-in list) and the install says --ignore-scripts as well.
-# scripts/build-vm-guest.sh then checks the installed packages are exactly
-# the lockfile's for this platform, and that each CLI makes a tool call
-# (guest-agent/tools-check.sh).
-#
-# Codex (#107): Ava's subscription tasks run it on the person's own ChatGPT
-# sign-in, which arrives with the task (secret_files) and goes with the VM. Its
-# platform package carries codex, codex-code-mode-host (every tool call runs
-# through it), rg and bwrap side by side. Its JS launcher runs on the image's
-# Bun, not Node (APS 29 §3), and execs the native codex.
-COPY tools/codex/package.json tools/codex/bun.lock /opt/tools/codex/
-RUN cd /opt/tools/codex \
- && BUN_INSTALL_CACHE_DIR=/tmp/bun-cache bun install --frozen-lockfile --production --ignore-scripts --no-progress \
- && rm -rf /tmp/bun-cache \
- && printf '#!/bin/sh\nexec /usr/local/bin/bun /opt/tools/codex/node_modules/@openai/codex/bin/codex.js "$@"\n' > /usr/local/bin/codex \
- && chmod 755 /usr/local/bin/codex
-# Claude Code: agents run it on the person's own subscription, its token added
-# by the station on the way out (never in the VM). Bun links its bin straight
-# to the platform package's native binary; the package's postinstall (which
-# would copy that binary over the bin/claude.exe stub) does not run.
-COPY tools/claude/package.json tools/claude/bun.lock /opt/tools/claude/
-RUN cd /opt/tools/claude \
- && BUN_INSTALL_CACHE_DIR=/tmp/bun-cache bun install --frozen-lockfile --production --ignore-scripts --no-progress \
- && rm -rf /tmp/bun-cache \
- && ln -s /opt/tools/claude/node_modules/.bin/claude /usr/local/bin/claude
-# Neither CLI updates itself: a version moves only through its lockfile.
-# Claude Code reads managed settings from /etc/claude-code for every session;
-# Codex reads /etc/codex/config.toml even with --ignore-user-config.
-RUN mkdir -p /etc/claude-code /etc/codex \
- && printf '{\n  "env": { "DISABLE_AUTOUPDATER": "1" }\n}\n' > /etc/claude-code/managed-settings.json \
- && printf 'check_for_update_on_startup = false\n' > /etc/codex/config.toml
 # _apt is apt's own user: downloads run as it, not root.
 RUN printf 'root:x:0:0:root:/root:/bin/sh\nruntime:x:1000:1000:mirab runtime:/workspace:/bin/sh\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n' > /etc/passwd \
  && printf 'root:x:0:\nruntime:x:1000:\nnogroup:x:65534:\n' > /etc/group \
- && mkdir -p /workspace /artifacts /toolchain \
+ && mkdir -p /workspace /artifacts /toolchain /opt/tools /usr/local/lib/mirab \
  && printf '[safe]\n\tdirectory = *\n' > /etc/gitconfig
 COPY init-mirab.sh /init-mirab.sh
+COPY layers.sh /usr/local/lib/mirab/layers.sh
 COPY mirab-guest-agent /usr/local/bin/mirab-guest-agent
-RUN chmod 755 /init-mirab.sh /usr/local/bin/mirab-guest-agent
+RUN chmod 755 /init-mirab.sh /usr/local/lib/mirab/layers.sh /usr/local/bin/mirab-guest-agent

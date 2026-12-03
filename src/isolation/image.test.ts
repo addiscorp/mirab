@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { createHash, generateKeyPairSync } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import {
   chmod,
   cp,
@@ -223,7 +223,6 @@ describe('published VM image', () => {
       key,
       contents: { 'darwin-arm64': arm },
       edit: (m) => void delete m.platforms['darwin-arm64']!.agent,
-      tamper: (d) => rm(join(d, 'darwin-arm64', 'mirab-guest-agent.gz')),
     })
     bucket = files
     setLatest(bucket, V1)
@@ -260,11 +259,13 @@ describe('published VM image', () => {
     // Same unpacked bytes and size, different gzip stream: only the signed
     // sha256 can tell.
     await publish(V1, {
-      tamper: (dir) =>
-        writeFile(
-          join(dir, platform, `${roles.rootfs}.gz`),
+      tamper: async (dir) => {
+        const m = JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8'))
+        await writeFile(
+          join(dir, m.platforms[platform].rootfs.file),
           sameBytesOtherStream(contents.rootfs!),
-        ),
+        )
+      },
     })
     const dir = await configDir()
     await expect(ensureVmImage(at(dir))).rejects.toThrow(
@@ -727,8 +728,8 @@ describe('per-protocol latest: a protocol bump leaves older mirabs an image', ()
     // Bumping either without the other fails here on purpose (see
     // MIN_MIRAB_BY_PROTOCOL): an older mirab's pointer must never lead to an
     // image it can't run.
-    expect(MIN_MIRAB_BY_PROTOCOL).toEqual({ 2: '0.2.3' })
-    expect(GUEST_PROTOCOL).toBe(2)
+    expect(MIN_MIRAB_BY_PROTOCOL).toEqual({ 2: '0.2.3', 3: '0.2.3' })
+    expect(GUEST_PROTOCOL).toBe(3)
   })
 })
 
@@ -767,6 +768,27 @@ describe('more checks', () => {
     expect(existsSync(vmImagePaths(dir).record)).toBe(false)
   })
 
+  test('a file that is mostly zeros (the base rootfs) is installed sparse: the same bytes, a fraction of the disk', async () => {
+    bucket = new Map()
+    // A 3 GiB rootfs holds a few hundred MB; here, 96 MiB holding two bits
+    // of data far apart (APFS only leaves a hole for a long run of zeros),
+    // ending in a hole, and then ending in data.
+    const image = Buffer.alloc(96 * 1024 * 1024)
+    image.write('a superblock', 1024)
+    image.write('a file, far in', 64 * 1024 * 1024 + 123)
+    for (const tail of [false, true]) {
+      const rootfs = tail ? Buffer.concat([image, Buffer.from('end')]) : image
+      await publish(tail ? V2 : V1, { contents: { ...contents, rootfs } })
+      const dir = await configDir()
+      expect(await ensureVmImage(at(dir))).toBe('downloaded')
+      const path = vmImagePaths(dir).rootfs
+      expect((await readFile(path)).equals(rootfs)).toBe(true)
+      const st = statSync(path)
+      expect(st.size).toBe(rootfs.length)
+      expect(st.blocks * 512).toBeLessThan(rootfs.length / 4)
+    }
+  })
+
   test('components.json is in the signed manifest', async () => {
     const dir = await mkdtemp(join(root, 'comp-'))
     await writeFile(join(dir, 'components.json'), '{"a":1}\n')
@@ -792,10 +814,10 @@ describe('more checks', () => {
       version: V1,
       compatible: true,
       current: false,
-      downloadBytes: Object.keys(roles).reduce(
-        (n, r) => n + bucket.get(`${V1}/${platform}/${roles[r]}.gz`)!.length,
-        0,
-      ),
+      downloadBytes: Object.values(
+        JSON.parse(bucket.get(`${V1}/manifest.json`)!.toString('utf8'))
+          .platforms[platform] as Record<string, { file?: string }>,
+      ).reduce((n, e) => n + (e.file ? bucket.get(e.file)!.length : 0), 0),
       diskBytes: Object.values(contents).reduce((n, b) => n + b.length, 0),
     })
     expect(
@@ -1122,7 +1144,9 @@ describe('mirab-vz ships with mirab on a Mac', () => {
     const o = at(config, { platform: 'darwin-arm64', bundledVz: bundled })
     expect(await ensureVmImage(o)).toBe('downloaded')
     expect(requests.some((r) => r.includes('mirab-vz'))).toBe(false)
-    expect(requests).toContain(`${V1}/darwin-arm64/rootfs.ext4.gz`)
+    expect(
+      requests.some((r) => /^blobs\/[0-9a-f]{64}\/rootfs\.ext4\.gz$/.test(r)),
+    ).toBe(true)
     const paths = vmImagePaths(config)
     expect(existsSync(paths.vz)).toBe(false)
     expect(existsSync(paths.kernel)).toBe(true)

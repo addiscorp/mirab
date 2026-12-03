@@ -99,6 +99,13 @@
               "properties": {
                 "version": {
                   "type": "string"
+                },
+                "programs": {
+                  "maxItems": 64,
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               },
               "additionalProperties": false
@@ -147,6 +154,13 @@
               "properties": {
                 "version": {
                   "type": "string"
+                },
+                "programs": {
+                  "maxItems": 64,
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               },
               "additionalProperties": false
@@ -172,6 +186,64 @@
                   "type": "integer",
                   "minimum": -9007199254740991,
                   "maximum": 9007199254740991
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "base",
+                          "layer"
+                        ]
+                      },
+                      "version": {
+                        "type": "string"
+                      },
+                      "requires": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "wanted": {
+                        "type": "boolean"
+                      },
+                      "installed": {
+                        "type": "boolean"
+                      },
+                      "size": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      },
+                      "disk_bytes": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      },
+                      "download_bytes": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "kind",
+                      "wanted",
+                      "installed",
+                      "size",
+                      "disk_bytes",
+                      "download_bytes"
+                    ],
+                    "additionalProperties": false
+                  }
                 },
                 "installed": {
                   "type": "string"

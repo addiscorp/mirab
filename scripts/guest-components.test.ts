@@ -15,6 +15,7 @@ import {
   dockerBuildArgs,
   getComponent,
   kernelSpec,
+  layerSpecs,
   loadGuestComponents,
   checkInstalled,
   expectedInstalled,
@@ -37,7 +38,12 @@ function guestCopy(prefix: string): string {
   mkdirSync(tmpRoot, { recursive: true })
   const dir = mkdtempSync(join(tmpRoot, prefix))
   mkdirSync(join(dir, 'guest-agent'), { recursive: true })
-  for (const f of ['components.json', 'Cargo.toml', 'rootfs.Dockerfile']) {
+  for (const f of [
+    'components.json',
+    'Cargo.toml',
+    'rootfs.Dockerfile',
+    'layers.Dockerfile',
+  ]) {
     cpSync(join(ROOT, 'guest-agent', f), join(dir, 'guest-agent', f))
   }
   for (const t of toolSpecs(loadGuestComponents())) {
@@ -62,7 +68,17 @@ describe('guest-agent/components.json inventory', () => {
   test('validates cleanly, pins digests, and supplies build args without hardcoding today’s versions', () => {
     expect(() => checkConsistency(ROOT)).not.toThrow()
     const inv = loadGuestComponents()
-    const args = dockerBuildArgs(inv)
+    const both = dockerBuildArgs(inv)
+    const args = { ...both.rootfs, ...both.layers }
+    // Bun is a layer's, not the base's: the base's Dockerfile gets no BUN_*.
+    expect(
+      Object.keys(both.rootfs).filter((k) => k.startsWith('BUN_')),
+    ).toEqual([])
+    expect(Object.keys(both.layers)).toEqual([
+      'BUN_VERSION',
+      'BUN_SHA256_X64',
+      'BUN_SHA256_ARM64',
+    ])
     const ubuntu = getComponent(inv, 'ubuntu')
     const bun = getComponent(inv, 'bun')
     const node = getComponent(inv, 'node')
@@ -183,21 +199,29 @@ describe('guest-agent/components.json inventory', () => {
 
   test('the Dockerfile installs each tool from its lockfile, or the check refuses', () => {
     const dockerfile = readFileSync(
-      join(ROOT, 'guest-agent/rootfs.Dockerfile'),
+      join(ROOT, 'guest-agent/layers.Dockerfile'),
       'utf8',
     )
     for (const id of ['claude', 'codex']) {
       expect(dockerfile).toContain(
-        `COPY tools/${id}/package.json tools/${id}/bun.lock /opt/tools/${id}/`,
+        `FROM bun AS ${id}\nCOPY tools/${id}/package.json tools/${id}/bun.lock /opt/tools/${id}/`,
       )
     }
-    // Claude Code's bin is its native binary; Codex's JS launcher runs on Bun.
+    // Each layer names its own command, in .mirab/bin (layers.sh links it
+    // into /usr/local/bin when the layer mounts). Claude Code's bin is its
+    // native binary; Codex's JS launcher runs on Bun.
     expect(dockerfile).toContain(
-      'ln -s /opt/tools/claude/node_modules/.bin/claude /usr/local/bin/claude',
+      'ln -s ../../node_modules/.bin/claude .mirab/bin/claude',
     )
     expect(dockerfile).toContain(
-      `printf '#!/bin/sh\\nexec /usr/local/bin/bun /opt/tools/codex/node_modules/@openai/codex/bin/codex.js "$@"\\n' > /usr/local/bin/codex`,
+      `printf '#!/bin/sh\\nexec /usr/local/bin/bun /opt/tools/codex/node_modules/@openai/codex/bin/codex.js "$@"\\n' > .mirab/bin/codex`,
     )
+    // The base holds none of it.
+    const base = readFileSync(
+      join(ROOT, 'guest-agent/rootfs.Dockerfile'),
+      'utf8',
+    )
+    expect(base).not.toMatch(/^(COPY|RUN).*(tools\/|bun)/m)
     // Install scripts off twice over while no package is trusted.
     expect(toolInstallCommand([])).toBe(
       'bun install --frozen-lockfile --production --ignore-scripts',
@@ -210,7 +234,7 @@ describe('guest-agent/components.json inventory', () => {
       [
         'no COPY of the lockfile',
         (d) =>
-          edit(d, 'guest-agent/rootfs.Dockerfile', (s) =>
+          edit(d, 'guest-agent/layers.Dockerfile', (s) =>
             s.replace(
               'COPY tools/codex/package.json tools/codex/bun.lock /opt/tools/codex/',
               'COPY tools/codex/package.json /opt/tools/codex/',
@@ -221,10 +245,10 @@ describe('guest-agent/components.json inventory', () => {
       [
         'an install that may rewrite the lockfile',
         (d) =>
-          edit(d, 'guest-agent/rootfs.Dockerfile', (s) =>
+          edit(d, 'guest-agent/layers.Dockerfile', (s) =>
             s.replace(
-              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && ln -s /opt/tools/claude',
-              'bun install --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && ln -s /opt/tools/claude',
+              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc/claude-code',
+              'bun install --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc/claude-code',
             ),
           ),
         /must include 'bun install --frozen-lockfile --production --ignore-scripts'/,
@@ -232,10 +256,10 @@ describe('guest-agent/components.json inventory', () => {
       [
         'install scripts left on',
         (d) =>
-          edit(d, 'guest-agent/rootfs.Dockerfile', (s) =>
+          edit(d, 'guest-agent/layers.Dockerfile', (s) =>
             s.replace(
-              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && printf',
-              'bun install --frozen-lockfile --production --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && printf',
+              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc/codex',
+              'bun install --frozen-lockfile --production --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc/codex',
             ),
           ),
         /must include 'bun install --frozen-lockfile --production --ignore-scripts'/,
@@ -243,10 +267,10 @@ describe('guest-agent/components.json inventory', () => {
       [
         'Codex back on Node',
         (d) =>
-          edit(d, 'guest-agent/rootfs.Dockerfile', (s) =>
+          edit(d, 'guest-agent/layers.Dockerfile', (s) =>
             s.replace(
-              /&& printf '#!\/bin\/sh.*\/usr\/local\/bin\/codex \\\n/,
-              '&& ln -s /opt/tools/codex/node_modules/.bin/codex /usr/local/bin/codex \\\n',
+              /&& printf '#!\/bin\/sh.*\.mirab\/bin\/codex \\\n/,
+              '&& ln -s ../../node_modules/.bin/codex .mirab/bin/codex \\\n',
             ),
           ),
         /must include 'printf/,
@@ -257,11 +281,40 @@ describe('guest-agent/components.json inventory', () => {
           mkdirSync(join(d, 'guest-agent/tools/agy'))
           edit(
             d,
-            'guest-agent/rootfs.Dockerfile',
+            'guest-agent/layers.Dockerfile',
             (s) => s + 'COPY tools/agy/package.json /opt/tools/agy/\n',
           )
         },
         /tools\/agy/,
+      ],
+      [
+        'a tool left out of the assembled stage (the image check would not see it)',
+        (d) =>
+          edit(d, 'guest-agent/layers.Dockerfile', (s) =>
+            s.replace(
+              'COPY --from=codex /opt/tools/codex /opt/tools/codex\n',
+              '',
+            ),
+          ),
+        /assembled stage must COPY --from=codex/,
+      ],
+      [
+        'a layer that does not say its name (init could not mount it)',
+        (d) =>
+          edit(d, 'guest-agent/layers.Dockerfile', (s) =>
+            s.replace(" && printf 'codex\\n' > .mirab/name", ' && true'),
+          ),
+        /must include 'printf 'codex\\n' > \.mirab\/name'/,
+      ],
+      [
+        'a tool, or Bun, put back in the base',
+        (d) =>
+          edit(
+            d,
+            'guest-agent/rootfs.Dockerfile',
+            (s) => s + 'RUN curl -fsSL https://bun.sh/install | bash\n',
+          ),
+        /rootfs\.Dockerfile is the base: Bun and the agent CLIs are layers/,
       ],
     ]
     for (const [, breakIt, error] of cases) {
@@ -447,7 +500,7 @@ describe('guest-agent/components.json inventory', () => {
       const args = dockerBuildArgs(
         loadGuestComponents(join(dir, 'guest-agent/components.json')),
       )
-      expect(args.NODE_VERSION).toBe('24.99.0')
+      expect(args.rootfs.NODE_VERSION).toBe('24.99.0')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -485,13 +538,67 @@ describe('guest-agent/components.json inventory', () => {
     }
   })
 
-  test('rejects hardcoded ARG defaults in rootfs.Dockerfile', () => {
-    const dir = guestCopy('inv-drift-')
+  test('rejects hardcoded ARG defaults in either Dockerfile', () => {
+    for (const [file, arg] of [
+      ['layers.Dockerfile', 'ARG BUN_VERSION'],
+      ['rootfs.Dockerfile', 'ARG NODE_VERSION'],
+    ] as const) {
+      const dir = guestCopy('inv-drift-')
+      try {
+        edit(dir, `guest-agent/${file}`, (s) => s.replace(arg, `${arg}=1.4.3`))
+        expect(() => checkConsistency(dir)).toThrow(/must not hardcode default/)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  })
+
+  test('Bun and each agent CLI is a layer; a layer needs only other layers, and one that starts on Bun needs bun', () => {
+    const inv = loadGuestComponents()
+    expect(layerSpecs(inv)).toEqual([
+      { name: 'bun', version: getComponent(inv, 'bun').version, requires: [] },
+      {
+        name: 'claude',
+        version: getComponent(inv, 'claude').version,
+        requires: [],
+      },
+      {
+        name: 'codex',
+        version: getComponent(inv, 'codex').version,
+        requires: ['bun'],
+      },
+    ])
+    mkdirSync(tmpRoot, { recursive: true })
+    const dir = mkdtempSync(join(tmpRoot, 'inv-layers-'))
+    const p = join(dir, 'components.json')
+    const broken = (f: (i: GuestComponents) => void) => {
+      const next = structuredClone(inv)
+      f(next)
+      writeFileSync(p, JSON.stringify(next, null, 2))
+      return () => loadGuestComponents(p)
+    }
     try {
-      edit(dir, 'guest-agent/rootfs.Dockerfile', (s) =>
-        s.replace('ARG BUN_VERSION', 'ARG BUN_VERSION=1.4.3'),
+      expect(broken((i) => void delete getComponent(i, 'bun').layer)).toThrow(
+        /component bun must be a layer/,
       )
-      expect(() => checkConsistency(dir)).toThrow(/must not hardcode default/)
+      expect(
+        broken((i) => void delete getComponent(i, 'claude').layer),
+      ).toThrow(/component claude must be a layer/)
+      expect(
+        broken((i) => void (getComponent(i, 'codex').layer = { requires: [] })),
+      ).toThrow(/codex starts with Bun .* must require 'bun'/)
+      expect(
+        broken(
+          (i) =>
+            void (getComponent(i, 'claude').layer = { requires: ['deno'] }),
+        ),
+      ).toThrow(/claude requires 'deno', which is not another layer/)
+      expect(
+        broken((i) => void (getComponent(i, 'node').layer = { requires: [] })),
+      ).not.toThrow()
+      expect(
+        broken((i) => void (getComponent(i, 'linux').layer = { requires: [] })),
+      ).toThrow(/only a runtime or a program is a layer/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

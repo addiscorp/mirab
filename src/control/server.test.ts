@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { existsSync, readdirSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { gzipSync } from 'node:zlib'
@@ -133,6 +133,9 @@ const offline = 'http://127.0.0.1:9' // discard port: connection refused
 const key = throwawayKey()
 const VERSION = versionAt(1_796_225_574)
 
+/** Where the bucket serves the rootfs: under its sha256 (set by publish). */
+let rootfsBlob = ''
+
 /** Publish mirab-guest VERSION on the stand-in bucket, latest pointing at it;
  *  `corrupt` swaps the rootfs for the same bytes and size gzipped
  *  differently (only its sha256 tells). */
@@ -142,9 +145,11 @@ async function publish(dir: string, corrupt = false) {
     key,
     contents: { [platform]: contents },
     tamper: async (d) => {
+      rootfsBlob = JSON.parse(await readFile(join(d, 'manifest.json'), 'utf8'))
+        .platforms[platform].rootfs.file
       if (corrupt)
         await writeFile(
-          join(d, platform, `${names.rootfs}.gz`),
+          join(d, rootfsBlob),
           sameBytesOtherStream(contents.rootfs!),
         )
     },
@@ -465,17 +470,22 @@ describe('mirab control', () => {
       waiting.finally(() => (settled = true)).catch(() => {})
       await new Promise((r) => setTimeout(r, 300))
       expect(settled).toBe(false) // it waits on the live holder
-      for (const name of ['vmlinux', 'rootfs.ext4', 'image.json'])
-        await writeFile(
-          join(paths.dir, name),
-          await readFile(join(vmImagePaths(other).dir, name)),
-        )
+      // The store first, the record last: as an install does.
+      await cp(
+        join(vmImagePaths(other).dir, 'store'),
+        join(paths.dir, 'store'),
+        {
+          recursive: true,
+        },
+      )
+      await writeFile(
+        join(paths.dir, 'image.json'),
+        await readFile(join(vmImagePaths(other).dir, 'image.json')),
+      )
       await rm(join(paths.dir, '.lock'))
       expect(await waiting).toBe('installed')
       expect(bucketRequests).toEqual([])
-      expect(readdirSync(paths.dir).sort()).toEqual(
-        ['image.json', 'rootfs.ext4', 'vmlinux'].sort(),
-      )
+      expect(readdirSync(paths.dir).sort()).toEqual(['image.json', 'store'])
     } finally {
       holder.kill()
       await rm(root, { recursive: true, force: true })
@@ -487,7 +497,7 @@ describe('mirab control', () => {
     const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
     try {
       await publish(join(root, 'bucket'))
-      const rootfs = `${VERSION}/${platform}/${names.rootfs}.gz`
+      const rootfs = rootfsBlob
       serving.set(rootfs, 'hang')
       const gaveUp = new Promise<void>((r) => (onAbandon = r))
       const config = join(root, 'config')
@@ -557,7 +567,7 @@ describe('mirab control', () => {
       )
       expect(resultOf(out, 2)).toMatchObject({ available: true })
       expect(readdirSync(paths.dir).sort()).toEqual(
-        ['image.json', live, 'rootfs.ext4', 'vmlinux'].sort(),
+        ['image.json', live, 'store'].sort(),
       )
       await rm(join(paths.dir, live), { recursive: true })
       // Installed already: a dead process's stage left since is swept with
@@ -584,9 +594,10 @@ describe('mirab control', () => {
     try {
       await publish(join(root, 'bucket'))
       const config = join(root, 'config')
-      const paths = vmImagePaths(config)
       for (const damage of ['cut', 'empty'] as const) {
         await talk([hello, { id: 2, op: 'prepare' }], config, machine(base))
+        // Where the installed files are, by the record as it stands.
+        const paths = vmImagePaths(config)
         const whole = await readFile(paths.record, 'utf8')
         // A power cut mid-install: half-written files, a record cut short.
         await writeFile(paths.kernel, 'half')
@@ -615,9 +626,11 @@ describe('mirab control', () => {
         expect(JSON.parse(await readFile(paths.record, 'utf8')).source).toBe(
           'release',
         )
-        expect((await readFile(paths.rootfs)).equals(contents.rootfs!)).toBe(
-          true,
-        )
+        expect(
+          (await readFile(vmImagePaths(config).rootfs)).equals(
+            contents.rootfs!,
+          ),
+        ).toBe(true)
       }
     } finally {
       await rm(root, { recursive: true, force: true })
@@ -629,7 +642,7 @@ describe('mirab control', () => {
     const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
     try {
       await publish(join(root, 'bucket'))
-      serving.set(`${VERSION}/${platform}/${names.rootfs}.gz`, 'cut')
+      serving.set(rootfsBlob, 'cut')
       const config = join(root, 'config')
       const out = await talk(
         [hello, { id: 2, op: 'prepare' }],
@@ -651,7 +664,7 @@ describe('mirab control', () => {
     const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
     try {
       await publish(join(root, 'bucket'))
-      const rootfs = `${VERSION}/${platform}/${names.rootfs}.gz`
+      const rootfs = rootfsBlob
       bucket.set(
         rootfs,
         Buffer.concat([bucket.get(rootfs)!, Buffer.alloc(64 * 1024)]),
@@ -731,6 +744,124 @@ describe('mirab control', () => {
       expect(
         JSON.parse(await readFile(vmImagePaths(config).record, 'utf8')).version,
       ).toBe(VERSION)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('image_info and prepare take `programs`: one provider turned on fetches its layer (and what it needs), not the others', async () => {
+    await mkdir(resolve('.tmp'), { recursive: true })
+    const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
+    try {
+      const layer = (name: string, requires: string[] = []) => ({
+        name,
+        requires,
+        version: '1.2.3',
+        bytes: Buffer.from(`hsqs the ${name} layer `.repeat(10_000)),
+      })
+      bucket = new Map(
+        await publishGuest(join(root, 'bucket'), {
+          version: VERSION,
+          key,
+          contents: { [platform]: contents },
+          layers: {
+            [platform]: [
+              layer('bun'),
+              layer('claude'),
+              layer('codex', ['bun']),
+            ],
+          },
+        }),
+      )
+      setLatest(bucket, VERSION)
+      const sizes = Object.fromEntries(
+        (
+          JSON.parse(bucket.get(`${VERSION}/manifest.json`)!.toString('utf8'))
+            .platforms[platform].layers as { name: string; size: number }[]
+        ).map((l) => [l.name, l.size]),
+      )
+      const config = join(root, 'config')
+      bucketRequests = []
+      const out = await talk(
+        [
+          hello,
+          { id: 2, op: 'image_info', params: {} },
+          { id: 3, op: 'image_info', params: { programs: ['codex'] } },
+          { id: 4, op: 'prepare', params: { programs: ['codex'] } },
+        ],
+        config,
+        machine(base),
+      )
+      for (const id of [2, 3, 4]) {
+        const parsed = operations[
+          id === 4 ? 'prepare' : 'image_info'
+        ].result.safeParse(resultOf(out, id))
+        expect(parsed.error?.message).toBeUndefined()
+      }
+      const layersOf = (id: number) =>
+        (resultOf(out, id).files as Record<string, any>[])
+          .filter((f) => f.kind === 'layer')
+          .map((f) => [f.name, f.wanted, f.download_bytes])
+      // Every layer by default; with codex named, codex and the bun it needs.
+      expect(layersOf(2)).toEqual([
+        ['bun', true, sizes.bun],
+        ['claude', true, sizes.claude],
+        ['codex', true, sizes.codex],
+      ])
+      expect(layersOf(3)).toEqual([
+        ['bun', true, sizes.bun],
+        ['claude', false, 0],
+        ['codex', true, sizes.codex],
+      ])
+      expect(
+        resultOf(out, 2).download_bytes - resultOf(out, 3).download_bytes,
+      ).toBe(sizes.claude)
+      expect(
+        (resultOf(out, 3).files as Record<string, any>[]).find(
+          (f) => f.name === 'codex',
+        ),
+      ).toMatchObject({ version: '1.2.3', requires: ['bun'], installed: false })
+      expect(resultOf(out, 4)).toMatchObject({ available: true })
+      expect(vmImagePaths(config).layers.map((l) => l.name)).toEqual([
+        'bun',
+        'codex',
+      ])
+      expect(bucketRequests.some((r) => r.endsWith('/claude.sqfs'))).toBe(false)
+      // Progress names each file downloaded, the layers by their names.
+      expect(
+        [
+          ...new Set(
+            out
+              .filter((f) => f.event === 'prepare_progress')
+              .map((f) => f.file),
+          ),
+        ].sort(),
+      ).toEqual(['bun', 'codex', 'kernel', 'rootfs'])
+      // Turning Claude on later fetches only its layer.
+      bucketRequests = []
+      const later = await talk(
+        [
+          hello,
+          { id: 2, op: 'image_info', params: { programs: ['claude'] } },
+          { id: 3, op: 'prepare', params: { programs: ['claude'] } },
+        ],
+        config,
+        machine(base),
+      )
+      expect(resultOf(later, 2)).toMatchObject({
+        download_bytes: sizes.claude,
+        installed: VERSION,
+        current: false,
+      })
+      expect(resultOf(later, 3)).toMatchObject({ available: true })
+      expect(bucketRequests.filter((r) => r.startsWith('blobs/'))).toHaveLength(
+        1,
+      )
+      expect(vmImagePaths(config).layers.map((l) => l.name)).toEqual([
+        'bun',
+        'claude',
+        'codex',
+      ])
     } finally {
       await rm(root, { recursive: true, force: true })
     }

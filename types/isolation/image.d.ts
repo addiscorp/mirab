@@ -48,9 +48,16 @@ export declare const bundledVz: () => string | undefined;
  *  with mirab, else the published one in <config dir>/vm when it was
  *  fetched, else `mirab-vz` on PATH (scripts/build-vz-helper.sh). */
 export declare function defaultVz(configDir: string, bundled?: string | undefined): string;
-/** Where the guest kernel, rootfs, (macOS) vz helper and macOS guest agent live, published or
- *  built by `bun run vm:image`; `vm` uses them when isolation.json names no
- *  other files. */
+/** A tool layer to attach to a VM: a read-only image for /opt/tools/<name>. */
+export interface VmLayer {
+    name: string;
+    path: string;
+}
+/** Where the guest kernel, rootfs, tool layers, (macOS) vz helper and macOS
+ *  guest agent are right now, published or built by `bun run vm:image`; `vm`
+ *  uses them when isolation.json names no other files. Read once per VM
+ *  start: it is the record (image.json) as it stands, and an install that
+ *  finishes afterwards changes none of these files. */
 export declare function vmImagePaths(configDir: string): {
     dir: string;
     kernel: string;
@@ -58,8 +65,13 @@ export declare function vmImagePaths(configDir: string): {
     vz: string;
     /** The guest agent macOS guests run (mirab image pull macos installs it). */
     agent: string;
+    /** The installed tool layers, each attached to a VM read-only. */
+    layers: VmLayer[];
     record: string;
 };
+/** `path` is one mirab manages in <config dir>/vm (a hand build's file, or
+ *  one in the store), not a kernel or rootfs of the owner's own. */
+export declare function managedVmPath(configDir: string, path: string): boolean;
 /** The VM platforms mirab-guest publishes, and the file each role is built as. */
 export declare const VM_PLATFORMS: {
     readonly 'linux-x64': {
@@ -111,10 +123,31 @@ export interface ReleaseTrust {
 /** The mirab-guest version installed in <config dir>/vm, if any. */
 export declare function installedGuestVersion(configDir: string): string | undefined;
 /** A published image this mirab can run is installed and intact (cheap:
- *  sizes); `version` asks for that mirab-guest version only. */
+ *  sizes); `version` asks for that mirab-guest version only, `programs` for
+ *  those tools' layers too. */
 export declare function releaseImageInstalled(configDir: string, platform?: "darwin-arm64" | "darwin-x64" | "linux-x64" | undefined, o?: {
     version?: string;
+    programs?: readonly string[];
 } & ReleaseTrust): boolean;
+/** One file of an image, for `image_info`: a base file or a tool layer. */
+export interface GuestImageFile {
+    /** `kernel`, `rootfs`, `vz`, `agent`, or a layer's name (`codex`). */
+    name: string;
+    kind: 'base' | 'layer';
+    /** A layer's tool version, and the layers it needs beside it. */
+    version?: string;
+    requires?: string[];
+    /** `prepare` (with the same `programs`) would have it installed. */
+    wanted: boolean;
+    /** It is in the store already: nothing to download for it. */
+    installed: boolean;
+    /** Its size as downloaded, and on disk. */
+    size: number;
+    diskBytes: number;
+    /** What `prepare` would download for it: `size`, or 0 when it is
+     *  installed or not wanted. */
+    downloadBytes: number;
+}
 /** What `prepare` would fetch, without fetching the files: the control
  *  protocol's `image_info`. */
 export interface GuestImageInfo {
@@ -124,19 +157,25 @@ export interface GuestImageInfo {
     compatible: boolean;
     /** Why not, or why `prepare` would keep the installed image instead. */
     detail?: string;
-    /** Compressed bytes to download, and bytes on disk once unpacked, for
+    /** Compressed bytes `prepare` would download (only the files this machine
+     *  lacks), and bytes on disk of everything it would have installed, for
      *  this machine's platform (without a mirab-vz this copy ships itself). */
     downloadBytes: number;
     diskBytes: number;
-    /** The version installed now, if any; `current`: it is this one. */
+    /** The base files and every layer of the version, each with its share. */
+    files: GuestImageFile[];
+    /** The version installed now, if any; `current`: it is this one, with
+     *  nothing left to download. */
     installed?: string;
     current: boolean;
 }
 /** Resolve the version `prepare` would install and read its signed manifest
- *  (no image file is fetched). Throws VmImageError as `prepare` would. */
+ *  (no image file is fetched). `programs`: as `prepare` takes it. Throws
+ *  VmImageError as `prepare` would. */
 export declare function guestImageInfo(o: {
     configDir: string;
     version?: string;
+    programs?: readonly string[];
     platform?: VmPlatform;
     base?: string;
 } & ReleaseTrust): Promise<GuestImageInfo>;
@@ -150,6 +189,12 @@ export interface EnsureOptions extends ReleaseTrust {
     /** Look for a newer `latest` even with a usable image installed (`prepare`
      *  does; a VM start doesn't, and runs offline). */
     update?: boolean;
+    /** The tools whose layers must be installed (`codex`), each with the
+     *  layers it requires; a name that is no layer of the image is ignored.
+     *  Layers already installed stay, and move to the new version with the
+     *  rest. Default: every layer when something is downloaded (`prepare`, or
+     *  the first VM start), and whatever is installed otherwise. */
+    programs?: readonly string[];
     /** Default: this machine's; null: a machine with no published image. */
     platform?: VmPlatform | null;
     /** The mirab-guest root (GUEST_RELEASES); tests point it at a fake. */
@@ -167,19 +212,21 @@ export interface EnsureOptions extends ReleaseTrust {
 }
 /** How far a download is, in compressed bytes (what crosses the network). */
 export interface VmImageProgress {
-    role: VmRole;
+    /** The file: `kernel`, `rootfs`, `vz`, `agent`, or a layer's name. */
+    role: string;
     done: number;
     total: number;
-    /** Over every file of the image. */
+    /** Over every file being downloaded (files already installed aren't). */
     imageDone: number;
     imageTotal: number;
 }
 type EnsureResult = 'installed' | 'downloaded' | 'local';
 /**
  * Make sure <config dir>/vm holds a mirab-guest image this mirab can run:
- * nothing to do when one is installed (offline is fine) unless `update` or a
- * `version` other than the installed one asks for more; otherwise resolve
- * the version, verify its signed manifest, download, verify and install it.
+ * nothing to do when one is installed (offline is fine) unless `update`, a
+ * `version` other than the installed one, or `programs` whose layers aren't
+ * installed ask for more; otherwise resolve the version, verify its signed
+ * manifest, download and verify the files the store lacks, and switch to it.
  * Throws VmImageError with the reason and the fallback when it cannot.
  *
  * Callers at the same time share one download: in this process through

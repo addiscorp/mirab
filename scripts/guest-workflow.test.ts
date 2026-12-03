@@ -122,6 +122,46 @@ describe('guest.yml publishes mirab-guest', () => {
     )
   })
 
+  test("each build keeps the files whose inputs are the published latest's, and publish uploads every new file under its sha256 before the version", () => {
+    // A layer (or kernel, base, helper) is built and uploaded again only
+    // when what it is built from changed: vm-release.ts decides against the
+    // published latest, whose signature it checks.
+    const previous = '--previous https://mirab-releases.addis.gg/mirab-guest'
+    for (const job of ['images', 'vz']) {
+      const build = wf.jobs[job]!.steps.filter((s) =>
+        /vm-release\.ts (build|helper) /.test(s.run ?? ''),
+      )
+      expect(build).toHaveLength(1)
+      expect(build[0]!.run).toContain(previous)
+      // The build decides with no key in hand.
+      expect(text(build[0])).not.toContain('secrets.')
+    }
+    const steps = wf.jobs.publish!.steps
+    const layout = steps.find((s) => s.name === 'Version, layout and manifest')!
+    for (const part of [
+      'vm-x64',
+      'vm-arm64',
+      'vz-darwin-x64',
+      'vz-darwin-arm64',
+    ])
+      expect(layout.run).toContain(`artifacts/${part}/build.json`)
+    const upload = steps.find((s) => s.name === 'Upload the version')!.run!
+    const blobs = upload.indexOf(
+      'aws s3 sync guest/blobs/ "s3://${R2_BUCKET_RELEASES}/mirab-guest/blobs/"',
+    )
+    expect(blobs).toBeGreaterThanOrEqual(0)
+    // A file is at its address before any manifest names it there.
+    expect(blobs).toBeLessThan(upload.indexOf('aws s3 sync "guest/${V}/"'))
+    expect(upload.slice(blobs)).toMatch(/--size-only[^\n]*immutable/)
+    // Read back: every file the signed manifest names, new or kept.
+    const read = steps.find((s) =>
+      s.run?.includes('vm-release.ts verify served/'),
+    )!.run!
+    expect(read).toContain('vm-release.ts files served/manifest.json')
+    expect(read).toContain('test -s served/files.txt')
+    expect(read).toContain('mirab-guest/$file')
+  })
+
   test('only main publishes; the daily rebuild follows only a successful daily check on main', () => {
     for (const job of ['publish', 'latest'])
       expect(wf.jobs[job]!.if).toContain("github.ref == 'refs/heads/main'")

@@ -13,6 +13,8 @@
 //   mirab-vz clone <src> <dst>     APFS clonefile (copy-on-write) of a file or a whole directory tree
 //   mirab-vz run --kernel K --rootfs R --cmdline C --vsock SOCK --serial LOG
 //               [--cpus N] [--memory MiB] [--share TAG=DIR] [--net none|nat] [--listen PORT]...
+//               [--disk IMAGE]...   more disks after the root, each read-only
+//               (the guest image's tool layers: the same file for every VM)
 //   mirab-vz run --macos DIR --rootfs R --vsock SOCK --serial LOG [same options]
 //               boots a macOS guest (Apple silicon only): DIR holds its
 //               hardware-model, machine-id and aux.img (NVRAM), R its disk
@@ -162,6 +164,7 @@ struct Options {
   var cpus = 2, memoryMiB: UInt64 = 1024, net = "none"
   var share: (tag: String, dir: String)?
   var listen: [UInt32] = []
+  var disks: [String] = []
 }
 
 func parse(_ args: [String]) -> Options {
@@ -177,6 +180,7 @@ func parse(_ args: [String]) -> Options {
     case "--kernel": o.kernel = value()
     case "--macos": o.macos = value()
     case "--rootfs": o.rootfs = value()
+    case "--disk": o.disks.append(value())
     case "--cmdline": o.cmdline = value()
     case "--vsock": o.vsock = value()
     case "--serial": o.serial = value()
@@ -233,6 +237,11 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerD
     let disk = try VZDiskImageStorageDeviceAttachment(
       url: URL(fileURLWithPath: o.rootfs), readOnly: false)
     c.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
+    // Tool layers: read-only, so the one file serves every VM and is never written.
+    for path in o.disks {
+      c.storageDevices.append(VZVirtioBlockDeviceConfiguration(
+        attachment: try VZDiskImageStorageDeviceAttachment(url: URL(fileURLWithPath: path), readOnly: true)))
+    }
     FileManager.default.createFile(atPath: o.serial, contents: nil, attributes: [.posixPermissions: 0o600])
     guard let out = FileHandle(forWritingAtPath: o.serial),
       let input = FileHandle(forReadingAtPath: "/dev/null")

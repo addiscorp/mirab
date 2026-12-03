@@ -43,6 +43,9 @@ export interface FirecrackerConfig {
   kernel: string
   /** Read-only base image containing mirab-guest-agent and /init-mirab.sh. */
   rootfs: string
+  /** Tool layers: each a read-only drive of its own, the same file for every
+   *  VM, never copied and never written. */
+  layers?: { name: string; path: string }[]
   memoryMiB: number
   vcpus: number
   /** Guest vsock port the agent listens on. */
@@ -349,6 +352,15 @@ export async function startFirecracker(
         path_on_host: image,
         is_root_device: false,
         is_read_only: false,
+      })
+    // After the work drive (the guest's second disk when there is one); the
+    // guest's init finds each by what it holds, not by where it sits.
+    for (const [i, layer] of (cfg.layers ?? []).entries())
+      await api(apiSock, 'PUT', `/drives/layer${i}`, {
+        drive_id: `layer${i}`,
+        path_on_host: layer.path,
+        is_root_device: false,
+        is_read_only: true,
       })
     await api(apiSock, 'PUT', '/vsock', {
       vsock_id: 'vsock0',

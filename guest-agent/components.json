@@ -101,6 +101,9 @@
           "darwin-arm64": "bun-darwin-aarch64.zip"
         },
         "checksumAsset": "SHASUMS256.txt"
+      },
+      "layer": {
+        "requires": []
       }
     },
     {
@@ -225,6 +228,9 @@
             "cpu": "x64"
           }
         ]
+      },
+      "layer": {
+        "requires": []
       }
     },
     {
@@ -302,6 +308,11 @@
             "os": "win32",
             "cpu": "x64"
           }
+        ]
+      },
+      "layer": {
+        "requires": [
+          "bun"
         ]
       }
     }

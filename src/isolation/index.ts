@@ -44,6 +44,7 @@ import {
   defaultVz,
   ensureVmImage,
   localImageInstalled,
+  managedVmPath,
   releaseImageInstalled,
   vmImagePaths,
   vmPlatform,
@@ -62,8 +63,11 @@ export type { VmImageProgress, VmPlatform } from './image'
 const level = z.enum(LEVELS)
 
 /** `<config dir>/isolation.json`: what the owner set once on this host. */
-export const hostConfigSchema = (configDir: string) =>
-  z.strictObject({
+export const hostConfigSchema = (configDir: string) => {
+  // The installed image as it is now, read once: one record names the
+  // kernel, the rootfs and the layers, so they are one version's.
+  const image = vmImagePaths(configDir)
+  return z.strictObject({
     floor: level.optional(),
     default: level.optional(),
     vm: z
@@ -75,8 +79,15 @@ export const hostConfigSchema = (configDir: string) =>
          *  <config dir>/vm when it was fetched, else `mirab-vz` on PATH
          *  (scripts/build-vz-helper.sh). */
         vz: z.string().default(() => defaultVz(configDir)),
-        kernel: z.string().default(vmImagePaths(configDir).kernel),
-        rootfs: z.string().default(vmImagePaths(configDir).rootfs),
+        kernel: z.string().default(image.kernel),
+        rootfs: z.string().default(image.rootfs),
+        /** Tool layers: read-only images, each attached as its own disk and
+         *  mounted at /opt/tools/<name> by the guest's init. Default: the
+         *  installed image's, with its kernel and rootfs; none with a kernel
+         *  or rootfs of the owner's own. */
+        layers: z
+          .array(z.strictObject({ name: z.string(), path: z.string() }))
+          .optional(),
         memoryMiB: z.number().int().min(128).default(1024),
         vcpus: z.number().int().min(1).default(2),
         egress: z.enum(['auto', 'block', 'allow']).default('auto'),
@@ -84,6 +95,11 @@ export const hostConfigSchema = (configDir: string) =>
          *  by default the newest one `mirab image pull macos` made. */
         macos: z.string().optional(),
       })
+      .transform((vm): typeof vm =>
+        vm.layers || vm.kernel !== image.kernel || vm.rootfs !== image.rootfs
+          ? vm
+          : { ...vm, layers: image.layers },
+      )
       .optional(),
     container: z
       .strictObject({
@@ -103,6 +119,7 @@ export const hostConfigSchema = (configDir: string) =>
       })
       .optional(),
   })
+}
 export type HostConfig = z.infer<ReturnType<typeof hostConfigSchema>>
 export type VmConfig = NonNullable<HostConfig['vm']>
 
@@ -180,14 +197,11 @@ export const vmHostReady = (host: HostConfig) =>
     ? vzHostReady()
     : firecrackerHostReady(host.vm?.firecracker ?? defaultFirecracker())
 
-/** `vm` describes the owner's own kernel or rootfs, not the published image. */
-const ownImage = (configDir: string, vm: VmConfig | undefined) => {
-  const paths = vmImagePaths(configDir)
-  return (
-    !!vm &&
-    (resolve(vm.kernel) !== paths.kernel || resolve(vm.rootfs) !== paths.rootfs)
-  )
-}
+/** `vm` describes the owner's own kernel or rootfs, not the published image
+ *  (whose files are mirab's, in <config dir>/vm, whichever version they are). */
+const ownImage = (configDir: string, vm: VmConfig | undefined) =>
+  !!vm &&
+  (!managedVmPath(configDir, vm.kernel) || !managedVmPath(configDir, vm.rootfs))
 
 export interface PreparedVm {
   host: HostConfig
@@ -215,6 +229,8 @@ export async function prepareVm(
     version?: string
     /** Look for a newer `latest` even with an image installed (`prepare`). */
     update?: boolean
+    /** The tools whose layers must be installed (ensureVmImage). */
+    programs?: readonly string[]
     /** The mirab-guest key; tests name their own (default GUEST_PUBLIC_KEY). */
     publicKey?: string
     /** Default: this machine's; null: one with no published image. */
@@ -241,6 +257,7 @@ export async function prepareVm(
       base: o.base,
       version: o.version,
       update: o.update,
+      programs: o.programs,
       publicKey: o.publicKey,
       platform,
       progress: o.progress,
@@ -330,7 +347,11 @@ export async function vmStatus(
     }
     vm ??= hostConfigSchema(configDir).parse({ vm: {} }).vm!
   }
-  for (const path of [vm!.kernel, vm!.rootfs])
+  for (const path of [
+    vm!.kernel,
+    vm!.rootfs,
+    ...(vm!.layers ?? []).map((l) => l.path),
+  ])
     if (!existsSync(path)) return no('image_missing', `${path} is missing`)
   if (!(o.available ?? ((v: VmConfig) => vmAvailable(v)))(vm!))
     return no('backend_unavailable', `${backend} can't run here`)
@@ -578,6 +599,10 @@ export async function requireVm(
   version?: string,
   /** The caller no longer wants the VM: a download only it wanted stops. */
   signal?: AbortSignal,
+  /** The tools this VM runs (`codex`): a layer of the installed image that
+   *  isn't on this machine yet is fetched first, with the layers it needs.
+   *  Default: the image as it is installed. */
+  programs?: readonly string[],
 ): Promise<VmConfig> {
   // Fetched on first use; later runs find it installed.
   const { host, vmUnavailable } = await prepareVm(configDir, {
@@ -585,6 +610,7 @@ export async function requireVm(
     log,
     version,
     signal,
+    programs,
   })
   if (vmUnavailable) throw new Error(vmUnavailable)
   if (!host.vm || !vmAvailable(host.vm))

@@ -6,13 +6,26 @@
 // On mirab-releases.addis.gg (R2 mirab-releases), under mirab-guest/:
 //   latest.json                       {"name":"mirab-guest","version":"v…"}: unsigned,
 //                                     only a pointer; everything it names is checked
-//   <version>/manifest.json           GuestManifest: protocol, min_mirab, sha256 per file
+//   <version>/manifest.json           GuestManifest: protocol, min_mirab, and for each
+//                                     platform its kernel, base rootfs and tool layers,
+//                                     each with its file, sha256 and size
 //   <version>/manifest.json.sig       base64 of the 64-byte Ed25519 signature of
 //                                     manifest.json's exact bytes, one line
-//   <version>/<platform>/<name>.gz    one gzip per role
 //   <version>/components.json         what the image is built from (guest inventory
 //                                     plus each image's Ubuntu packages)
+//   blobs/<sha256>/<name>             every file, under the sha256 of its own bytes:
+//                                     `.gz` (kernel, rootfs, vz helper, macOS guest
+//                                     agent) or a squashfs image as it is (`.sqfs`,
+//                                     a tool layer, already compressed)
 // Old versions stay, so a named version can be installed again (a rollback).
+//
+// A version is a base plus one layer per tool (APS 29 §1-2): the kernel and
+// the base rootfs (Ubuntu, the guest agent, init), and bun, claude, codex, …
+// each as a read-only image a VM mounts at /opt/tools/<name>. A file is
+// content-addressed and shared between versions: a version that changes only
+// codex names a new codex blob and the blobs the version before it named for
+// everything else, so a machine downloads the codex layer and nothing more
+// (src/isolation/image.ts keeps what it has by sha256).
 //
 // mirab verifies the signature against GUEST_PUBLIC_KEY, the key in its own
 // source, before it reads a single field of the manifest; then each file
@@ -36,6 +49,7 @@ MCowBQYDK2VwAyEAWP06yH1Y7hBgdqWarqKpGq2J2RMrYG+d/4GlP4xTcks=
  *  an image it can't run. */
 export const MIN_MIRAB_BY_PROTOCOL: Readonly<Record<number, string>> = {
   2: '0.2.3',
+  3: '0.2.3',
 }
 
 /** The oldest mirab-guest this source accepts from a `latest` pointer: raise
@@ -99,46 +113,139 @@ export const guestLatestSchema = z.object({
 
 const hex = z.string().regex(/^[0-9a-f]{64}$/)
 const size = z.number().int().nonnegative()
-const entry = z.object({
-  /** Relative to the manifest: `<platform>/<name>.gz`. */
-  file: z
-    .string()
-    .regex(/^(linux-x64|darwin-x64|darwin-arm64)\/[A-Za-z0-9._-]+\.gz$/),
+const layerName = z.string().regex(/^[a-z0-9][a-z0-9-]*$/)
+
+/** What a download's progress and a manifest call a platform's own files;
+ *  a layer can't take one of these names. */
+export const GUEST_ROLES = ['kernel', 'rootfs', 'vz', 'agent'] as const
+export type GuestRole = (typeof GUEST_ROLES)[number]
+
+const entryShape = {
+  /** Relative to mirab-guest's root: `blobs/<sha256>/<name>`, the sha256
+   *  being this entry's. A name ending `.gz` is gunzipped on the way in;
+   *  any other is installed as it is. */
+  file: z.string().regex(/^blobs\/[0-9a-f]{64}\/[A-Za-z0-9._-]+$/),
   sha256: hex,
   size,
   unpacked: z.object({ sha256: hex, size }),
-})
+  /** sha256 of everything the file was built from (scripts/vm-release.ts
+   *  inputKeys): the next version keeps this file, bytes and all, while
+   *  its own inputs give the same key. */
+  inputs: hex.optional(),
+}
+type EntryLike = {
+  file: string
+  sha256: string
+  size: number
+  unpacked: { sha256: string; size: number }
+}
+/** The path is the content's address, and a file that isn't gzipped is
+ *  installed as its own bytes. */
+const entryIssues = (e: EntryLike, ctx: z.RefinementCtx) => {
+  if (e.file.split('/')[1] !== e.sha256)
+    ctx.addIssue({
+      code: 'custom',
+      message: `${e.file} is not under its sha256 (${e.sha256})`,
+    })
+  if (
+    !e.file.endsWith('.gz') &&
+    (e.unpacked.sha256 !== e.sha256 || e.unpacked.size !== e.size)
+  )
+    ctx.addIssue({
+      code: 'custom',
+      message: `${e.file} is not gzipped, so it unpacks to itself`,
+    })
+}
+const entry = z.object(entryShape).superRefine(entryIssues)
 export type GuestFileEntry = z.infer<typeof entry>
 
-/** mirab-guest/<version>/manifest.json. */
-export const guestManifestSchema = z.object({
+/** One tool layer: a read-only image mounted at /opt/tools/<name>. */
+const layer = z
+  .object({
+    ...entryShape,
+    name: layerName,
+    /** The tool's version (Bun 1.4.5, Codex 0.173.0). */
+    version: z.string().min(1),
+    /** The layers it needs beside it, by name (codex runs on bun). */
+    requires: z.array(layerName),
+  })
+  .superRefine(entryIssues)
+export type GuestLayerEntry = z.infer<typeof layer>
+
+/** A platform's layers have names of their own, and need only each other. */
+const layerIssues = (
+  p: { layers: { name: string; requires: string[] }[] },
+  ctx: z.RefinementCtx,
+) => {
+  const names = new Set<string>()
+  for (const l of p.layers) {
+    if (
+      names.has(l.name) ||
+      (GUEST_ROLES as readonly string[]).includes(l.name)
+    )
+      ctx.addIssue({ code: 'custom', message: `layer name ${l.name}` })
+    names.add(l.name)
+  }
+  for (const l of p.layers)
+    for (const r of l.requires)
+      if (!names.has(r) || r === l.name)
+        ctx.addIssue({
+          code: 'custom',
+          message: `layer ${l.name} requires ${r}, which is not another layer`,
+        })
+}
+const image = { kernel: entry, rootfs: entry, layers: z.array(layer) }
+
+/** What any mirab-guest manifest says about itself, whatever its protocol:
+ *  read first, so an image this mirab can't run is refused for that reason. */
+export const guestManifestHeaderSchema = z.object({
   name: z.literal('mirab-guest'),
   version: guestVersionSchema,
   /** The guest-agent protocol the image's agent speaks (GUEST_PROTOCOL). */
   protocol: z.number().int(),
   /** The oldest mirab that runs it (GUEST_MIN_MIRAB when it was built). */
   min_mirab: semver,
+})
+
+/** mirab-guest/<version>/manifest.json. */
+export const guestManifestSchema = guestManifestHeaderSchema.extend({
   commit: z.string(),
   /** When guest.yml published it (ISO 8601): how old `latest` is. */
   published_at: z.string().datetime(),
   /** components.json next to it, so what the site shows is signed too. */
   components: z.object({ sha256: hex, size }).optional(),
   platforms: z.object({
-    'linux-x64': z.object({ kernel: entry, rootfs: entry }).optional(),
+    'linux-x64': z.object(image).superRefine(layerIssues).optional(),
     'darwin-x64': z
-      .object({ kernel: entry, rootfs: entry, vz: entry })
+      .object({ ...image, vz: entry })
+      .superRefine(layerIssues)
       .optional(),
     'darwin-arm64': z
-      .object({
-        kernel: entry,
-        rootfs: entry,
-        vz: entry,
-        agent: entry.optional(),
-      })
+      .object({ ...image, vz: entry, agent: entry.optional() })
+      .superRefine(layerIssues)
       .optional(),
   }),
 })
 export type GuestManifest = z.infer<typeof guestManifestSchema>
+
+/** `names` and every layer they need, in the manifest's order. A name that
+ *  is no layer of this image is left out: it isn't a layer's to supply (a
+ *  task's `program` may be anything on the base's PATH, `sh` or `git`). */
+export function layerClosure<L extends { name: string; requires: string[] }>(
+  layers: readonly L[],
+  names: readonly string[],
+): L[] {
+  const by = new Map(layers.map((l) => [l.name, l]))
+  const want = new Set<string>()
+  const add = (n: string) => {
+    const l = by.get(n)
+    if (!l || want.has(n)) return
+    want.add(n)
+    l.requires.forEach(add)
+  }
+  names.forEach(add)
+  return layers.filter((l) => want.has(l.name))
+}
 
 /** The manifest's bytes, as the release writes them (and signs them). */
 export const guestManifestJson = (m: GuestManifest) =>

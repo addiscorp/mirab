@@ -1,6 +1,7 @@
 // VM start options for CI runners: no host share, a bigger root disk, and no
 // guest-to-host ports. The live checks are in src/runner-vm.e2e.test.ts.
 import { expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { growDisk, vsockMembers } from './firecracker'
@@ -74,4 +75,35 @@ test('vz: a macOS guest boots from its platform files, with no kernel or command
   const linux = args(null, [])
   expect(linux).toContain('--kernel')
   expect(linux).not.toContain('--macos')
+})
+
+test('vz: each tool layer is one more disk after the root, read-only in the helper; a VM with none gets none', () => {
+  const none = args(null, [])
+  expect(none).not.toContain('--disk')
+  const layered = vzRunArgs({
+    cfg,
+    root: '/r',
+    disks: ['/store/a-bun.sqfs', '/store/b-codex.sqfs'],
+    uds: '/u',
+    vmDir: '/d',
+    share: null,
+    net: 'none',
+    listen: [],
+  })
+  const at = layered.indexOf('--rootfs')
+  // The root first (the guest's /dev/vda), then the layers in order.
+  expect(layered.slice(at, at + 6)).toEqual([
+    '--rootfs',
+    '/r',
+    '--disk',
+    '/store/a-bun.sqfs',
+    '--disk',
+    '/store/b-codex.sqfs',
+  ])
+  // The helper attaches every --disk read-only: a layer is the same file
+  // for every VM, and none may write it.
+  const swift = readFileSync(resolve('vz/mirab-vz.swift'), 'utf8')
+  expect(swift).toMatch(
+    /for path in o\.disks \{[\s\S]{0,200}VZDiskImageStorageDeviceAttachment\(url: URL\(fileURLWithPath: path\), readOnly: true\)/,
+  )
 })

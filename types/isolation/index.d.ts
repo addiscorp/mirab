@@ -23,11 +23,15 @@ export declare const hostConfigSchema: (configDir: string) => z.ZodObject<{
         none: "none";
         vm: "vm";
     }>>;
-    vm: z.ZodOptional<z.ZodObject<{
+    vm: z.ZodOptional<z.ZodPipe<z.ZodObject<{
         firecracker: z.ZodDefault<z.ZodString>;
         vz: z.ZodDefault<z.ZodString>;
         kernel: z.ZodDefault<z.ZodString>;
         rootfs: z.ZodDefault<z.ZodString>;
+        layers: z.ZodOptional<z.ZodArray<z.ZodObject<{
+            name: z.ZodString;
+            path: z.ZodString;
+        }, z.core.$strict>>>;
         memoryMiB: z.ZodDefault<z.ZodNumber>;
         vcpus: z.ZodDefault<z.ZodNumber>;
         egress: z.ZodDefault<z.ZodEnum<{
@@ -36,7 +40,33 @@ export declare const hostConfigSchema: (configDir: string) => z.ZodObject<{
             block: "block";
         }>>;
         macos: z.ZodOptional<z.ZodString>;
-    }, z.core.$strict>>;
+    }, z.core.$strict>, z.ZodTransform<{
+        firecracker: string;
+        vz: string;
+        kernel: string;
+        rootfs: string;
+        layers?: {
+            name: string;
+            path: string;
+        }[] | undefined;
+        memoryMiB: number;
+        vcpus: number;
+        egress: "allow" | "auto" | "block";
+        macos?: string | undefined;
+    }, {
+        firecracker: string;
+        vz: string;
+        kernel: string;
+        rootfs: string;
+        layers?: {
+            name: string;
+            path: string;
+        }[] | undefined;
+        memoryMiB: number;
+        vcpus: number;
+        egress: "allow" | "auto" | "block";
+        macos?: string | undefined;
+    }>>>;
     container: z.ZodOptional<z.ZodObject<{
         engine: z.ZodDefault<z.ZodString>;
         image: z.ZodDefault<z.ZodString>;
@@ -93,6 +123,8 @@ export declare function prepareVm(configDir: string, o: {
     version?: string;
     /** Look for a newer `latest` even with an image installed (`prepare`). */
     update?: boolean;
+    /** The tools whose layers must be installed (ensureVmImage). */
+    programs?: readonly string[];
     /** The mirab-guest key; tests name their own (default GUEST_PUBLIC_KEY). */
     publicKey?: string;
     /** Default: this machine's; null: one with no published image. */
@@ -169,4 +201,8 @@ export declare function requireVm(configDir: string, log?: (line: string) => voi
  *  latest). */
 version?: string, 
 /** The caller no longer wants the VM: a download only it wanted stops. */
-signal?: AbortSignal): Promise<VmConfig>;
+signal?: AbortSignal, 
+/** The tools this VM runs (`codex`): a layer of the installed image that
+ *  isn't on this machine yet is fetched first, with the layers it needs.
+ *  Default: the image as it is installed. */
+programs?: readonly string[]): Promise<VmConfig>;

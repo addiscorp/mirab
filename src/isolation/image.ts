@@ -3,6 +3,21 @@
 // versions, layout and signature), fetched here on first VM use into
 // <config dir>/vm/, so `mirab spawn --vm` works without building anything.
 //
+// A version is a base (kernel, rootfs) plus one read-only layer per tool
+// (APS 29 §1-2). In <config dir>/vm:
+//   store/<sha256>/<name>   every installed file, under the sha256 of its
+//                           unpacked bytes: written once (renamed in after it
+//                           verified), never changed, shared by every version
+//                           that names it
+//   image.json              the record: the one pointer. It names the version
+//                           and the store file of each role and layer.
+// Installing a version downloads only the files the store lacks, then replaces
+// image.json with one rename. Nothing a VM is using is ever written: a VM
+// reads image.json once when it starts (vmImagePaths), boots a clone of the
+// rootfs and attaches the layers read-only, and the files the record before
+// this one named stay until the install after next. So an update never
+// touches a running VM, and a task can start while one installs.
+//
 // mirab resolves mirab-guest/latest.json (or a version it was told to use),
 // fetches that version's manifest and signature, and verifies the signature
 // with the key in its own source before trusting any field. The manifest must
@@ -21,7 +36,6 @@ import { createHash, randomBytes } from 'node:crypto'
 import {
   accessSync,
   constants,
-  createWriteStream,
   existsSync,
   readFileSync,
   statSync,
@@ -38,11 +52,12 @@ import {
   readFile,
   rename,
   rm,
+  rmdir,
   utimes,
   writeFile,
 } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
-import { Readable, Transform } from 'node:stream'
+import { basename, dirname, join, resolve } from 'node:path'
+import { PassThrough, Readable, Transform, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip } from 'node:zlib'
 import { z } from 'zod'
@@ -52,18 +67,21 @@ import {
   GUEST_PUBLIC_KEY,
   GUEST_STALE_DAYS,
   guestLatestSchema,
+  guestManifestHeaderSchema,
   guestManifestSchema,
   guestVersionEpoch,
   guestVersionSchema,
   incompatibility,
   keyFingerprint,
+  layerClosure,
   newerGuestVersion,
   protocolLatestPath,
   verifyGuestSignature,
   type GuestFileEntry,
+  type GuestLayerEntry,
   type GuestManifest,
 } from './guest-image'
-import { GUEST_PROTOCOL } from './session'
+import { GUEST_PROTOCOL, LEGACY_GUEST_PROTOCOL } from './session'
 
 /** Where mirab's releases live. */
 export const RELEASES = 'https://mirab-releases.addis.gg'
@@ -203,20 +221,59 @@ export function defaultVz(configDir: string, bundled = bundledVz()): string {
   return existsSync(fetched) ? fetched : 'mirab-vz'
 }
 
-/** Where the guest kernel, rootfs, (macOS) vz helper and macOS guest agent live, published or
- *  built by `bun run vm:image`; `vm` uses them when isolation.json names no
- *  other files. */
+/** A tool layer to attach to a VM: a read-only image for /opt/tools/<name>. */
+export interface VmLayer {
+  name: string
+  path: string
+}
+
+/** What a hand build (`bun run vm:image`) and an image installed before the
+ *  layers call each role's file, in <config dir>/vm. */
+const FLAT = {
+  kernel: 'vmlinux',
+  rootfs: 'rootfs.ext4',
+  vz: 'mirab-vz',
+  agent: 'mirab-guest-agent-macos',
+} as const
+const STORE = 'store'
+
+/** Where the guest kernel, rootfs, tool layers, (macOS) vz helper and macOS
+ *  guest agent are right now, published or built by `bun run vm:image`; `vm`
+ *  uses them when isolation.json names no other files. Read once per VM
+ *  start: it is the record (image.json) as it stands, and an install that
+ *  finishes afterwards changes none of these files. */
 export function vmImagePaths(configDir: string) {
   const dir = join(configDir, 'vm')
+  const record = readRecord(configDir)
+  const release = record?.source === 'release' ? record : undefined
+  const at = (role: VmRole) =>
+    join(dir, release?.files[role]?.path ?? FLAT[role])
   return {
     dir,
-    kernel: join(dir, 'vmlinux'),
-    rootfs: join(dir, 'rootfs.ext4'),
-    vz: join(dir, 'mirab-vz'),
+    kernel: at('kernel'),
+    rootfs: at('rootfs'),
+    vz: at('vz'),
     /** The guest agent macOS guests run (mirab image pull macos installs it). */
-    agent: join(dir, 'mirab-guest-agent-macos'),
+    agent: at('agent'),
+    /** The installed tool layers, each attached to a VM read-only. */
+    layers: (release
+      ? release.layers
+          .filter((l) => present(dir, l))
+          .map((l) => ({ name: l.name, path: join(dir, l.path) }))
+      : (record?.layers ?? [])) as VmLayer[],
     record: join(dir, 'image.json'),
   }
+}
+
+/** `path` is one mirab manages in <config dir>/vm (a hand build's file, or
+ *  one in the store), not a kernel or rootfs of the owner's own. */
+export function managedVmPath(configDir: string, path: string): boolean {
+  const dir = resolve(configDir, 'vm'),
+    p = resolve(path)
+  return (
+    (Object.values(FLAT) as string[]).some((n) => p === join(dir, n)) ||
+    p.startsWith(join(dir, STORE) + '/')
+  )
 }
 
 /** The VM platforms mirab-guest publishes, and the file each role is built as. */
@@ -247,12 +304,26 @@ export type VmManifest = GuestManifest
 const hex = z.string().regex(/^[0-9a-f]{64}$/)
 const size = z.number().int().nonnegative()
 
+/** One installed file: its unpacked bytes, and where they are in
+ *  <config dir>/vm (a store file; a flat name for an image from before). */
+const fileRef = z.object({
+  sha256: hex,
+  size,
+  path: z.string().regex(/^(store\/[0-9a-f]{64}\/)?[A-Za-z0-9._-]+$/),
+  /** Its size as downloaded, for `image_info`. */
+  packed: size,
+})
+type FileRef = z.infer<typeof fileRef>
+
 /** <config dir>/vm/image.json for a published image (`bun run vm:image` writes
  *  its own shape). A record from before mirab-guest (a mirab release's own
  *  image) doesn't parse, so that image counts as not installed. */
 const recordSchema = z.object({
   source: z.literal('release'),
   name: z.literal('mirab-guest'),
+  /** 2: files in the store, layers. 1 (read from a record without the
+   *  field): the one-rootfs image from before, its files flat in vm/. */
+  layout: z.literal(2),
   version: guestVersionSchema,
   platform: z.string(),
   protocol: z.number().int(),
@@ -263,9 +334,37 @@ const recordSchema = z.object({
   /** Fingerprint of the key that manifest verified with: after a key
    *  rotation, an image installed under the old key is fetched again. */
   key: hex,
-  files: z.record(z.string(), z.object({ sha256: hex, size })),
+  files: z.record(z.string(), fileRef),
+  /** Every layer of the version for this platform, in its order. One is
+   *  installed when its store file is there. */
+  layers: z.array(
+    fileRef.extend({
+      name: z.string(),
+      version: z.string(),
+      requires: z.array(z.string()),
+    }),
+  ),
+  /** The files the record before this one named (paths in vm/): they stay
+   *  for a VM that read that record and is still starting, and go with the
+   *  install after this one. */
+  previous: z.array(z.string()),
 })
-type ImageRecord = z.infer<typeof recordSchema>
+type ImageRecord = Omit<z.infer<typeof recordSchema>, 'layout'> & {
+  layout: 1 | 2
+}
+type LayerRef = ImageRecord['layers'][number]
+
+/** The record mirab wrote before the layers (#121): one rootfs holding every
+ *  tool, its files flat in vm/. Still booted (LEGACY_GUEST_PROTOCOL). */
+const legacyRecordSchema = recordSchema
+  .omit({ layout: true, files: true, layers: true, previous: true })
+  .extend({ files: z.record(z.string(), z.object({ sha256: hex, size })) })
+
+/** A hand-built image: its own record, with the layers it built. */
+interface LocalRecord {
+  source: 'local'
+  layers: VmLayer[]
+}
 
 export class VmImageError extends Error {}
 /** The image this mirab was asked for, or the newest one for its guest
@@ -288,8 +387,8 @@ export const VM_IMAGE_FALLBACK_HINT =
  *  crash, or empty) is no record: the image counts as not installed, and the
  *  next `prepare` or VM start installs it again. Only valid JSON that isn't a
  *  release record is a hand-built image (`bun run vm:image`). */
-function readRecord(configDir: string): ImageRecord | 'local' | undefined {
-  const path = vmImagePaths(configDir).record
+function readRecord(configDir: string): ImageRecord | LocalRecord | undefined {
+  const path = join(configDir, 'vm', 'image.json')
   let raw: unknown
   try {
     raw = JSON.parse(readFileSync(path, 'utf8'))
@@ -297,9 +396,51 @@ function readRecord(configDir: string): ImageRecord | 'local' | undefined {
     return undefined
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  if ((raw as { source?: unknown }).source !== 'release') return 'local'
+  if ((raw as { source?: unknown }).source !== 'release') {
+    const layers = z
+      .array(z.object({ name: z.string(), path: z.string() }))
+      .safeParse((raw as { layers?: unknown }).layers)
+    return { source: 'local', layers: layers.success ? layers.data : [] }
+  }
   const parsed = recordSchema.safeParse(raw)
-  return parsed.success ? parsed.data : undefined
+  if (parsed.success) return parsed.data
+  const legacy = legacyRecordSchema.safeParse(raw)
+  if (!legacy.success) return undefined
+  return {
+    ...legacy.data,
+    layout: 1,
+    files: Object.fromEntries(
+      Object.entries(legacy.data.files).flatMap(([role, f]) =>
+        role in FLAT
+          ? [[role, { ...f, path: FLAT[role as VmRole], packed: 0 }]]
+          : [],
+      ),
+    ),
+    layers: [],
+    previous: [],
+  }
+}
+
+/** The file a record names is there (cheap: its size). */
+const present = (dir: string, f: FileRef) => {
+  try {
+    return statSync(join(dir, f.path)).size === f.size
+  } catch {
+    return false
+  }
+}
+
+/** Which tool layers a caller needs installed: `all` of the version's, these
+ *  programs' (each with the layers it requires), or whatever is there. */
+type Need = 'all' | readonly string[] | undefined
+
+/** The record's installed layers cover `need`. An image from before the
+ *  layers holds every tool in its rootfs. */
+function layersCover(dir: string, record: ImageRecord, need: Need): boolean {
+  if (record.layout === 1 || need === undefined) return true
+  const wanted =
+    need === 'all' ? record.layers : layerClosure(record.layers, need)
+  return wanted.every((l) => present(dir, l))
 }
 
 const rolesOf = (platform: VmPlatform) =>
@@ -336,47 +477,81 @@ const trustOf = (o: ReleaseTrust) => ({
       : (o.stampDamaged ?? undefined),
 })
 
-/** The installed published image, when this mirab can run it and its files
- *  are all there (cheap: sizes); `version` asks for that one only. */
+/** The installed published image, when this mirab can run it and its base
+ *  files are all there (cheap: sizes); `version` asks for that one only, and
+ *  `need` for those tool layers too. */
 function installedImage(
   configDir: string,
   platform: VmPlatform | undefined,
   trust: Pick<ReturnType<typeof trustOf>, 'publicKey' | 'bundled' | 'damaged'>,
   version?: string,
+  need?: Need,
 ): ImageRecord | undefined {
   const record = readRecord(configDir)
-  if (!platform || !record || record === 'local') return undefined
+  if (!platform || !record || record.source === 'local') return undefined
   // A damaged stamp trusts no image, installed or not.
   if (trust.damaged) return undefined
   if (record.platform !== platform) return undefined
   if (record.key !== keyFingerprint(trust.publicKey)) return undefined
   if (version && record.version !== version) return undefined
-  if (incompatibility(record, GUEST_PROTOCOL)) return undefined
-  const paths = vmImagePaths(configDir)
+  // A layered image speaks this mirab's protocol; the one-rootfs image from
+  // before speaks the one before, and still boots.
+  if (
+    incompatibility(
+      record,
+      record.layout === 1 ? LEGACY_GUEST_PROTOCOL : GUEST_PROTOCOL,
+    )
+  )
+    return undefined
+  const dir = join(configDir, 'vm')
   const intact = requiredRoles(platform, trust.bundled).every((role) => {
-    try {
-      return statSync(paths[role]).size === record.files[role]?.size
-    } catch {
-      return false
-    }
+    const f = record.files[role]
+    return !!f && present(dir, f)
   })
-  return intact ? record : undefined
+  return intact && layersCover(dir, record, need) ? record : undefined
 }
 
 /** The mirab-guest version installed in <config dir>/vm, if any. */
 export function installedGuestVersion(configDir: string): string | undefined {
   const record = readRecord(configDir)
-  return record && record !== 'local' ? record.version : undefined
+  return record?.source === 'release' ? record.version : undefined
 }
 
 /** A published image this mirab can run is installed and intact (cheap:
- *  sizes); `version` asks for that mirab-guest version only. */
+ *  sizes); `version` asks for that mirab-guest version only, `programs` for
+ *  those tools' layers too. */
 export function releaseImageInstalled(
   configDir: string,
   platform = vmPlatform(),
-  o: { version?: string } & ReleaseTrust = {},
+  o: { version?: string; programs?: readonly string[] } & ReleaseTrust = {},
 ): boolean {
-  return !!installedImage(configDir, platform, trustOf(o), o.version)
+  return !!installedImage(
+    configDir,
+    platform,
+    trustOf(o),
+    o.version,
+    o.programs,
+  )
+}
+
+/** One file of an image, for `image_info`: a base file or a tool layer. */
+export interface GuestImageFile {
+  /** `kernel`, `rootfs`, `vz`, `agent`, or a layer's name (`codex`). */
+  name: string
+  kind: 'base' | 'layer'
+  /** A layer's tool version, and the layers it needs beside it. */
+  version?: string
+  requires?: string[]
+  /** `prepare` (with the same `programs`) would have it installed. */
+  wanted: boolean
+  /** It is in the store already: nothing to download for it. */
+  installed: boolean
+  /** Its size as downloaded, and on disk. */
+  size: number
+  diskBytes: number
+  /** What `prepare` would download for it: `size`, or 0 when it is
+   *  installed or not wanted. */
+  downloadBytes: number
 }
 
 /** What `prepare` would fetch, without fetching the files: the control
@@ -388,21 +563,27 @@ export interface GuestImageInfo {
   compatible: boolean
   /** Why not, or why `prepare` would keep the installed image instead. */
   detail?: string
-  /** Compressed bytes to download, and bytes on disk once unpacked, for
+  /** Compressed bytes `prepare` would download (only the files this machine
+   *  lacks), and bytes on disk of everything it would have installed, for
    *  this machine's platform (without a mirab-vz this copy ships itself). */
   downloadBytes: number
   diskBytes: number
-  /** The version installed now, if any; `current`: it is this one. */
+  /** The base files and every layer of the version, each with its share. */
+  files: GuestImageFile[]
+  /** The version installed now, if any; `current`: it is this one, with
+   *  nothing left to download. */
   installed?: string
   current: boolean
 }
 
 /** Resolve the version `prepare` would install and read its signed manifest
- *  (no image file is fetched). Throws VmImageError as `prepare` would. */
+ *  (no image file is fetched). `programs`: as `prepare` takes it. Throws
+ *  VmImageError as `prepare` would. */
 export async function guestImageInfo(
   o: {
     configDir: string
     version?: string
+    programs?: readonly string[]
     platform?: VmPlatform
     base?: string
   } & ReleaseTrust,
@@ -416,12 +597,16 @@ export async function guestImageInfo(
     throw new VmImageError(`${o.version} is not a mirab-guest version`)
   const trust = trustOf(o)
   const installed = installedGuestVersion(o.configDir)
+  const dir = join(o.configDir, 'vm')
+  const need: Need = o.programs ?? 'all'
   const logs: string[] = []
-  const resolveOnce = (version: string | undefined) =>
-    resolveGuest(
+  let r: Resolution
+  try {
+    r = await resolveGuest(
       {
         configDir: o.configDir,
-        version,
+        version: o.version,
+        need,
         platform,
         ...trust,
         base: o.base ?? GUEST_RELEASES,
@@ -429,9 +614,6 @@ export async function guestImageInfo(
       },
       AbortSignal.timeout(60_000),
     )
-  let r: Resolution
-  try {
-    r = await resolveOnce(o.version)
   } catch (e) {
     if (!(e instanceof VmImageIncompatible)) throw e
     return {
@@ -440,6 +622,7 @@ export async function guestImageInfo(
       detail: e.message,
       downloadBytes: 0,
       diskBytes: 0,
+      files: [],
       ...(installed ? { installed } : {}),
       current: false,
     }
@@ -448,33 +631,84 @@ export async function guestImageInfo(
     // prepare would keep the installed image (or it is already the one):
     // nothing to download, described from its record, offline.
     const record = readRecord(o.configDir)
-    if (!record || record === 'local')
+    if (!record || record.source === 'local')
       throw new VmImageError('no installed mirab-guest to describe')
+    const files: GuestImageFile[] = [
+      ...Object.entries(record.files).map(([name, f]) => ({
+        name,
+        kind: 'base' as const,
+        wanted: true,
+        installed: true,
+        size: f.packed,
+        diskBytes: f.size,
+        downloadBytes: 0,
+      })),
+      ...record.layers.map((l) => ({
+        name: l.name,
+        kind: 'layer' as const,
+        version: l.version,
+        requires: l.requires,
+        wanted: present(dir, l),
+        installed: present(dir, l),
+        size: l.packed,
+        diskBytes: l.size,
+        downloadBytes: 0,
+      })),
+    ]
     return {
       version: record.version,
       compatible: true,
       ...(r.kind === 'keep' ? { detail: r.why } : {}),
       downloadBytes: 0,
-      diskBytes: Object.values(record.files).reduce((n, f) => n + f.size, 0),
+      diskBytes: files.reduce((n, f) => n + (f.installed ? f.diskBytes : 0), 0),
+      files,
       installed: record.version,
       current: true,
     }
   }
-  const m = r
-  const roles = fetchedRoles(platform, trust.bundled).filter((x) => m.files[x])
+  const plan = planInstall(o.configDir, platform, trust, r, need)
+  const describe = (
+    t: Target,
+    wanted: boolean,
+    l?: GuestLayerEntry,
+  ): GuestImageFile => {
+    const have = present(dir, refOf(t.entry))
+    return {
+      name: t.name,
+      kind: l ? 'layer' : 'base',
+      ...(l ? { version: l.version, requires: l.requires } : {}),
+      wanted,
+      installed: have,
+      size: t.entry.size,
+      diskBytes: t.entry.unpacked.size,
+      downloadBytes: wanted && !have ? t.entry.size : 0,
+    }
+  }
+  const files = [
+    ...plan.base.map((t) => describe(t, true)),
+    ...r.layers.map((l) =>
+      describe(
+        { name: l.name, entry: l },
+        plan.layers.some((t) => t.name === l.name),
+        l,
+      ),
+    ),
+  ]
+  const downloadBytes = files.reduce((n, f) => n + f.downloadBytes, 0)
   return {
-    version: m.version,
+    version: r.version,
     compatible: true,
-    downloadBytes: roles.reduce((n, x) => n + m.files[x]!.size, 0),
-    diskBytes: roles.reduce((n, x) => n + m.files[x]!.unpacked.size, 0),
+    downloadBytes,
+    diskBytes: files.reduce((n, f) => n + (f.wanted ? f.diskBytes : 0), 0),
+    files,
     ...(installed ? { installed } : {}),
-    current: installed === m.version,
+    current: installed === r.version && downloadBytes === 0,
   }
 }
 
 /** `bun run vm:image` (or another hand build) owns <config dir>/vm: never overwrite it. */
 export const localImageInstalled = (configDir: string) =>
-  readRecord(configDir) === 'local'
+  readRecord(configDir)?.source === 'local'
 
 export interface EnsureOptions extends ReleaseTrust {
   configDir: string
@@ -484,6 +718,12 @@ export interface EnsureOptions extends ReleaseTrust {
   /** Look for a newer `latest` even with a usable image installed (`prepare`
    *  does; a VM start doesn't, and runs offline). */
   update?: boolean
+  /** The tools whose layers must be installed (`codex`), each with the
+   *  layers it requires; a name that is no layer of the image is ignored.
+   *  Layers already installed stay, and move to the new version with the
+   *  rest. Default: every layer when something is downloaded (`prepare`, or
+   *  the first VM start), and whatever is installed otherwise. */
+  programs?: readonly string[]
   /** Default: this machine's; null: a machine with no published image. */
   platform?: VmPlatform | null
   /** The mirab-guest root (GUEST_RELEASES); tests point it at a fake. */
@@ -502,10 +742,11 @@ export interface EnsureOptions extends ReleaseTrust {
 
 /** How far a download is, in compressed bytes (what crosses the network). */
 export interface VmImageProgress {
-  role: VmRole
+  /** The file: `kernel`, `rootfs`, `vz`, `agent`, or a layer's name. */
+  role: string
   done: number
   total: number
-  /** Over every file of the image. */
+  /** Over every file being downloaded (files already installed aren't). */
   imageDone: number
   imageTotal: number
 }
@@ -526,9 +767,10 @@ const flights = new Map<string, Flight>()
 
 /**
  * Make sure <config dir>/vm holds a mirab-guest image this mirab can run:
- * nothing to do when one is installed (offline is fine) unless `update` or a
- * `version` other than the installed one asks for more; otherwise resolve
- * the version, verify its signed manifest, download, verify and install it.
+ * nothing to do when one is installed (offline is fine) unless `update`, a
+ * `version` other than the installed one, or `programs` whose layers aren't
+ * installed ask for more; otherwise resolve the version, verify its signed
+ * manifest, download and verify the files the store lacks, and switch to it.
  * Throws VmImageError with the reason and the fallback when it cannot.
  *
  * Callers at the same time share one download: in this process through
@@ -552,9 +794,18 @@ export async function ensureVmImage(o: EnsureOptions): Promise<EnsureResult> {
     throw new VmImageError(
       `refusing every VM image: this mirab's release stamp is damaged (${trust.damaged}); reinstall mirab`,
     )
-  const installed = installedImage(o.configDir, platform, trust, o.version)
+  // `prepare` wants every layer unless it names some; a VM start takes the
+  // image as it is unless its program's layer is missing.
+  const need: Need = o.programs ?? (o.update ? 'all' : undefined)
+  const installed = installedImage(
+    o.configDir,
+    platform,
+    trust,
+    o.version,
+    need,
+  )
   if (installed && (o.version || !o.update)) {
-    await sweepStages(vmImagePaths(o.configDir).dir)
+    await sweepStages(join(o.configDir, 'vm'))
     return 'installed'
   }
   if (o.signal?.aborted) throw cancelled()
@@ -565,6 +816,7 @@ export async function ensureVmImage(o: EnsureOptions): Promise<EnsureResult> {
     platform,
     keyFingerprint(trust.publicKey),
     trust.bundled ?? null,
+    need === undefined || need === 'all' ? (need ?? null) : [...need].sort(),
   ])
   let flight = flights.get(key)
   if (!flight) {
@@ -578,6 +830,7 @@ export async function ensureVmImage(o: EnsureOptions): Promise<EnsureResult> {
           configDir: o.configDir,
           version: o.version,
           update: !!o.update,
+          need,
           platform,
           ...trust,
           base: o.base ?? GUEST_RELEASES,
@@ -817,6 +1070,7 @@ interface DownloadOptions {
   version: string | undefined
   /** Look past an installed image for a newer `latest`. */
   update: boolean
+  need: Need
   platform: VmPlatform
   publicKey: string
   bundled: string | undefined
@@ -832,20 +1086,33 @@ async function download(
   o: DownloadOptions,
   signal: AbortSignal,
 ): Promise<EnsureResult> {
-  const paths = vmImagePaths(o.configDir)
-  await mkdir(paths.dir, { recursive: true, mode: 0o700 })
-  const lock = await takeLock(paths.dir, signal)
+  const dir = join(o.configDir, 'vm')
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const lock = await takeLock(dir, signal)
   try {
     // Another process may have installed it while this one waited.
     if (localImageInstalled(o.configDir)) return 'local'
+    const trust = {
+      publicKey: o.publicKey,
+      bundled: o.bundled,
+      damaged: o.damaged,
+    }
     const now = installedImage(
       o.configDir,
       o.platform,
-      { publicKey: o.publicKey, bundled: o.bundled, damaged: o.damaged },
+      trust,
       o.version,
+      o.need,
     )
     if (now && (o.version || !o.update)) return 'installed'
-    await sweepStages(paths.dir)
+    await sweepStages(dir)
+    // A VM start that only lacks a layer adds it to the version installed:
+    // it never moves to a newer one (that is `prepare`'s to do).
+    const base = o.update
+      ? undefined
+      : installedImage(o.configDir, o.platform, trust, o.version)
+    const version =
+      o.version ?? (base && base.layout === 2 ? base.version : undefined)
 
     // Every fetch and every body stops on `signal`, or when no byte has come
     // for idleMs.
@@ -853,7 +1120,7 @@ async function download(
     // slow the link (`touch` limits itself to once every 10 s).
     const watchdog = idle(o.idleMs, signal, lock.touch)
     try {
-      return await fetchAndInstall(o, paths, watchdog)
+      return await fetchAndInstall({ ...o, version }, dir, watchdog)
     } catch (e) {
       throw watchdog.why() ?? e
     } finally {
@@ -929,6 +1196,7 @@ async function getBytes(
 interface ResolveOptions {
   configDir: string
   version: string | undefined
+  need: Need
   platform: VmPlatform
   publicKey: string
   bundled: string | undefined
@@ -950,6 +1218,8 @@ type Resolution =
       manifest: VmManifest
       manifestSha: string
       files: Partial<Record<VmRole, VmFileEntry>>
+      /** Every tool layer of the version for this platform. */
+      layers: GuestLayerEntry[]
     }
 
 /**
@@ -1024,7 +1294,13 @@ async function resolveGuest(
       if (installed) return keep(why)
       throw new VmImageError(why)
     }
-    if (installed && latest === installed.version) return { kind: 'current' }
+    // Already the one, with every layer asked for: nothing more to read.
+    if (
+      installed &&
+      latest === installed.version &&
+      layersCover(join(o.configDir, 'vm'), installed, o.need)
+    )
+      return { kind: 'current' }
     version = latest
   }
 
@@ -1044,19 +1320,23 @@ async function resolveGuest(
       `refusing the VM image manifest ${url}: its signature does not verify with this mirab's mirab-guest key (${keyFingerprint(publicKey)}); the manifest was changed, or signed by another key`,
     )
   const manifestSha = createHash('sha256').update(raw).digest('hex')
-  let manifest: VmManifest
-  try {
-    manifest = guestManifestSchema.parse(JSON.parse(raw.toString('utf8')))
-  } catch (e) {
-    throw new VmImageError(
+  const malformed = (e: unknown) =>
+    new VmImageError(
       `the VM image manifest ${url} is malformed: ${(e as Error).message}`,
     )
+  // What it says about itself first: an image for another protocol (its
+  // files laid out another way) is refused for that, not as malformed.
+  let header: z.infer<typeof guestManifestHeaderSchema>
+  try {
+    header = guestManifestHeaderSchema.parse(JSON.parse(raw.toString('utf8')))
+  } catch (e) {
+    throw malformed(e)
   }
-  if (manifest.version !== version)
+  if (header.version !== version)
     throw new VmImageError(
-      `refusing the VM image manifest ${url}: it is for mirab-guest ${manifest.version}, not ${version}`,
+      `refusing the VM image manifest ${url}: it is for mirab-guest ${header.version}, not ${version}`,
     )
-  const why = incompatibility(manifest, GUEST_PROTOCOL)
+  const why = incompatibility(header, GUEST_PROTOCOL)
   if (why) {
     if (installed && !o.version)
       return keep(`this mirab can't run mirab-guest ${version}: ${why}`)
@@ -1065,6 +1345,12 @@ async function resolveGuest(
       version,
     )
   }
+  let manifest: VmManifest
+  try {
+    manifest = guestManifestSchema.parse(JSON.parse(raw.toString('utf8')))
+  } catch (e) {
+    throw malformed(e)
+  }
   if (!o.version) {
     const days = (Date.now() - Date.parse(manifest.published_at)) / 86_400_000
     if (days > GUEST_STALE_DAYS)
@@ -1072,18 +1358,93 @@ async function resolveGuest(
         `latest mirab-guest ${version} was published ${Math.floor(days)} days ago: it may be frozen (images are rebuilt daily)`,
       )
   }
-  const files = manifest.platforms[platform] as
-    Partial<Record<VmRole, VmFileEntry>> | undefined
-  if (!files || requiredRoles(platform, bundled).some((r) => !files[r]))
+  const image = manifest.platforms[platform] as
+    | (Partial<Record<VmRole, VmFileEntry>> & { layers: GuestLayerEntry[] })
+    | undefined
+  if (!image || requiredRoles(platform, bundled).some((r) => !image[r]))
     throw new VmImageError(
       `the VM image manifest ${url} has no complete ${platform} image`,
     )
-  return { kind: 'manifest', version, url, manifest, manifestSha, files }
+  const { layers, ...files } = image
+  return {
+    kind: 'manifest',
+    version,
+    url,
+    manifest,
+    manifestSha,
+    files,
+    layers,
+  }
+}
+
+/** One file to have installed: a role's, or a layer's (by its name). */
+interface Target {
+  name: string
+  entry: VmFileEntry
+}
+
+/** A manifest names its files `blobs/<sha256>/<name>[.gz]`: `<name>`. */
+const storeName = (e: VmFileEntry) => basename(e.file).replace(/\.gz$/, '')
+
+/** Where an entry's unpacked bytes live in <config dir>/vm, as a record
+ *  names them: the store, under their sha256. */
+const refOf = (e: VmFileEntry): FileRef => ({
+  sha256: e.unpacked.sha256,
+  size: e.unpacked.size,
+  path: `${STORE}/${e.unpacked.sha256}/${storeName(e)}`,
+  packed: e.size,
+})
+
+/**
+ * What installing a resolved version means here: its base files, and the
+ * layers to have. Those are every layer (`all`, or nothing installed and
+ * nothing asked), or the ones `need` names, each with the layers it requires;
+ * and always the layers installed now, which move to this version with the
+ * rest (an update never takes a tool away).
+ */
+function planInstall(
+  configDir: string,
+  platform: VmPlatform,
+  trust: Pick<ReturnType<typeof trustOf>, 'publicKey' | 'bundled' | 'damaged'>,
+  r: Extract<Resolution, { kind: 'manifest' }>,
+  need: Need,
+): { base: Target[]; layers: Target[]; record?: ImageRecord } {
+  const dir = join(configDir, 'vm')
+  // The manifest lists a vz helper for a mirab that ships none (a checkout,
+  // the npm library); a mirab that ships its own never downloads it.
+  const base = fetchedRoles(platform, trust.bundled)
+    .filter((role) => r.files[role])
+    .map((role) => ({ name: role as string, entry: r.files[role]! }))
+  const record = readRecord(configDir)
+  const before =
+    record?.source === 'release' &&
+    record.platform === platform &&
+    record.key === keyFingerprint(trust.publicKey)
+      ? record
+      : undefined
+  let names: string[]
+  if (need === 'all' || need === undefined || before?.layout === 1)
+    names = r.layers.map((l) => l.name)
+  else
+    names = [
+      ...need,
+      ...(before?.layers ?? [])
+        .filter((l) => present(dir, l))
+        .map((l) => l.name),
+    ]
+  return {
+    base,
+    layers: layerClosure(r.layers, names).map((l) => ({
+      name: l.name,
+      entry: l,
+    })),
+    record: before,
+  }
 }
 
 async function fetchAndInstall(
   o: DownloadOptions,
-  paths: ReturnType<typeof vmImagePaths>,
+  dir: string,
   watchdog: ReturnType<typeof idle>,
 ): Promise<EnsureResult> {
   const { platform, publicKey, bundled, base, log } = o
@@ -1095,43 +1456,55 @@ async function fetchAndInstall(
     return 'installed'
   }
   if (r.kind === 'current') return 'installed'
-  const { version, manifest, manifestSha, files } = r
-
-  // The manifest lists a vz helper for a mirab that ships none (a checkout,
-  // the npm library); a mirab that ships its own never downloads it.
-  const roles = fetchedRoles(platform, bundled).filter((r) => files[r])
+  const { version, manifest, manifestSha } = r
+  const plan = planInstall(
+    o.configDir,
+    platform,
+    { publicKey, bundled, damaged: o.damaged },
+    r,
+    o.need,
+  )
   if (bundled) log(`using the mirab-vz shipped with mirab: ${bundled}`)
-  const stage = await mkdtemp(join(paths.dir, `${STAGE}${process.pid}-`))
+  const targets = [...plan.base, ...plan.layers]
+  // Only what the store lacks is downloaded: a file is kept by the sha256 of
+  // its bytes, whichever version first brought it.
+  const missing = targets.filter((t) => !present(dir, refOf(t.entry)))
+  const stage = await mkdtemp(join(dir, `${STAGE}${process.pid}-`))
   try {
-    const total = roles.reduce((n, r) => n + files[r]!.size, 0)
+    const total = missing.reduce((n, t) => n + t.entry.size, 0)
+    const kept = targets.length - missing.length
     log(
-      `downloading the VM image mirab-guest ${version} (${platform}, ${mb(total)}) into ${paths.dir}`,
+      missing.length === 0
+        ? `mirab-guest ${version} (${platform}): every file is already installed`
+        : `downloading the VM image mirab-guest ${version} (${platform}): ${missing.map((t) => t.name).join(', ')} (${mb(total)})${kept ? `; ${kept} file${kept === 1 ? '' : 's'} already installed` : ''}, into ${dir}`,
     )
     let before = 0
-    for (const role of roles) {
+    for (const [i, t] of missing.entries()) {
       const offset = before
       await downloadFile(
-        `${base}/${version}/${files[role]!.file}`,
-        files[role]!,
-        join(stage, role),
-        role,
+        `${base}/${t.entry.file}`,
+        t.entry,
+        join(stage, String(i)),
+        t.name,
         log,
         watchdog,
         (done) => {
           o.progress({
-            role,
+            role: t.name,
             done,
-            total: files[role]!.size,
+            total: t.entry.size,
             imageDone: offset + done,
             imageTotal: total,
           })
         },
       )
-      before += files[role]!.size
+      before += t.entry.size
     }
+    const was = plan.record
     const record: ImageRecord = {
       source: 'release',
       name: 'mirab-guest',
+      layout: 2,
       version,
       platform,
       protocol: manifest.protocol,
@@ -1139,11 +1512,27 @@ async function fetchAndInstall(
       commit: manifest.commit,
       manifest: manifestSha,
       key: keyFingerprint(publicKey),
-      files: Object.fromEntries(roles.map((r) => [r, files[r]!.unpacked])),
+      files: Object.fromEntries(plan.base.map((t) => [t.name, refOf(t.entry)])),
+      // Every layer of the version; the ones not asked for have no file yet.
+      layers: r.layers.map((l) => ({
+        ...refOf(l),
+        name: l.name,
+        version: l.version,
+        requires: l.requires,
+      })),
+      // A layer added to the version already installed changes no file a
+      // VM could be using: the generation before stays the one it was.
+      previous: !was
+        ? []
+        : was.version === version && was.layout === 2
+          ? was.previous
+          : [
+              ...Object.values(was.files).map((f) => f.path),
+              ...was.layers.map((l) => l.path),
+            ],
     }
-    // The record is written whole in the stage, then: the old record goes
-    // first (a kill between renames leaves no record, so the next start
-    // installs again), the files move in, and the record moves in last.
+    // The record is written whole in the stage and reaches the disk before
+    // anything moves.
     const staged = join(stage, 'image.json')
     const fh = await open(staged, 'w', 0o644)
     try {
@@ -1153,21 +1542,56 @@ async function fetchAndInstall(
       await fh.close()
     }
     if (watchdog.signal.aborted) throw watchdog.signal.reason
-    await rm(paths.record, { force: true })
-    for (const role of roles) {
-      await chmod(
-        join(stage, role),
-        role === 'vz' || role === 'agent' ? 0o755 : 0o644,
-      )
-      await rename(join(stage, role), paths[role])
+    // Each new file goes into the store under its own sha256: a name no
+    // installed image uses yet, so nothing a VM is reading changes.
+    await mkdir(join(dir, STORE), { recursive: true, mode: 0o700 })
+    for (const [i, t] of missing.entries()) {
+      const from = join(stage, String(i))
+      const to = join(dir, refOf(t.entry).path)
+      await chmod(from, t.name === 'vz' || t.name === 'agent' ? 0o755 : 0o644)
+      await mkdir(dirname(to), { recursive: true, mode: 0o700 })
+      await rename(from, to)
+      await syncDir(dirname(to))
     }
-    await rename(staged, paths.record)
-    await syncDir(paths.dir)
+    await syncDir(join(dir, STORE))
+    // The switch: one rename. Before it every VM start reads the old record
+    // and its files; after it, the new one. Neither sees a mix.
+    await rename(staged, join(dir, 'image.json'))
+    await syncDir(dir)
+    await sweepStore(dir, record)
     log(`VM image mirab-guest ${version} verified and installed`)
-    return 'downloaded'
+    return missing.length === 0 && was?.version === version
+      ? 'installed'
+      : 'downloaded'
   } finally {
     await rm(stage, { recursive: true, force: true })
   }
+}
+
+/** Remove what no record names any more: store files and the flat files of
+ *  an image from before the layers, except this record's and the ones the
+ *  record before it named (a VM that read that record may still be opening
+ *  them; one already running has them open, and a removed file stays until
+ *  it is closed). */
+async function sweepStore(dir: string, record: ImageRecord) {
+  const keep = new Set([
+    ...Object.values(record.files).map((f) => f.path),
+    ...record.layers.map((l) => l.path),
+    ...record.previous,
+  ])
+  const list = (path: string) => readdir(join(dir, path)).catch(() => [])
+  const stored: string[] = []
+  for (const sha of await list(STORE))
+    for (const name of await list(`${STORE}/${sha}`))
+      stored.push(`${STORE}/${sha}/${name}`)
+  await Promise.all(
+    [...stored, ...Object.values(FLAT)]
+      .filter((path) => !keep.has(path))
+      .map((path) => rm(join(dir, path), { force: true })),
+  )
+  // A sha256's directory goes with its last file.
+  for (const sha of await list(STORE))
+    await rmdir(join(dir, STORE, sha)).catch(() => {})
 }
 
 /** The renames reach the disk (not every platform can open a directory). */
@@ -1202,11 +1626,60 @@ function hashing(onBytes?: (n: number) => void) {
   return { tap, digest: () => hash.digest('hex'), bytes: () => bytes }
 }
 
+const ZEROS = Buffer.alloc(64 * 1024)
+const allZero = (chunk: Buffer) => {
+  for (let at = 0; at < chunk.length; at += ZEROS.length) {
+    const piece = chunk.subarray(at, at + ZEROS.length)
+    if (!piece.equals(ZEROS.subarray(0, piece.length))) return false
+  }
+  return true
+}
+
+/** A file written as it streams in, with its runs of zeros left as holes:
+ *  the base rootfs is a 3 GiB image holding a few hundred MB, and takes that
+ *  much disk, not 3 GiB. Its bytes read back the same. */
+function sparseFile(path: string, mode: number): Writable {
+  let fh: Awaited<ReturnType<typeof open>> | undefined
+  let at = 0
+  const close = async () => {
+    const h = fh
+    fh = undefined
+    await h?.close()
+  }
+  return new Writable({
+    construct(done) {
+      open(path, 'w', mode).then((h) => {
+        fh = h
+        done()
+      }, done)
+    },
+    write(chunk: Buffer, _enc, done) {
+      const start = at
+      at += chunk.length
+      if (allZero(chunk)) return done()
+      fh!.write(chunk, 0, chunk.length, start).then(() => done(), done)
+    },
+    final(done) {
+      // The length, when the file ends in a hole.
+      fh!
+        .truncate(at)
+        .then(close)
+        .then(() => done(), done)
+    },
+    destroy(error, done) {
+      close().then(
+        () => done(error),
+        () => done(error),
+      )
+    },
+  })
+}
+
 async function downloadFile(
   url: string,
   want: VmFileEntry,
   to: string,
-  role: VmRole,
+  role: string,
   log: (line: string) => void,
   watchdog: ReturnType<typeof idle>,
   progress: (done: number) => void,
@@ -1260,9 +1733,11 @@ async function downloadFile(
     await pipeline(
       Readable.fromWeb(res.body as never),
       packed.tap,
-      createGunzip(),
+      // A `.gz` is unpacked on the way in; a layer (squashfs, compressed
+      // inside) is installed as it is, and checked twice all the same.
+      url.endsWith('.gz') ? createGunzip() : new PassThrough(),
       unpacked.tap,
-      createWriteStream(to, { mode: 0o600 }),
+      sparseFile(to, 0o600),
       { signal: watchdog.signal },
     )
   } catch (e) {

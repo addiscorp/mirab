@@ -122,10 +122,10 @@ export async function serveControl(o: ControlOptions): Promise<void> {
   const spawned = new Map<string, Socket>()
   const tasks = new Map<string, Task>()
   let ready = false
-  /** One `prepare` per version asked for (none: latest) at a time on this
-   *  connection: a second for the same one joins the first (and its events
-   *  aren't sent twice). The download itself is shared with every other
-   *  caller in ensureVmImage. */
+  /** One `prepare` per version (none: latest) and set of programs asked for
+   *  at a time on this connection: a second for the same joins the first
+   *  (and its events aren't sent twice). The download itself is shared with
+   *  every other caller in ensureVmImage. */
   const preparing = new Map<string, Promise<unknown>>()
   /** Aborted when the client leaves: a `prepare` it started stops. */
   const gone = new AbortController()
@@ -229,7 +229,13 @@ export async function serveControl(o: ControlOptions): Promise<void> {
       return { protocol: CONTROL_PROTOCOL, version: o.version }
     },
     availability,
-    image_info: async ({ version }: { version?: string }) => {
+    image_info: async ({
+      version,
+      programs,
+    }: {
+      version?: string
+      programs?: string[]
+    }) => {
       const platform =
         o.vm?.platform === undefined ? vmPlatform() : o.vm.platform
       if (!platform)
@@ -241,6 +247,7 @@ export async function serveControl(o: ControlOptions): Promise<void> {
         const i = await guestImageInfo({
           configDir: o.configDir,
           version,
+          programs,
           platform,
           base: o.vm?.base,
           publicKey: o.vm?.publicKey,
@@ -251,6 +258,17 @@ export async function serveControl(o: ControlOptions): Promise<void> {
           ...(i.detail ? { detail: i.detail } : {}),
           download_bytes: i.downloadBytes,
           disk_bytes: i.diskBytes,
+          files: i.files.map((f) => ({
+            name: f.name,
+            kind: f.kind,
+            ...(f.version ? { version: f.version } : {}),
+            ...(f.requires ? { requires: f.requires } : {}),
+            wanted: f.wanted,
+            installed: f.installed,
+            size: f.size,
+            disk_bytes: f.diskBytes,
+            download_bytes: f.downloadBytes,
+          })),
           ...(i.installed ? { installed: i.installed } : {}),
           current: i.current,
         }
@@ -260,54 +278,65 @@ export async function serveControl(o: ControlOptions): Promise<void> {
         throw e
       }
     },
-    prepare: ({ version }: { version?: string } = {}) =>
-      preparing.get(version ?? '') ??
-      (() => {
-        const p = (async () => {
-          const platform =
-            o.vm?.platform === undefined ? vmPlatform() : o.vm.platform
-          // No image is published for this machine: nothing to fetch, and
-          // availability says what there is (a hand-built image, or
-          // not_configured).
-          if (!platform) return availability()
-          const { vmUnavailable, vmIncompatible } = await prepareVm(
-            o.configDir,
-            {
-              want: true,
-              base: o.vm?.base,
-              version: version ?? o.vm?.version,
-              publicKey: o.vm?.publicKey,
-              // prepare rolls forward: a newer `latest` replaces the installed image.
-              update: true,
-              platform,
-              backendReady: o.vm?.backendReady,
-              signal: gone.signal,
-              log: (line) => emit({ event: 'prepare_log', line }),
-              progress: (p) =>
-                emit({
-                  event: 'prepare_progress',
-                  file: p.role,
-                  done: p.done,
-                  total: p.total,
-                  image_done: p.imageDone,
-                  image_total: p.imageTotal,
-                }),
-            },
-          )
-          if (vmUnavailable)
-            return {
-              available: false,
-              backend: vmBackend(),
-              reason: vmIncompatible
-                ? 'image_incompatible'
-                : 'image_unavailable',
-              detail: vmUnavailable,
-            }
-          return availability()
-        })().finally(() => preparing.delete(version ?? ''))
-        preparing.set(version ?? '', p)
-        return p
-      })(),
+    prepare: ({
+      version,
+      programs,
+    }: { version?: string; programs?: string[] } = {}) => {
+      const asked = JSON.stringify([
+        version ?? '',
+        programs ? [...programs].sort() : null,
+      ])
+      return (
+        preparing.get(asked) ??
+        (() => {
+          const p = (async () => {
+            const platform =
+              o.vm?.platform === undefined ? vmPlatform() : o.vm.platform
+            // No image is published for this machine: nothing to fetch, and
+            // availability says what there is (a hand-built image, or
+            // not_configured).
+            if (!platform) return availability()
+            const { vmUnavailable, vmIncompatible } = await prepareVm(
+              o.configDir,
+              {
+                want: true,
+                base: o.vm?.base,
+                version: version ?? o.vm?.version,
+                publicKey: o.vm?.publicKey,
+                // prepare rolls forward: a newer `latest` replaces the installed image.
+                update: true,
+                programs,
+                platform,
+                backendReady: o.vm?.backendReady,
+                signal: gone.signal,
+                log: (line) => emit({ event: 'prepare_log', line }),
+                progress: (p) =>
+                  emit({
+                    event: 'prepare_progress',
+                    file: p.role,
+                    done: p.done,
+                    total: p.total,
+                    image_done: p.imageDone,
+                    image_total: p.imageTotal,
+                  }),
+              },
+            )
+            if (vmUnavailable)
+              return {
+                available: false,
+                backend: vmBackend(),
+                reason: vmIncompatible
+                  ? 'image_incompatible'
+                  : 'image_unavailable',
+                detail: vmUnavailable,
+              }
+            return availability()
+          })().finally(() => preparing.delete(asked))
+          preparing.set(asked, p)
+          return p
+        })()
+      )
+    },
     file_put: async ({ session: id, path, content, mode }) => {
       const bytes = Buffer.from(content, 'base64')
       if (bytes.length > MAX_FILE)

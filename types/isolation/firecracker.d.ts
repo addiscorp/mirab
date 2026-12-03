@@ -5,6 +5,12 @@ export interface FirecrackerConfig {
     kernel: string;
     /** Read-only base image containing mirab-guest-agent and /init-mirab.sh. */
     rootfs: string;
+    /** Tool layers: each a read-only drive of its own, the same file for every
+     *  VM, never copied and never written. */
+    layers?: {
+        name: string;
+        path: string;
+    }[];
     memoryMiB: number;
     vcpus: number;
     /** Guest vsock port the agent listens on. */

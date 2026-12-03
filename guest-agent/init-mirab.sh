@@ -28,9 +28,19 @@ for kv in $(cat /proc/cmdline); do
 done
 # vz has no clock source the guest trusts at boot; the host passes its time.
 [ -n "${now:-}" ] && /bin/date -s "@$now" >/dev/null
-# Firecracker: the per-job ext4 drive. vz: a virtio-fs share of a per-VM clone.
-if [ -b /dev/vdb ]; then
-  /bin/mount /dev/vdb /workspace
+# The tool layers (APS 29): every extra disk that is one goes to
+# /opt/tools/<name>, read-only under a tmpfs overlay, and onto PATH.
+/bin/sh /usr/local/lib/mirab/layers.sh mount
+# Firecracker: the per-job ext4 drive, the one disk after the root that is no
+# layer. vz: a virtio-fs share of a per-VM clone.
+work=''
+for sys in /sys/block/vd*; do
+  dev=/dev/${sys##*/}
+  [ "$dev" != /dev/vda ] && [ -b "$dev" ] || continue
+  /bin/grep -qx "$dev" /run/mirab/layer-devices || { work=$dev; break; }
+done
+if [ -n "$work" ]; then
+  /bin/mount "$work" /workspace
 else
   /bin/mount -t virtiofs workspace /workspace 2>/dev/null || echo "mirab: no workspace"
 fi

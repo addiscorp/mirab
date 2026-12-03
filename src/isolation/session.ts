@@ -6,6 +6,13 @@ import shared from './guest-protocol.json'
 
 /** The guest-agent wire protocol this CLI speaks; guest-agent/src/main.rs reads the same file. */
 export const GUEST_PROTOCOL: number = shared.protocol
+/** Protocol 3 is protocol 2's wire, unchanged; what it adds is on the image's
+ *  side: one rootfs became a base plus tool layers, which the host attaches
+ *  as disks and init mounts (APS 29 §1). A protocol-2 agent answers this
+ *  mirab exactly as a protocol-3 one does, so an image installed before the
+ *  split (every tool in its one rootfs) still boots; `prepare` replaces it
+ *  with a layered one, and mirab never installs a protocol-2 image again. */
+export const LEGACY_GUEST_PROTOCOL = 2
 /** Where the guest image is rebuilt from; printed with every mismatch. */
 export const REBUILD_HINT =
   process.platform === 'darwin'
@@ -196,7 +203,11 @@ export class GuestProtocolError extends Error {}
 /** Refuse a guest agent that speaks another protocol, at connect time and
  *  with the fix, instead of failing mid-session on an op it lacks. */
 export function checkGuestProtocol(hello: GuestHello, image: string) {
-  if (hello.protocol === GUEST_PROTOCOL) return
+  if (
+    hello.protocol === GUEST_PROTOCOL ||
+    hello.protocol === LEGACY_GUEST_PROTOCOL
+  )
+    return
   const agent = `mirab-guest-agent ${hello.agent ?? '(no version, before 0.2.0)'}`
   throw new GuestProtocolError(
     hello.protocol < GUEST_PROTOCOL

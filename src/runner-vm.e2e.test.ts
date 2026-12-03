@@ -41,11 +41,21 @@ describe.skipIf(!testConfig)('runner VM, live', () => {
       { rootGiB: 6, listen: [] },
     )
     try {
-      // Nothing mounted at /workspace: no virtio-fs share, no second drive.
+      // Nothing mounted at /workspace: no virtio-fs share, no work drive.
+      // Every disk after the root is one of the image's own tool layers
+      // (read-only, the same for every VM), and init took none for work.
       const mounts = await sh(iso, 'cat /proc/mounts')
       expect(mounts.code).toBe(0)
       expect(mounts.out).not.toMatch(/ \/workspace /)
-      expect((await sh(iso, 'ls /dev/vdb')).code).not.toBe(0)
+      const disks = await sh(
+        iso,
+        'ls /dev/vd? | grep -vx /dev/vda | sort | tr "\\n" " "; echo; sort /run/mirab/layer-devices | tr "\\n" " "',
+      )
+      const [extra, layers] = disks.out.split('\n')
+      expect(extra).toBe(layers ?? '')
+      expect((extra ?? '').trim().split(' ').filter(Boolean)).toHaveLength(
+        host.vm!.layers?.length ?? 0,
+      )
 
       // The guest sees the grown disk, and the filesystem fills it while mounted.
       const sectors = await sh(iso, 'cat /sys/block/vda/size')

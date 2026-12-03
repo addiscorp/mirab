@@ -1,25 +1,35 @@
 // mirab-guest, the published microVM guest image (src/isolation/guest-image.ts
 // has its versions, layout and signature; src/isolation/image.ts reads it),
-// all from the one recipe (guest-agent/rootfs.Dockerfile via
-// scripts/build-vm-guest.sh). guest.yml builds each architecture on its own
-// runner, gzips the files, and its publish job writes, signs and uploads the
-// manifest:
+// all from the one recipe (guest-agent/rootfs.Dockerfile and
+// layers.Dockerfile via scripts/build-vm-guest.sh): a base plus one layer per
+// tool (APS 29 §1-2). guest.yml builds each architecture on its own runner,
+// and its publish job writes, signs and uploads the manifest:
 //
-//   bun scripts/vm-release.ts build x64 <out>     linux-x64 (vmlinux) and darwin-x64
-//                                                 (bzImage): one kernel, one rootfs
-//   bun scripts/vm-release.ts build arm64 <out>   darwin-arm64 (Image, arm64 rootfs)
-//   scripts/build-vz-helper.sh                    mirab-vz for each Mac (macOS)
-//   cargo build (guest-agent/, on Apple silicon)  mirab-guest-agent for macOS guests (darwin-arm64)
-//   gzip -n <out>/<platform>/*                    what is uploaded
+//   bun scripts/vm-release.ts build x64 <out> [--previous <base url>]
+//                                                 linux-x64 (vmlinux) and darwin-x64 (bzImage):
+//                                                 one kernel, one base rootfs, the layers
+//   bun scripts/vm-release.ts build arm64 <out> [--previous <base url>]
+//                                                 darwin-arm64 (Image, arm64 rootfs and layers)
+//   bun scripts/vm-release.ts helper <platform> <out> --vz <mirab-vz> [--agent <agent>] [--previous <base url>]
+//                                                 a Mac's vz helper (and the macOS guest agent)
+//     each writes <out>/build.json (the manifest entries of what it built or
+//     kept) and <out>/blobs/<sha256>/<name> (the files it built). With
+//     --previous, a file whose inputs are the published latest's (inputKeys)
+//     is not built or uploaded again: its entry is that version's, same bytes,
+//     so no machine downloads it again. The base is also kept when its Ubuntu
+//     packages are the published base's.
 //   bun scripts/vm-release.ts version             a new version, v<MST date>-<epoch>, for now
-//   bun scripts/vm-release.ts manifest <dir> <version>
-//                                                 <dir>/manifest.json from <dir>/<platform>/*.gz
+//   bun scripts/vm-release.ts manifest <dir> <version> <build.json>...
+//                                                 <dir>/manifest.json from every build's entries
+//                                                 (and <dir>/components.json's sha256)
 //   bun scripts/vm-release.ts sign <manifest.json> [--public-key <pem>]
 //                                                 <manifest.json>.sig, with the PEM private key
 //                                                 in MIRAB_GUEST_SIGNING_KEY; then checks it
 //                                                 with mirab's own verifier and key
 //   bun scripts/vm-release.ts verify <manifest.json> [--public-key <pem>]
 //                                                 that check alone
+//   bun scripts/vm-release.ts files <manifest.json>
+//                                                 `<file> <sha256>` for every file it names
 //   bun scripts/vm-release.ts check-latest <latest.json> <version> [--manifest <m> --commit <sha>]
 //                                                 guest.yml: `latest` only moves forward, in
 //                                                 time and in history
@@ -32,12 +42,18 @@
 // same recipe for a local install.
 import { createHash, createPrivateKey, sign } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { createReadStream, existsSync } from 'node:fs'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
-import { Transform } from 'node:stream'
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  readdirSync,
+  readFileSync,
+} from 'node:fs'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { basename, join, resolve } from 'node:path'
+import { PassThrough, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { createGunzip } from 'node:zlib'
+import { createGzip } from 'node:zlib'
 import {
   MIN_MIRAB_BY_PROTOCOL,
   GUEST_PUBLIC_KEY,
@@ -50,8 +66,17 @@ import {
   protocolLatestPath,
   verifyGuestSignature,
   type GuestFileEntry,
+  type GuestLayerEntry,
   type GuestManifest,
 } from '../src/isolation/guest-image'
+import {
+  dockerBuildArgs,
+  kernelSpec,
+  layerSpecs,
+  loadGuestComponents,
+  guestComponentsSchema,
+  toolSpecs,
+} from './guest-components'
 import {
   ensureVmImage,
   GUEST_RELEASES,
@@ -72,15 +97,295 @@ function run(argv: string[], env: Record<string, string> = {}) {
     throw new Error(`${argv.join(' ')} exited ${r.status ?? r.signal}`)
 }
 
-/** The guest from the one recipe, into `<work>`: rootfs.ext4, the guest
- *  agent, and mirab's kernel for this architecture (Image on arm64; bzImage
- *  and vmlinux from one x86_64 compile). */
-export function buildGuest(work: string) {
-  run(['sh', join(ROOT, 'scripts/build-vm-guest.sh'), work])
+/** The guest from the one recipe, into `<work>`: the base (rootfs.ext4), the
+ *  tool layers (layers/<name>.sqfs), the guest agent, and mirab's kernel for
+ *  this architecture (Image on arm64; bzImage and vmlinux from one x86_64
+ *  compile). `env`: scripts/build-vm-guest.sh's MIRAB_GUEST_* settings. */
+export function buildGuest(work: string, env: Record<string, string> = {}) {
+  run(['sh', join(ROOT, 'scripts/build-vm-guest.sh'), work], env)
 }
 
-/** Every platform's image this runner's architecture builds. */
-async function build(arch: 'x64' | 'arm64', out: string) {
+/** sha256 over `parts`, each prefixed by its length (so no two lists of
+ *  parts read as the same bytes). */
+export function inputKey(parts: (string | Uint8Array)[]): string {
+  const h = createHash('sha256')
+  for (const p of parts) {
+    const bytes = typeof p === 'string' ? Buffer.from(p) : p
+    h.update(`${bytes.length}:`)
+    h.update(bytes)
+  }
+  return h.digest('hex')
+}
+
+/** The `# >>> recipe: <name>` … `# <<< recipe: <name>` blocks of
+ *  scripts/build-vm-guest.sh: the commands that make one kind of file. */
+export function recipe(script: string, name: string): string {
+  const blocks = [
+    ...script.matchAll(
+      new RegExp(
+        `^[ \\t]*# >>> recipe: ${name}\\n([\\s\\S]*?)^[ \\t]*# <<< recipe: ${name}\\n`,
+        'gm',
+      ),
+    ),
+  ].map((m) => m[1]!)
+  if (blocks.length === 0)
+    throw new Error(`scripts/build-vm-guest.sh has no recipe block '${name}'`)
+  return blocks.join('\n')
+}
+
+/** Every file under `dir`, as `<relative path>` and its bytes, in name order. */
+function tree(dir: string, under = ''): (string | Uint8Array)[] {
+  return readdirSync(join(dir, under), { withFileTypes: true })
+    .sort((a, b) => (a.name < b.name ? -1 : 1))
+    .flatMap((e) => {
+      const rel = under ? `${under}/${e.name}` : e.name
+      return e.isDirectory()
+        ? tree(dir, rel)
+        : [rel, readFileSync(join(dir, rel))]
+    })
+}
+
+/**
+ * What each file of an architecture's guest is built from, as one sha256 per
+ * file. A file is published again only when its key changes (the base: also
+ * when its Ubuntu packages do), so a new Codex gives a new codex layer and
+ * the same kernel, base and other layers, byte for byte.
+ * - kernel: its config, the pinned source, and the commands that compile it;
+ * - rootfs: the base's Dockerfile and build args, init, layers.sh, the guest
+ *   agent's source and protocol, and the commands that build it;
+ * - a layer: its stage's Dockerfile and build args (Bun's version and
+ *   sha256), the tool's package.json and bun.lock, and the commands that
+ *   make the image.
+ */
+export function inputKeys(
+  arch: 'x64' | 'arm64',
+  root: string = ROOT,
+): { kernel: string; rootfs: string; layers: Record<string, string> } {
+  const read = (path: string) => readFileSync(join(root, path))
+  const script = read('scripts/build-vm-guest.sh').toString('utf8')
+  const inventory = loadGuestComponents(
+    join(root, 'guest-agent/components.json'),
+  )
+  const args = dockerBuildArgs(inventory)
+  const kernel = kernelSpec(inventory)
+  const tools = new Map(toolSpecs(inventory).map((t) => [t.id, t]))
+  return {
+    kernel: inputKey([
+      'kernel',
+      arch,
+      recipe(script, 'kernel'),
+      read(
+        `guest-agent/${arch === 'x64' ? 'kernel-x86_64.config' : 'kernel-arm64-vz.config'}`,
+      ),
+      kernel.version,
+      kernel.sha256,
+    ]),
+    rootfs: inputKey([
+      'rootfs',
+      arch,
+      recipe(script, 'common'),
+      recipe(script, 'rootfs'),
+      read('guest-agent/rootfs.Dockerfile'),
+      JSON.stringify(args.rootfs),
+      read('guest-agent/init-mirab.sh'),
+      read('guest-agent/layers.sh'),
+      read('guest-agent/Cargo.toml'),
+      read('guest-agent/Cargo.lock'),
+      ...tree(join(root, 'guest-agent/src')),
+      read('src/isolation/guest-protocol.json'),
+    ]),
+    layers: Object.fromEntries(
+      layerSpecs(inventory).map((l) => {
+        const tool = tools.get(l.name)
+        return [
+          l.name,
+          inputKey([
+            'layer',
+            l.name,
+            arch,
+            recipe(script, 'layers'),
+            read('guest-agent/layers.Dockerfile'),
+            JSON.stringify(args.layers),
+            ...(tool
+              ? [
+                  read(`${tool.install.dir}/package.json`),
+                  read(`${tool.install.dir}/bun.lock`),
+                ]
+              : []),
+          ]),
+        ]
+      }),
+    ),
+  }
+}
+
+/** What a Mac's vz helper and the macOS guest agent are built from. */
+export function helperInputKeys(
+  platform: VmPlatform,
+  root: string = ROOT,
+): { vz: string; agent: string } {
+  const read = (path: string) => readFileSync(join(root, path))
+  return {
+    vz: inputKey([
+      'vz',
+      platform,
+      read('vz/mirab-vz.swift'),
+      read('vz/mirab-vz.entitlements'),
+      read('scripts/build-vz-helper.sh'),
+    ]),
+    agent: inputKey([
+      'agent',
+      platform,
+      read('guest-agent/Cargo.toml'),
+      read('guest-agent/Cargo.lock'),
+      ...tree(join(root, 'guest-agent/src')),
+      read('src/isolation/guest-protocol.json'),
+    ]),
+  }
+}
+
+/** One platform's entries, whole or in part (a build gives some roles). */
+export type PlatformEntries = {
+  kernel?: GuestFileEntry
+  rootfs?: GuestFileEntry
+  vz?: GuestFileEntry
+  agent?: GuestFileEntry
+  layers?: GuestLayerEntry[]
+}
+/** `<out>/build.json`: what one build job contributes to the manifest. */
+export interface BuildResult {
+  platforms: Partial<Record<VmPlatform, PlatformEntries>>
+  /** The base's Ubuntu packages (dpkg.tsv), per architecture. */
+  dpkg?: Record<string, string>
+}
+
+/**
+ * `<path>` as a published file in `<out>/blobs/<sha256>/<name>`: gzipped
+ * (`<name>` ends `.gz`) or as it is. The sha256 in the path is that of the
+ * bytes published; the entry also has the sha256 of what they unpack to.
+ */
+export async function stageBlob(
+  out: string,
+  path: string,
+  name: string,
+  inputs?: string,
+): Promise<GuestFileEntry> {
+  const gz = name.endsWith('.gz')
+  const packed = createHash('sha256'),
+    unpacked = createHash('sha256')
+  let size = 0,
+    unpackedSize = 0
+  await mkdir(join(out, 'blobs'), { recursive: true })
+  const part = join(out, 'blobs', `.part-${process.pid}-${basename(name)}`)
+  const tap = (f: (c: Buffer) => void) =>
+    new Transform({
+      transform(chunk: Buffer, _enc, done) {
+        f(chunk)
+        done(null, chunk)
+      },
+    })
+  await pipeline(
+    createReadStream(path),
+    tap((c) => {
+      unpacked.update(c)
+      unpackedSize += c.length
+    }),
+    // No name or time in the header: the same bytes give the same file.
+    gz ? createGzip({ level: 6 }) : new PassThrough(),
+    tap((c) => {
+      packed.update(c)
+      size += c.length
+    }),
+    createWriteStream(part),
+  )
+  const sha256 = packed.digest('hex')
+  await mkdir(join(out, 'blobs', sha256), { recursive: true })
+  await rename(part, join(out, 'blobs', sha256, name))
+  return {
+    file: `blobs/${sha256}/${name}`,
+    sha256,
+    size,
+    unpacked: { sha256: unpacked.digest('hex'), size: unpackedSize },
+    ...(inputs ? { inputs } : {}),
+  }
+}
+
+/** The published latest for this source's guest protocol at `base`: its
+ *  manifest, once its signature verifies, and its inventory (checked against
+ *  the manifest's sha256). Undefined when nothing is published yet. What a
+ *  build keeps unchanged files from. */
+export async function publishedLatest(
+  base: string,
+  publicKeyPem: string = GUEST_PUBLIC_KEY,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ manifest: GuestManifest; components?: Buffer } | undefined> {
+  const manifest = await latestManifest(base, publicKeyPem, fetchImpl)
+  if (!manifest) return undefined
+  let components: Buffer | undefined
+  if (manifest.components) {
+    const url = `${base}/${manifest.version}/components.json`
+    const r = await fetchImpl(url)
+    if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`)
+    components = Buffer.from(await r.arrayBuffer())
+    if (
+      createHash('sha256').update(components).digest('hex') !==
+      manifest.components.sha256
+    )
+      throw new Error(
+        `mirab-guest ${manifest.version}'s components.json is not the one its manifest names`,
+      )
+  }
+  return { manifest, components }
+}
+
+/** The Ubuntu packages `components` (a published inventory) lists for
+ *  `arch`, as dpkg.tsv lines. */
+function publishedDpkg(components: Buffer | undefined, arch: string) {
+  if (!components) return undefined
+  const inventory = guestComponentsSchema.parse(
+    JSON.parse(components.toString('utf8')),
+  )
+  const list = inventory.components.find((c) => c.kind === 'base-os')
+    ?.installed?.[arch]
+  return list?.map((p) => `${p.package}\t${p.version}\n`).join('')
+}
+
+/**
+ * Which published files a build keeps, bytes and all: the ones built from
+ * the very inputs this checkout has (their `inputs` key is this build's).
+ * `before`: the published latest's entries for each platform this
+ * architecture builds (one kernel each; one base and one set of layers
+ * between them). The base is only a candidate: it is rebuilt all the same,
+ * and kept when its Ubuntu packages turn out to be the published ones.
+ */
+export function keptEntries(
+  keys: ReturnType<typeof inputKeys>,
+  before: (PlatformEntries | undefined)[],
+  layerNames: string[],
+): { kernel: boolean; rootfs: boolean; layers: Map<string, GuestLayerEntry> } {
+  const first = before[0]
+  return {
+    kernel:
+      before.length > 0 &&
+      before.every((b) => b?.kernel?.inputs === keys.kernel),
+    rootfs: first?.rootfs?.inputs === keys.rootfs,
+    layers: new Map(
+      layerNames.flatMap((name) => {
+        const was = first?.layers?.find((x) => x.name === name)
+        return was && was.inputs === keys.layers[name] ? [[name, was]] : []
+      }),
+    ),
+  }
+}
+
+/** Every platform's image this runner's architecture builds, into
+ *  `<out>/build.json` and `<out>/blobs/`. `previous`: the published latest;
+ *  a file whose inputs are unchanged keeps its entry, and isn't built. */
+export async function build(
+  arch: 'x64' | 'arm64',
+  out: string,
+  previous?: { manifest: GuestManifest; components?: Buffer },
+): Promise<BuildResult> {
   // Linux with Docker, or a Mac whose Docker (Colima) runs this architecture.
   const docker = spawnSync(
     'docker',
@@ -94,29 +399,112 @@ async function build(arch: 'x64' | 'arm64', out: string) {
     throw new Error(
       `the ${arch} images build with a ${want} Docker (this one: ${docker || 'none'})`,
     )
+  const platforms: VmPlatform[] =
+    arch === 'x64' ? ['linux-x64', 'darwin-x64'] : ['darwin-arm64']
+  const keys = inputKeys(arch)
+  const layers = layerSpecs(loadGuestComponents())
+  const before = platforms.map((p) => previous?.manifest.platforms[p])
+  const first = before[0]
+  const kept = keptEntries(
+    keys,
+    before,
+    layers.map((l) => l.name),
+  )
+  const keptKernel = kept.kernel,
+    keptLayers = kept.layers
   const work = join(out, '.guest')
-  buildGuest(work)
-  const take = async (platform: VmPlatform, name: string, from: string) => {
-    await mkdir(join(out, platform), { recursive: true })
-    if (!existsSync(join(work, from)))
-      throw new Error(`build-vm-guest.sh produced no ${from}`)
-    // GNU cp keeps the rootfs sparse; on a Mac, an APFS clone does.
-    run([
-      'cp',
-      process.platform === 'darwin' ? '-c' : '--sparse=always',
-      join(work, from),
-      join(out, platform, name),
-    ])
+  await mkdir(work, { recursive: true })
+  // The base is rebuilt every time (today's Ubuntu packages) and kept only
+  // when its inputs and its installed packages are the published base's.
+  const wasDpkg = kept.rootfs
+    ? publishedDpkg(previous?.components, arch)
+    : undefined
+  if (wasDpkg) await writeFile(join(work, 'published-dpkg.tsv'), wasDpkg)
+  buildGuest(work, {
+    MIRAB_GUEST_FRESH: '1',
+    MIRAB_GUEST_PARTS: [
+      'rootfs',
+      ...(keptKernel ? [] : ['kernel']),
+      ...layers.filter((l) => !keptLayers.has(l.name)).map((l) => l.name),
+    ].join(' '),
+    ...(wasDpkg
+      ? { MIRAB_GUEST_KEEP_ROOTFS: join(work, 'published-dpkg.tsv') }
+      : {}),
+  })
+  const built = (name: string) => {
+    if (!existsSync(join(work, name)))
+      throw new Error(`build-vm-guest.sh produced no ${name}`)
+    return join(work, name)
   }
-  if (arch === 'x64') {
-    await take('linux-x64', 'vmlinux', 'vmlinux')
-    await take('linux-x64', 'rootfs.ext4', 'rootfs.ext4')
-    await take('darwin-x64', 'bzImage', 'bzImage')
-    await take('darwin-x64', 'rootfs.ext4', 'rootfs.ext4')
-  } else {
-    await take('darwin-arm64', 'Image', 'Image')
-    await take('darwin-arm64', 'rootfs.ext4', 'rootfs.ext4')
+  const rootfs = existsSync(join(work, 'rootfs.ext4'))
+    ? await stageBlob(out, built('rootfs.ext4'), 'rootfs.ext4.gz', keys.rootfs)
+    : first!.rootfs
+  const layerEntries: GuestLayerEntry[] = []
+  for (const l of layers)
+    layerEntries.push(
+      keptLayers.get(l.name) ?? {
+        ...(await stageBlob(
+          out,
+          built(`layers/${l.name}.sqfs`),
+          `${l.name}.sqfs`,
+          keys.layers[l.name],
+        )),
+        name: l.name,
+        version: l.version,
+        requires: l.requires,
+      },
+    )
+  const result: BuildResult = {
+    platforms: {},
+    dpkg: { [arch]: await readFile(built('dpkg.tsv'), 'utf8') },
   }
+  for (const [i, platform] of platforms.entries()) {
+    const file = VM_PLATFORMS[platform].kernel
+    result.platforms[platform] = {
+      kernel: keptKernel
+        ? before[i]!.kernel
+        : await stageBlob(out, built(file), `${file}.gz`, keys.kernel),
+      rootfs,
+      layers: layerEntries,
+    }
+  }
+  await rm(work, { recursive: true, force: true })
+  await writeFile(
+    join(out, 'build.json'),
+    JSON.stringify(result, null, 2) + '\n',
+  )
+  return result
+}
+
+/** A Mac's vz helper (and, on Apple silicon, the macOS guest agent), built
+ *  by the caller, as `<out>/build.json` and `<out>/blobs/`. */
+export async function stageHelper(
+  platform: VmPlatform,
+  out: string,
+  files: { vz: string; agent?: string },
+  previous?: { manifest: GuestManifest },
+): Promise<BuildResult> {
+  const keys = helperInputKeys(platform)
+  const was = previous?.manifest.platforms[platform] as
+    PlatformEntries | undefined
+  const entries: PlatformEntries = {
+    vz:
+      was?.vz?.inputs === keys.vz
+        ? was.vz
+        : await stageBlob(out, files.vz, 'mirab-vz.gz', keys.vz),
+  }
+  if (files.agent)
+    entries.agent =
+      was?.agent?.inputs === keys.agent
+        ? was.agent
+        : await stageBlob(out, files.agent, 'mirab-guest-agent.gz', keys.agent)
+  const result: BuildResult = { platforms: { [platform]: entries } }
+  await mkdir(out, { recursive: true })
+  await writeFile(
+    join(out, 'build.json'),
+    JSON.stringify(result, null, 2) + '\n',
+  )
+  return result
 }
 
 /** The signature file for `manifest` (its exact bytes): base64 of the raw
@@ -203,6 +591,17 @@ export async function verifiedLatest(
   publicKeyPem: string = GUEST_PUBLIC_KEY,
   fetchImpl: typeof fetch = fetch,
 ): Promise<string | undefined> {
+  return (await latestManifest(base, publicKeyPem, fetchImpl))?.version
+}
+
+/** The manifest this source's guest protocol pointer names at `base`: its
+ *  signature verified with `publicKeyPem` before it is read, and naming the
+ *  version the pointer does. Undefined when the pointer isn't there yet. */
+async function latestManifest(
+  base: string,
+  publicKeyPem: string,
+  fetchImpl: typeof fetch,
+): Promise<GuestManifest | undefined> {
   const get = async (url: string) => {
     const r = await fetchImpl(url)
     if (r.status === 404) return undefined
@@ -214,20 +613,21 @@ export async function verifiedLatest(
   const version = guestLatestSchema.parse(
     JSON.parse(pointer.toString('utf8')),
   ).version
-  const manifest = await get(`${base}/${version}/manifest.json`)
+  const raw = await get(`${base}/${version}/manifest.json`)
   const sig = await get(`${base}/${version}/manifest.json.sig`)
-  if (!manifest || !sig)
+  if (!raw || !sig)
     throw new Error(`mirab-guest ${version} has no manifest or signature`)
-  if (
-    !(await verifyGuestSignature(manifest, sig.toString('utf8'), publicKeyPem))
+  const verified = await verifyGuestSignature(
+    raw,
+    sig.toString('utf8'),
+    publicKeyPem,
   )
+  if (!verified)
     throw new Error(`mirab-guest ${version}'s manifest does not verify`)
-  if (
-    guestManifestSchema.parse(JSON.parse(manifest.toString('utf8'))).version !==
-    version
-  )
+  const manifest = guestManifestSchema.parse(JSON.parse(raw.toString('utf8')))
+  if (manifest.version !== version)
     throw new Error(`mirab-guest ${version}'s manifest names another version`)
-  return version
+  return manifest
 }
 
 /** `<config dir>/isolation.json` turns `vm` on with its default paths
@@ -266,43 +666,33 @@ function gitIsAncestor(older: string, newer: string): boolean {
   )
 }
 
-async function digest(path: string): Promise<GuestFileEntry> {
-  const packed = createHash('sha256'),
-    unpacked = createHash('sha256')
-  let unpackedSize = 0
-  const tap = (hash: ReturnType<typeof createHash>, count?: true) =>
-    new Transform({
-      transform(chunk: Buffer, _enc, done) {
-        hash.update(chunk)
-        if (count) unpackedSize += chunk.length
-        done(null, chunk)
-      },
-    })
-  const sink = new Transform({ transform: (_c, _e, done) => done() })
-  sink.resume()
-  await pipeline(
-    createReadStream(path),
-    tap(packed),
-    createGunzip(),
-    tap(unpacked, true),
-    sink,
-  )
-  return {
-    file: '',
-    sha256: packed.digest('hex'),
-    size: (await stat(path)).size,
-    unpacked: { sha256: unpacked.digest('hex'), size: unpackedSize },
-  }
+/** Every build's entries as one set of platforms: each role from the build
+ *  that gave it. */
+export function mergeBuilds(
+  builds: BuildResult[],
+): Partial<Record<VmPlatform, PlatformEntries>> {
+  const platforms: Partial<Record<VmPlatform, PlatformEntries>> = {}
+  for (const b of builds)
+    for (const [platform, entries] of Object.entries(b.platforms)) {
+      const p = (platforms[platform as VmPlatform] ??= {})
+      for (const [role, entry] of Object.entries(entries)) {
+        if (role in p) throw new Error(`two builds give ${platform}'s ${role}`)
+        ;(p as Record<string, unknown>)[role] = entry
+      }
+    }
+  return platforms
 }
 
-/** `<dir>/manifest.json` for every complete platform under `<dir>`, naming
- *  `version`, this tree's guest protocol and that protocol's minimum mirab
- *  (MIN_MIRAB_BY_PROTOCOL), when it is published, and the sha256 of
- *  `<dir>/components.json` when there is one; refuses a partial platform. */
+/** `<dir>/manifest.json` for `platforms`, naming `version`, this tree's
+ *  guest protocol and that protocol's minimum mirab (MIN_MIRAB_BY_PROTOCOL),
+ *  when it is published, and the sha256 of `<dir>/components.json` when there
+ *  is one; refuses a platform that lacks a file (`require`: one that is
+ *  missing altogether). */
 export async function writeVmManifest(
   dir: string,
   o: {
     version: string
+    platforms: Partial<Record<VmPlatform, PlatformEntries>>
     commit?: string
     protocol?: number
     minMirab?: string
@@ -310,21 +700,14 @@ export async function writeVmManifest(
     require?: VmPlatform[]
   },
 ): Promise<GuestManifest> {
-  const platforms: Record<string, Record<string, GuestFileEntry>> = {}
-  for (const [platform, roles] of Object.entries(VM_PLATFORMS)) {
-    if (!existsSync(join(dir, platform))) {
-      if (o.require?.includes(platform as VmPlatform))
-        throw new Error(`no ${platform} image under ${dir}`)
-      continue
-    }
-    platforms[platform] = {}
-    for (const [role, name] of Object.entries(roles)) {
-      const file = `${platform}/${name}.gz`
-      if (!existsSync(join(dir, file)))
-        throw new Error(`${platform} image is missing ${file}`)
-      platforms[platform][role] = { ...(await digest(join(dir, file))), file }
-    }
-  }
+  for (const platform of o.require ?? [])
+    if (!o.platforms[platform])
+      throw new Error(`no ${platform} image among the builds`)
+  for (const [platform, entries] of Object.entries(o.platforms))
+    for (const role of Object.keys(VM_PLATFORMS[platform as VmPlatform]))
+      // An image without the macOS guest agent still runs Linux VMs.
+      if (role !== 'agent' && !(entries as Record<string, unknown>)[role])
+        throw new Error(`${platform} image is missing its ${role}`)
   const protocol = o.protocol ?? GUEST_PROTOCOL
   const minMirab = o.minMirab ?? MIN_MIRAB_BY_PROTOCOL[protocol]
   if (!minMirab)
@@ -355,10 +738,23 @@ export async function writeVmManifest(
         cwd: ROOT,
         encoding: 'utf8',
       }).stdout.trim(),
-    platforms,
+    platforms: o.platforms,
   })
+  await mkdir(dir, { recursive: true })
   await writeFile(join(dir, 'manifest.json'), guestManifestJson(manifest))
   return manifest
+}
+
+/** Every file a manifest names, once each (platforms share files). */
+export function manifestFiles(m: GuestManifest): GuestFileEntry[] {
+  const seen = new Map<string, GuestFileEntry>()
+  for (const p of Object.values(m.platforms)) {
+    if (!p) continue
+    const { layers, ...roles } = p
+    for (const e of [...Object.values(roles), ...layers])
+      if (e) seen.set(e.file, e)
+  }
+  return [...seen.values()]
 }
 
 if (import.meta.main) {
@@ -371,22 +767,81 @@ if (import.meta.main) {
     const path = flag('--public-key')
     return path ? readFile(path, 'utf8') : GUEST_PUBLIC_KEY
   }
+  // The published latest a build keeps unchanged files from (signature
+  // checked); none yet for this guest protocol: everything is built.
+  const previous = async () => {
+    const base = flag('--previous')
+    if (!base) return undefined
+    const p = await publishedLatest(base, await publicKey())
+    console.error(
+      p
+        ? `keeping unchanged files from mirab-guest ${p.manifest.version}`
+        : `nothing is published for guest protocol ${GUEST_PROTOCOL} at ${base} yet: building every file`,
+    )
+    return p
+  }
+  const summary = (r: BuildResult) => {
+    for (const [platform, p] of Object.entries(r.platforms)) {
+      const { layers, ...roles } = p
+      for (const [name, e] of [
+        ...Object.entries(roles),
+        ...(layers ?? []).map((l) => [l.name, l] as const),
+      ])
+        console.log(
+          `${platform} ${name}: ${e.file} (${e.size} bytes, ${e.unpacked.size} unpacked)${existsSync(join(resolve(b!), e.file)) ? '' : ' kept'}`,
+        )
+    }
+  }
   try {
     if (command === 'build' && b && (a === 'x64' || a === 'arm64'))
-      await build(a, resolve(b))
+      summary(await build(a, resolve(b), await previous()))
+    else if (
+      command === 'helper' &&
+      a &&
+      a in VM_PLATFORMS &&
+      b &&
+      flag('--vz')
+    )
+      summary(
+        await stageHelper(
+          a as VmPlatform,
+          resolve(b),
+          {
+            vz: resolve(flag('--vz')!),
+            ...(flag('--agent') ? { agent: resolve(flag('--agent')!) } : {}),
+          },
+          await previous(),
+        ),
+      )
     else if (command === 'version') console.log(guestVersion())
-    else if (command === 'manifest' && a && b)
+    else if (command === 'manifest' && a && b) {
+      const builds = process.argv.slice(5).filter((x) => x.endsWith('.json'))
+      if (builds.length === 0)
+        throw new Error('manifest <dir> <version> <build.json>...')
       console.log(
         JSON.stringify(
           await writeVmManifest(resolve(a), {
             version: b,
+            platforms: mergeBuilds(
+              await Promise.all(
+                builds.map(
+                  async (f) =>
+                    JSON.parse(await readFile(f, 'utf8')) as BuildResult,
+                ),
+              ),
+            ),
             require: Object.keys(VM_PLATFORMS) as VmPlatform[],
           }),
           null,
           2,
         ),
       )
-    else if (command === 'sign' && a) {
+    } else if (command === 'files' && a) {
+      for (const e of manifestFiles(
+        guestManifestSchema.parse(JSON.parse(await readFile(a, 'utf8'))),
+      ))
+        console.log(`${e.file} ${e.sha256}`)
+    } else if (command === 'sign' && a) {
       // The key comes from the environment (guest.yml's release secret),
       // never a file or an argument.
       const pem = process.env.MIRAB_GUEST_SIGNING_KEY
@@ -441,7 +896,7 @@ if (import.meta.main) {
       )
     } else
       throw new Error(
-        'usage: vm-release.ts build <x64|arm64> <out> | version | manifest <dir> <version> | sign <manifest.json> [--public-key <pem>] | verify <manifest.json> [--public-key <pem>] | check-latest <latest.json> <version> [--manifest <current manifest.json> --commit <sha>] | install <version> --config-dir <dir> | floor [<base url>]',
+        'usage: vm-release.ts build <x64|arm64> <out> [--previous <base url>] | helper <platform> <out> --vz <file> [--agent <file>] [--previous <base url>] | version | manifest <dir> <version> <build.json>... | files <manifest.json> | sign <manifest.json> [--public-key <pem>] | verify <manifest.json> [--public-key <pem>] | check-latest <latest.json> <version> [--manifest <current manifest.json> --commit <sha>] | install <version> --config-dir <dir> | floor [<base url>]',
       )
   } catch (e) {
     console.error(`vm-release: ${(e as Error).message}`)

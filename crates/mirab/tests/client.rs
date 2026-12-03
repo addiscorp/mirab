@@ -338,6 +338,57 @@ read -r line"#
 }
 
 #[tokio::test]
+async fn prepare_programs_and_image_info_programs_name_the_tools_and_read_each_layer() {
+    // The stand-in answers image_info with the request line it got as
+    // `detail`, and one layer; then prepare the same way.
+    let script = format!(
+        r#"{HELLO}
+read -r line
+esc=$(printf '%s' "$line" | sed 's/\\/\\\\/g; s/"/\\"/g')
+printf '{{"id":2,"ok":true,"result":{{"version":"v2026-12-02-1796225574","compatible":true,"detail":"%s","download_bytes":135,"disk_bytes":3000,"files":[{{"name":"rootfs","kind":"base","wanted":true,"installed":true,"size":131,"disk_bytes":3000,"download_bytes":0}},{{"name":"codex","kind":"layer","version":"0.173.0","requires":["bun"],"wanted":true,"installed":false,"size":135,"disk_bytes":135,"download_bytes":135}}],"current":false}}}}\n' "$esc"
+read -r line
+esc=$(printf '%s' "$line" | sed 's/\\/\\\\/g; s/"/\\"/g')
+printf '{{"id":3,"ok":true,"result":{{"available":true,"backend":"vz","detail":"%s"}}}}\n' "$esc"
+read -r line"#
+    );
+    let client = timeout(
+        LIMIT,
+        Mirab::at(stand_in("prepare-programs", &script)).connect(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let i = timeout(LIMIT, client.image_info_programs(None, &["codex"]))
+        .await
+        .unwrap()
+        .unwrap();
+    let sent: serde_json::Value = serde_json::from_str(i.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(sent["op"], "image_info");
+    assert_eq!(sent["params"]["programs"], serde_json::json!(["codex"]));
+    assert!(sent["params"].get("version").is_none());
+    let files = i.files.unwrap();
+    assert_eq!(files.len(), 2);
+    let codex = &files[1];
+    assert_eq!(codex.name, "codex");
+    assert_eq!(
+        codex.kind,
+        mirab::protocol::ImageInfoResultFilesItemKind::Layer
+    );
+    assert_eq!(codex.requires.as_deref(), Some(&["bun".to_owned()][..]));
+    assert!(codex.wanted && !codex.installed);
+    assert_eq!(codex.download_bytes, 135);
+    assert_eq!(i.download_bytes, 135);
+    let r = timeout(LIMIT, client.prepare_programs(&["codex"]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.available);
+    let sent: serde_json::Value = serde_json::from_str(r.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(sent["op"], "prepare");
+    assert_eq!(sent["params"]["programs"], serde_json::json!(["codex"]));
+}
+
+#[tokio::test]
 async fn image_info_reads_sizes_before_any_download() {
     let script = format!(
         r#"{HELLO}
