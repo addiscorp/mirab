@@ -64,6 +64,7 @@ import {
   guestVersionEpoch,
   keyFingerprint,
   protocolLatestPath,
+  publishedManifest,
   verifyGuestSignature,
   type GuestFileEntry,
   type GuestLayerEntry,
@@ -560,8 +561,11 @@ export function checkLatestMoves(
 }
 
 /** `latest` never moves to older contents: the current latest's manifest
- *  (signature checked) names a commit that must be `commit` or an ancestor
- *  of it. A rerun of an old run, or a build of another branch, stops here. */
+ *  (signature checked, then read as its own guest protocol's manifest)
+ *  names a commit that must be `commit` or an ancestor of it. A rerun of an
+ *  old run, or a build of another branch, stops here. The same across a
+ *  protocol bump: latest.json moves from a protocol-2 image to a protocol-3
+ *  one under exactly these rules. */
 export async function checkLatestCommit(
   current: { manifest: Buffer; signature: string },
   commit: string,
@@ -578,9 +582,11 @@ export async function checkLatestCommit(
     throw new Error(
       "the current latest's manifest does not verify; not moving latest",
     )
-  const was = guestManifestSchema.parse(
-    JSON.parse(current.manifest.toString('utf8')),
-  )
+  // By its own protocol's schema: the pointer may name an image published
+  // before this layout (latest.json named a protocol-2, one-rootfs image
+  // when the first layered one was published), and still only moves on to
+  // a descendant of it.
+  const was = publishedManifest(JSON.parse(current.manifest.toString('utf8')))
   if (was.commit !== commit && !isAncestor(was.commit, commit))
     throw new Error(
       `latest is ${was.version}, built from ${was.commit}, which is not an ancestor of ${commit}; latest never moves to older contents`,

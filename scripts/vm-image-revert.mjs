@@ -213,6 +213,28 @@ const mutations = [
     [['if (allZero(chunk)) return done()', 'if (false) return done()']],
     'mostly zeros',
   ],
+  [
+    "latest moves on from another protocol's manifest",
+    release,
+    [
+      [
+        'const was = publishedManifest(JSON.parse(',
+        'const was = guestManifestSchema.parse(JSON.parse(',
+      ],
+    ],
+    'the first layered publish',
+  ],
+  [
+    'a manifest is read by its own protocol',
+    guest,
+    [
+      [
+        '  if (protocol === 2) return legacyGuestManifestSchema.parse(raw)\n',
+        '',
+      ],
+    ],
+    'the first layered publish',
+  ],
   // The layers.
   [
     'per-layer download',

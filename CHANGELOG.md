@@ -345,6 +345,16 @@ opens the next section.
 
 ### Fixed
 
+- **guest.yml could not move `latest.json` to the first layered (protocol-3)
+  mirab-guest**: `scripts/vm-release.ts check-latest` read the manifest
+  `latest.json` named, a protocol-2 one with flat file paths, by the
+  protocol-3 schema and refused it ("… is not under its sha256"). It now
+  verifies that manifest's signature and reads it by its own protocol's
+  schema (`publishedManifest`, `legacyGuestManifestSchema` in
+  `src/isolation/guest-image.ts`); the forward-only and ancestry rules are
+  unchanged and hold across the protocols. `protocol-2/latest.json` is
+  never written.
+
 - **Release staging survives a failed download** (`scripts/r2.ts`). Two release runs on 2 Dec failed with only `r2.ts: an unexpected error has occurred`, Bun's S3 client's whole message, after one staged file had come down fine.
   - Every staging upload, check and download is now retried three times with backoff (2 s, 8 s, 30 s).
   - Each attempt's bytes are checked. An object whose size in the bucket isn't what stage recorded, or bytes that come down whole with the wrong sha256, fail at once, since a retry can't fix a bad stage.
