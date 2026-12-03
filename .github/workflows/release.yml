@@ -64,6 +64,9 @@ env:
 jobs:
   resolve:
     name: Resolve the canary
+    # A manual run can pick any branch. Release hosts (and, through `needs`,
+    # every job below) run only main or a canary tag, never a branch's code.
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
     runs-on: host-linux-x64
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
