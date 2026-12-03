@@ -51,7 +51,8 @@
 #
 # Runners: our hardware, the ci-release group (APS 11 as amended): images
 # build on host-linux-x64 and in Colima on host-macos-arm64; the vz helper on
-# each Mac; the boot job where KVM is (as ci.yml's vm-linux).
+# each Mac; the boot job where KVM is (as ci.yml's vm-linux), and the Apple
+# silicon boot under vz on host-macos-arm64.
 name: Guest image (mirab-guest)
 
 on:
@@ -439,11 +440,46 @@ jobs:
           export TMPDIR="$PWD/.tmp"
           "$BUN" test $(git ls-files 'src/*.e2e.test.ts') --timeout 300000
 
+  boot-arm64:
+    # The same for the Apple silicon image, which shares no file with x64:
+    # its own kernel (squashfs and overlay built in), base and layers, under
+    # vz on our own Apple silicon Mac. A layer kept from an earlier version
+    # is booted here on the base it now ships with. Installed by name from
+    # the public bucket (the published mirab-vz with it), then every layer
+    # is checked in a VM and each CLI makes its tool call there. No secrets.
+    name: Boot mirab-guest on Apple silicon before latest moves
+    needs: [publish]
+    runs-on: host-macos-arm64
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The pinned Bun, checked by sha256 (scripts/pinned-bun.sh) and run by
+      # its path: never the runner's own ~/.bun (it persists on host runners).
+      - name: Bun, pinned by sha256
+        run: |
+          scripts/pinned-bun.sh "$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: |
+          "$BUN" install --frozen-lockfile --ignore-scripts
+      - name: This Mac can run VMs
+        run: test "$(sysctl -n kern.hv_support)" = 1
+      - name: Install it by name, as mirab does
+        run: |
+          "$BUN" scripts/vm-release.ts install "${{ needs.publish.outputs.version }}" --config-dir "$RUNNER_TEMP/mirab"
+      - name: Every layer in a VM, and each CLI's tool call
+        env:
+          TEST_VM_CONFIG_DIR: ${{ runner.temp }}/mirab
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp
+          export TMPDIR="$PWD/.tmp"
+          "$BUN" test src/isolation/guest-layers.e2e.test.ts src/task.e2e.test.ts --timeout 300000
+
   latest:
     # Only now: the protocol's pointer (what a mirab follows) and latest.json,
     # each only forward in time and in history.
     name: Move latest to it
-    needs: [publish, boot]
+    needs: [publish, boot, boot-arm64]
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: host-linux-x64
     environment: release

@@ -40,6 +40,16 @@ size=${2:-3G}
 # cannot drift.
 guest_env=$(bun "$here/scripts/guest-components.ts" --shell)
 eval "$guest_env"
+# >>> recipe: pack
+# Alpine, for the tools that pack the images (mke2fs, mksquashfs), by digest
+# (3.24.3, every architecture), and each tool at its version: the same files
+# then pack to the same bytes whenever and wherever this runs. To move one,
+# change it here; apk refuses a version its release no longer carries.
+alpine='alpine@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a'
+alpine_e2fsprogs='e2fsprogs=1.47.4-r0'
+alpine_squashfs='squashfs-tools=4.7.5-r0'
+alpine_tar='tar=1.35-r5'
+# <<< recipe: pack
 tag="mirab-guest-$$"
 src=''
 # The docker images are this run's own (another build may be running), and go
@@ -170,6 +180,11 @@ if [ -n "$need_docker" ]; then
   # also run inside a VM by src/task.e2e.test.ts).
   docker run --rm -i --network none --user 1000:1000 "$tag-assembled" \
     sh -s "$codex_version" "$claude_version" <"$here/guest-agent/tools-check.sh"
+  # A layer adds to the base and replaces none of it: hostile layers (one
+  # after the guest agent, git, another layer's command; one after
+  # /etc/passwd) are refused by the script init links layers with, and the
+  # base is unchanged (guest-agent/layers-check.sh).
+  docker run --rm -i --network none "$tag-assembled" sh -s <"$here/guest-agent/layers-check.sh"
   # Every Ubuntu package the base has, with its version, for the release's
   # inventory (guest-components.ts --publish).
   docker run --rm --network none "$tag-rootfs" \
@@ -188,8 +203,8 @@ if [ -n "$need_docker" ]; then
     cid=$(docker create "$tag-rootfs")
     # The filesystem goes in on stdin and the image comes out on stdout as a
     # sparse tar (GNU tar -S), so the mostly empty image stays sparse on the host.
-    docker export "$cid" | docker run --rm -i alpine:3 sh -euc "
-      apk add -q e2fsprogs tar >&2
+    docker export "$cid" | docker run --rm -i "$alpine" sh -euc "
+      apk add -q $alpine_e2fsprogs $alpine_tar >&2
       mkdir /r && tar -x -C /r
       printf '127.0.0.1 localhost\n::1 localhost\n' > /r/etc/hosts
       printf 'nameserver 1.1.1.1\n' > /r/etc/resolv.conf
@@ -204,7 +219,7 @@ if [ -n "$need_docker" ]; then
   fi
   # >>> recipe: layers
   # mksquashfs, in an image of its own so it runs without a network.
-  printf 'FROM alpine:3\nRUN apk add --no-cache squashfs-tools tar\n' |
+  printf 'FROM %s\nRUN apk add --no-cache %s %s\n' "$alpine" "$alpine_squashfs" "$alpine_tar" |
     docker build -q -t "$tag-squashfs" - >/dev/null
   images="$images $tag-squashfs"
   # <<< recipe: layers

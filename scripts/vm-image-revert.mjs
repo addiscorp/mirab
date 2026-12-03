@@ -20,6 +20,9 @@ const release = 'scripts/vm-release.ts'
 const components = 'scripts/guest-components.ts'
 const layersTest = 'src/isolation/image-layers.test.ts'
 const releaseTest = 'scripts/vm-release.test.ts'
+const twoMirabs = 'src/isolation/image-two-mirabs.test.ts'
+const layersSh = 'guest-agent/layers.sh'
+const layersShTest = 'scripts/guest-layers-sh.test.ts'
 const present =
   'const missing = targets.filter((t) => !present(dir, refOf(t.entry)))'
 const signature =
@@ -184,7 +187,7 @@ const mutations = [
     'offline cache',
     image,
     [
-      ['if (installed && (o.version || !o.update)) {', 'if (false) {'],
+      ['if (installed && !o.update) {', 'if (false) {'],
       ["if (now && (o.version || !o.update)) return 'installed'", ''],
     ],
     'later uses stay offline',
@@ -335,8 +338,8 @@ const mutations = [
     image,
     [
       [
-        '        : was.version === version && was.layout === 2\n          ? was.previous\n          : [',
-        '        : [',
+        '          : same\n            ? was.previous\n            : [',
+        '          : [',
       ],
     ],
     'a VM starts on the old one',
@@ -357,7 +360,7 @@ const mutations = [
   [
     'a VM start does not wait for an update',
     image,
-    [['if (installed && (o.version || !o.update)) {', 'if (false) {']],
+    [['if (installed && !o.update) {', 'if (false) {']],
     'a VM starts on the old one',
     layersTest,
   ],
@@ -366,8 +369,8 @@ const mutations = [
     image,
     [
       [
-        '      .filter((path) => !keep.has(path))\n',
-        '      .filter(() => false)\n',
+        '...stored.filter((path) => !keep.has(path)),',
+        '...stored.filter(() => false),',
       ],
     ],
     'a VM starts on the old one',
@@ -395,21 +398,196 @@ const mutations = [
   [
     'layers attached by default',
     index,
-    [[': { ...vm, layers: image.layers },', ': vm,']],
+    [
+      [
+        'const layers = vm.layers ?? layersOfRootfs(rootfs)',
+        'const layers = vm.layers',
+      ],
+    ],
     'the first install fetches',
     layersTest,
   ],
   [
     "no layers for an owner's own image",
+    image,
+    [
+      [
+        "if (basename(vm) !== 'vm' || !readRecord(dirname(vm))) continue",
+        "if (basename(vm) !== 'vm') continue",
+      ],
+    ],
+    'another config dir',
+    layersTest,
+  ],
+  [
+    "mirab's flat names mean the installed image",
+    image,
+    [['return role ? vmImagePaths(configDir)[role] : path', 'return path']],
+    'flat names mean',
+    layersTest,
+  ],
+  [
+    'layers go with the rootfs, from any config dir',
+    image,
+    [
+      [
+        'if (image.rootfs === p) return image.layers',
+        'if (false) return image.layers',
+      ],
+    ],
+    'another config dir',
+    layersTest,
+  ],
+  [
+    'the layered record is its own file',
+    image,
+    [["const RECORD = 'guest.json'", "const RECORD = 'image.json'"]],
+    'still starts VMs',
+    twoMirabs,
+  ],
+  [
+    "an old mirab's newer image is not removed",
+    image,
+    [['sha(legacyRecord) === was.legacy,', 'true,']],
+    'still starts VMs',
+    twoMirabs,
+  ],
+  [
+    'the replaced image goes whole, record with files',
+    image,
+    [
+      [
+        '...(legacy ? [LEGACY_RECORD, ...Object.values(FLAT)] : []),',
+        '...(legacy ? Object.values(FLAT) : []),',
+      ],
+    ],
+    'goes with the next version',
+    twoMirabs,
+  ],
+  [
+    'the replaced image is removed at the next version',
+    image,
+    [['      !!was?.legacy &&\n', '      false &&\n']],
+    'goes with the next version',
+    twoMirabs,
+  ],
+  [
+    'a layer cannot shadow a command',
+    layersSh,
+    [['      if [ -n "$taken" ]; then', '      if false; then']],
+    'a command of the base',
+    layersShTest,
+  ],
+  [
+    "a layer cannot take another layer's command",
+    layersSh,
+    [['      if [ -n "$taken" ]; then', '      if false; then']],
+    "another layer's command",
+    layersShTest,
+  ],
+  [
+    'a layer cannot supply the guest agent',
+    layersSh,
+    [['        mirab-guest-agent)', '        mirab-guest-agent-never)']],
+    'the guest agent init',
+    layersShTest,
+  ],
+  [
+    'a layer cannot take a path in /etc',
+    layersSh,
+    [['    elif [ -e "$t" ] || [ -L "$t" ]; then', '    elif false; then']],
+    'a file in /etc',
+    layersShTest,
+  ],
+  [
+    'hidden command names',
+    layersSh,
+    [['        .* | *[!A-Za-z0-9._-]*)', '        *[!A-Za-z0-9._/ -]*)']],
+    'hidden or odd',
+    layersShTest,
+  ],
+  [
+    'prepare verifies the store',
+    image,
+    [
+      [
+        'const damaged = o.update ? await verifyStore(o.configDir, o.log) : []',
+        'const damaged: string[] = []',
+      ],
+    ],
+    'store files are read-only',
+    layersTest,
+  ],
+  [
+    'store files are read-only',
+    image,
+    [
+      [
+        "t.name === 'vz' || t.name === 'agent' ? 0o555 : 0o444",
+        "t.name === 'vz' || t.name === 'agent' ? 0o755 : 0o644",
+      ],
+    ],
+    'store files are read-only',
+    layersTest,
+  ],
+  [
+    'a version never changes',
+    image,
+    [['if (same && was.manifest !== manifestSha)', 'if (false)']],
+    'published manifest is now another',
+    layersTest,
+  ],
+  [
+    'manifest file names',
+    guest,
+    [['[A-Za-z0-9_][A-Za-z0-9._-]*$/),', '[A-Za-z0-9._-]+$/),']],
+    'plain name',
+    layersTest,
+  ],
+  [
+    'refreshVm follows the installed image',
     index,
     [
       [
-        'vm.layers || vm.kernel !== image.kernel || vm.rootfs !== image.rootfs',
-        'vm.layers',
+        '      ? image.layers\n      : vm.layers',
+        '      ? vm.layers\n      : vm.layers',
       ],
     ],
-    'the first install fetches',
+    'outlives updates',
     layersTest,
+  ],
+  [
+    'runner serve refreshes per VM',
+    'src/runner/serve.ts',
+    [['...refreshVm(o.configDir, o.vm),', '...o.vm,']],
+    'as it is installed now',
+    'src/runner/serve.test.ts',
+  ],
+  [
+    'packing tools are pinned',
+    'scripts/build-vm-guest.sh',
+    [
+      [
+        "alpine_squashfs='squashfs-tools=4.7.5-r0'",
+        "alpine_squashfs='squashfs-tools'",
+      ],
+    ],
+    'marks the commands',
+    releaseTest,
+  ],
+  [
+    "a layer's key covers the packing tools",
+    release,
+    [["            recipe(script, 'pack'),\n", '']],
+    'the base, the kernel and Bun',
+    releaseTest,
+  ],
+  [
+    'Apple silicon boots before latest moves',
+    '.github/workflows/guest.yml',
+    [['needs: [publish, boot, boot-arm64]', 'needs: [publish, boot]']],
+    'the pointers move only after',
+    'scripts/guest-workflow.test.ts',
   ],
   [
     'vz attaches each layer',

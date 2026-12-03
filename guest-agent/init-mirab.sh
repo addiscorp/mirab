@@ -31,17 +31,15 @@ done
 # The tool layers (APS 29): every extra disk that is one goes to
 # /opt/tools/<name>, read-only under a tmpfs overlay, and onto PATH.
 /bin/sh /usr/local/lib/mirab/layers.sh mount
-# Firecracker: the per-job ext4 drive, the one disk after the root that is no
-# layer. vz: a virtio-fs share of a per-VM clone.
-work=''
-for sys in /sys/block/vd*; do
-  dev=/dev/${sys##*/}
-  [ "$dev" != /dev/vda ] && [ -b "$dev" ] || continue
-  /bin/grep -qx "$dev" /run/mirab/layer-devices || { work=$dev; break; }
-done
-if [ -n "$work" ]; then
-  /bin/mount "$work" /workspace
+# Firecracker: the per-job ext4 drive, known by the label the host gives it
+# (`mirab-work`), never by where it sits or by what else failed to mount.
+# vz: a virtio-fs share of a per-VM clone, also tried when the drive is there
+# and won't mount.
+work=$(/sbin/blkid -L mirab-work 2>/dev/null || true)
+if [ -n "$work" ] && /bin/mount "$work" /workspace; then
+  :
 else
+  [ -z "$work" ] || echo "mirab: ERROR: the work drive $work did not mount"
   /bin/mount -t virtiofs workspace /workspace 2>/dev/null || echo "mirab: no workspace"
 fi
 /bin/ip link set lo up

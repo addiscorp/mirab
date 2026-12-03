@@ -1,6 +1,14 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { existsSync, readdirSync } from 'node:fs'
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { gzipSync } from 'node:zlib'
@@ -479,13 +487,13 @@ describe('mirab control', () => {
         },
       )
       await writeFile(
-        join(paths.dir, 'image.json'),
-        await readFile(join(vmImagePaths(other).dir, 'image.json')),
+        join(paths.dir, 'guest.json'),
+        await readFile(join(vmImagePaths(other).dir, 'guest.json')),
       )
       await rm(join(paths.dir, '.lock'))
       expect(await waiting).toBe('installed')
       expect(bucketRequests).toEqual([])
-      expect(readdirSync(paths.dir).sort()).toEqual(['image.json', 'store'])
+      expect(readdirSync(paths.dir).sort()).toEqual(['guest.json', 'store'])
     } finally {
       holder.kill()
       await rm(root, { recursive: true, force: true })
@@ -567,7 +575,7 @@ describe('mirab control', () => {
       )
       expect(resultOf(out, 2)).toMatchObject({ available: true })
       expect(readdirSync(paths.dir).sort()).toEqual(
-        ['image.json', live, 'store'].sort(),
+        ['guest.json', live, 'store'].sort(),
       )
       await rm(join(paths.dir, live), { recursive: true })
       // Installed already: a dead process's stage left since is swept with
@@ -588,7 +596,7 @@ describe('mirab control', () => {
     }
   })
 
-  test('a cut or empty image.json reads as not installed, and prepare installs the image again', async () => {
+  test('a cut or empty record reads as not installed, and prepare installs the image again', async () => {
     await mkdir(resolve('.tmp'), { recursive: true })
     const root = await mkdtemp(join(resolve('.tmp'), 'control-prepare-'))
     try {
@@ -600,8 +608,10 @@ describe('mirab control', () => {
         const paths = vmImagePaths(config)
         const whole = await readFile(paths.record, 'utf8')
         // A power cut mid-install: half-written files, a record cut short.
-        await writeFile(paths.kernel, 'half')
-        await writeFile(paths.rootfs, 'half')
+        for (const f of [paths.kernel, paths.rootfs]) {
+          await chmod(f, 0o644)
+          await writeFile(f, 'half')
+        }
         await writeFile(
           paths.record,
           damage === 'cut' ? whole.slice(0, whole.length / 2) : '',

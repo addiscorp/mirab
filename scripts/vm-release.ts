@@ -203,6 +203,7 @@ export function inputKeys(
             'layer',
             l.name,
             arch,
+            recipe(script, 'pack'),
             recipe(script, 'layers'),
             read('guest-agent/layers.Dockerfile'),
             JSON.stringify(args.layers),
@@ -412,7 +413,11 @@ export async function build(
   )
   const keptKernel = kept.kernel,
     keptLayers = kept.layers
+  // A fresh directory every time: build-vm-guest.sh keeps any file that is
+  // already there, and one left by an earlier build would be published as
+  // this build's, under this build's input key.
   const work = join(out, '.guest')
+  await rm(work, { recursive: true, force: true })
   await mkdir(work, { recursive: true })
   // The base is rebuilt every time (today's Ubuntu packages) and kept only
   // when its inputs and its installed packages are the published base's.

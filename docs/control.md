@@ -89,11 +89,21 @@ base rootfs (about 135 MiB to download), and `bun` (44 MiB), `claude`
 
 **It never touches a running VM, and tasks need not wait for it.** Each
 version's files are installed under their own sha256 and one record
-(`vm/image.json`) is switched with a single rename at the end; a VM that is
+(`vm/guest.json`) is switched with a single rename at the end; a VM that is
 running keeps the files it started with, and a `task` that starts while
 `prepare` downloads boots the image installed until then, at once. The next
 VM start after the switch gets the new version. There is no need to hold
 tasks back during an update, or to stop them first.
+
+Each `prepare` also reads every installed file again and checks its sha256
+(about 8 s on an Intel iMac); one that changed on disk is said in a
+`prepare_log` line and fetched again. A VM start does not: it trusts an
+installed file by its size, as before.
+
+A mirab from before the layers (guest protocol 2) can share the config
+directory: it keeps its own record (`vm/image.json`) and flat files, which
+this mirab never writes, so an app rolled back to it keeps starting VMs and
+preparing (docs/VM.md).
 
 A `task` whose `program` is a layer of the installed image that isn't on
 this machine yet (`codex` after `prepare` with `["claude"]`) fetches that

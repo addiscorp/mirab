@@ -56,7 +56,7 @@ export interface VmLayer {
 /** Where the guest kernel, rootfs, tool layers, (macOS) vz helper and macOS
  *  guest agent are right now, published or built by `bun run vm:image`; `vm`
  *  uses them when isolation.json names no other files. Read once per VM
- *  start: it is the record (image.json) as it stands, and an install that
+ *  start: it is the record (guest.json) as it stands, and an install that
  *  finishes afterwards changes none of these files. */
 export declare function vmImagePaths(configDir: string): {
     dir: string;
@@ -67,8 +67,21 @@ export declare function vmImagePaths(configDir: string): {
     agent: string;
     /** The installed tool layers, each attached to a VM read-only. */
     layers: VmLayer[];
+    /** The record in force: guest.json for a layered image, image.json for
+     *  a hand build or an image from before the layers. */
     record: string;
 };
+/** A path isolation.json names with one of mirab's own flat names in this
+ *  config dir (`vm/vmlinux`, `vm/rootfs.ext4`, …) means that file of the
+ *  installed image, wherever it is now: its path today. Any other path is
+ *  itself. So a `vm` block written when images were flat keeps booting the
+ *  installed image, whole, and never a file an update is about to remove. */
+export declare function installedVmPath(configDir: string, path: string): string;
+/** The tool layers that go with a rootfs, however it was named: when the
+ *  path is the rootfs of an image mirab installed or built (in whichever
+ *  config dir's vm/ it lives), that image's layers. Undefined for a rootfs
+ *  of the owner's own. */
+export declare function layersOfRootfs(rootfs: string): VmLayer[] | undefined;
 /** `path` is one mirab manages in <config dir>/vm (a hand build's file, or
  *  one in the store), not a kernel or rootfs of the owner's own. */
 export declare function managedVmPath(configDir: string, path: string): boolean;

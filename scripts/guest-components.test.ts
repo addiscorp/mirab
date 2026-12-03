@@ -247,8 +247,8 @@ describe('guest-agent/components.json inventory', () => {
         (d) =>
           edit(d, 'guest-agent/layers.Dockerfile', (s) =>
             s.replace(
-              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc/claude-code',
-              'bun install --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc/claude-code',
+              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc \\\n && ln -s',
+              'bun install --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc \\\n && ln -s',
             ),
           ),
         /must include 'bun install --frozen-lockfile --production --ignore-scripts'/,
@@ -258,8 +258,8 @@ describe('guest-agent/components.json inventory', () => {
         (d) =>
           edit(d, 'guest-agent/layers.Dockerfile', (s) =>
             s.replace(
-              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc/codex',
-              'bun install --frozen-lockfile --production --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc/codex',
+              'bun install --frozen-lockfile --production --ignore-scripts --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc \\\n && printf',
+              'bun install --frozen-lockfile --production --no-progress \\\n && rm -rf /tmp/bun-cache \\\n && mkdir -p .mirab/bin .mirab/etc \\\n && printf',
             ),
           ),
         /must include 'bun install --frozen-lockfile --production --ignore-scripts'/,

@@ -9,11 +9,17 @@
 //                           unpacked bytes: written once (renamed in after it
 //                           verified), never changed, shared by every version
 //                           that names it
-//   image.json              the record: the one pointer. It names the version
+//   guest.json              the record: the one pointer. It names the version
 //                           and the store file of each role and layer.
+//   image.json              a mirab from before the layers (guest protocol 2)
+//                           keeps its own record here, with its files flat in
+//                           vm/ (vmlinux, rootfs.ext4). This mirab reads it
+//                           (that image still boots) and never writes it, so
+//                           the two share a config dir: each installs and
+//                           updates its own image.
 // Installing a version downloads only the files the store lacks, then replaces
-// image.json with one rename. Nothing a VM is using is ever written: a VM
-// reads image.json once when it starts (vmImagePaths), boots a clone of the
+// guest.json with one rename. Nothing a VM is using is ever written: a VM
+// reads guest.json once when it starts (vmImagePaths), boots a clone of the
 // rootfs and attaches the layers read-only, and the files the record before
 // this one named stay until the install after next. So an update never
 // touches a running VM, and a task can start while one installs.
@@ -36,6 +42,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import {
   accessSync,
   constants,
+  createReadStream,
   existsSync,
   readFileSync,
   statSync,
@@ -236,11 +243,14 @@ const FLAT = {
   agent: 'mirab-guest-agent-macos',
 } as const
 const STORE = 'store'
+/** The layered image's record, and the one a protocol-2 mirab keeps. */
+const RECORD = 'guest.json'
+const LEGACY_RECORD = 'image.json'
 
 /** Where the guest kernel, rootfs, tool layers, (macOS) vz helper and macOS
  *  guest agent are right now, published or built by `bun run vm:image`; `vm`
  *  uses them when isolation.json names no other files. Read once per VM
- *  start: it is the record (image.json) as it stands, and an install that
+ *  start: it is the record (guest.json) as it stands, and an install that
  *  finishes afterwards changes none of these files. */
 export function vmImagePaths(configDir: string) {
   const dir = join(configDir, 'vm')
@@ -261,8 +271,39 @@ export function vmImagePaths(configDir: string) {
           .filter((l) => present(dir, l))
           .map((l) => ({ name: l.name, path: join(dir, l.path) }))
       : (record?.layers ?? [])) as VmLayer[],
-    record: join(dir, 'image.json'),
+    /** The record in force: guest.json for a layered image, image.json for
+     *  a hand build or an image from before the layers. */
+    record: join(dir, release?.layout === 2 ? RECORD : LEGACY_RECORD),
   }
+}
+
+/** A path isolation.json names with one of mirab's own flat names in this
+ *  config dir (`vm/vmlinux`, `vm/rootfs.ext4`, …) means that file of the
+ *  installed image, wherever it is now: its path today. Any other path is
+ *  itself. So a `vm` block written when images were flat keeps booting the
+ *  installed image, whole, and never a file an update is about to remove. */
+export function installedVmPath(configDir: string, path: string): string {
+  const dir = resolve(configDir, 'vm'),
+    p = resolve(path)
+  const role = (Object.keys(FLAT) as VmRole[]).find(
+    (r) => p === join(dir, FLAT[r]),
+  )
+  return role ? vmImagePaths(configDir)[role] : path
+}
+
+/** The tool layers that go with a rootfs, however it was named: when the
+ *  path is the rootfs of an image mirab installed or built (in whichever
+ *  config dir's vm/ it lives), that image's layers. Undefined for a rootfs
+ *  of the owner's own. */
+export function layersOfRootfs(rootfs: string): VmLayer[] | undefined {
+  const p = resolve(rootfs)
+  // <config dir>/vm/rootfs.ext4, or <config dir>/vm/store/<sha256>/rootfs.ext4.
+  for (const vm of [dirname(p), dirname(dirname(dirname(p)))]) {
+    if (basename(vm) !== 'vm' || !readRecord(dirname(vm))) continue
+    const image = vmImagePaths(dirname(vm))
+    if (image.rootfs === p) return image.layers
+  }
+  return undefined
 }
 
 /** `path` is one mirab manages in <config dir>/vm (a hand build's file, or
@@ -348,6 +389,11 @@ const recordSchema = z.object({
    *  for a VM that read that record and is still starting, and go with the
    *  install after this one. */
   previous: z.array(z.string()),
+  /** sha256 of the image.json this image replaced for this mirab (an image
+   *  from before the layers). Its flat files and that record go with the
+   *  next version installed, unless image.json changed since: then a
+   *  protocol-2 mirab is using the dir, and they are its own. */
+  legacy: hex.optional(),
 })
 type ImageRecord = Omit<z.infer<typeof recordSchema>, 'layout'> & {
   layout: 1 | 2
@@ -385,26 +431,33 @@ export const VM_IMAGE_FALLBACK_HINT =
 
 /** The record of what is in <config dir>/vm. A file that isn't JSON (cut by a
  *  crash, or empty) is no record: the image counts as not installed, and the
- *  next `prepare` or VM start installs it again. Only valid JSON that isn't a
- *  release record is a hand-built image (`bun run vm:image`). */
+ *  next `prepare` or VM start installs it again. Only valid JSON in
+ *  image.json that isn't a release record is a hand-built image (`bun run
+ *  vm:image`). */
 function readRecord(configDir: string): ImageRecord | LocalRecord | undefined {
-  const path = join(configDir, 'vm', 'image.json')
-  let raw: unknown
-  try {
-    raw = JSON.parse(readFileSync(path, 'utf8'))
-  } catch {
-    return undefined
+  const read = (name: string): unknown => {
+    try {
+      const raw = JSON.parse(readFileSync(join(configDir, 'vm', name), 'utf8'))
+      return raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? raw
+        : undefined
+    } catch {
+      return undefined
+    }
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  if ((raw as { source?: unknown }).source !== 'release') {
+  // image.json: a hand build (never overwritten, and it wins), or the image
+  // a mirab from before the layers installed.
+  const old = read(LEGACY_RECORD)
+  if (old && (old as { source?: unknown }).source !== 'release') {
     const layers = z
       .array(z.object({ name: z.string(), path: z.string() }))
-      .safeParse((raw as { layers?: unknown }).layers)
+      .safeParse((old as { layers?: unknown }).layers)
     return { source: 'local', layers: layers.success ? layers.data : [] }
   }
-  const parsed = recordSchema.safeParse(raw)
+  // guest.json: the layered image this mirab installs.
+  const parsed = recordSchema.safeParse(read(RECORD))
   if (parsed.success) return parsed.data
-  const legacy = legacyRecordSchema.safeParse(raw)
+  const legacy = legacyRecordSchema.safeParse(old)
   if (!legacy.success) return undefined
   return {
     ...legacy.data,
@@ -804,7 +857,9 @@ export async function ensureVmImage(o: EnsureOptions): Promise<EnsureResult> {
     o.version,
     need,
   )
-  if (installed && (o.version || !o.update)) {
+  // A VM start takes the installed image as it is, by its files' sizes.
+  // `prepare` goes on: it reads every file again (verifyStore).
+  if (installed && !o.update) {
     await sweepStages(join(o.configDir, 'vm'))
     return 'installed'
   }
@@ -1097,6 +1152,11 @@ async function download(
       bundled: o.bundled,
       damaged: o.damaged,
     }
+    // prepare: every installed file is read again and checked; a damaged
+    // layer is fetched again whatever `programs` says.
+    const damaged = o.update ? await verifyStore(o.configDir, o.log) : []
+    if (damaged.length > 0 && o.need !== 'all')
+      o = { ...o, need: [...(o.need ?? []), ...damaged] }
     const now = installedImage(
       o.configDir,
       o.platform,
@@ -1501,6 +1561,19 @@ async function fetchAndInstall(
       before += t.entry.size
     }
     const was = plan.record
+    const same = was?.layout === 2 && was.version === version
+    // A version is immutable: the one installed and the one published under
+    // its name are the same signed manifest, or something is wrong.
+    if (same && was.manifest !== manifestSha)
+      throw new VmImageError(
+        `refusing the VM image manifest ${r.url}: mirab-guest ${version} is installed from another manifest (sha256 ${was.manifest}, this one is ${manifestSha}); a version never changes`,
+      )
+    // The image.json this image replaces (from before the layers), by its
+    // sha256: what the next version's install may remove, if still the same.
+    const legacyRecord = await readFile(join(dir, LEGACY_RECORD)).catch(
+      () => undefined,
+    )
+    const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex')
     const record: ImageRecord = {
       source: 'release',
       name: 'mirab-guest',
@@ -1522,18 +1595,24 @@ async function fetchAndInstall(
       })),
       // A layer added to the version already installed changes no file a
       // VM could be using: the generation before stays the one it was.
-      previous: !was
-        ? []
-        : was.version === version && was.layout === 2
-          ? was.previous
-          : [
-              ...Object.values(was.files).map((f) => f.path),
-              ...was.layers.map((l) => l.path),
-            ],
+      previous:
+        !was || was.layout === 1
+          ? []
+          : same
+            ? was.previous
+            : [
+                ...Object.values(was.files).map((f) => f.path),
+                ...was.layers.map((l) => l.path),
+              ],
+      ...(was?.layout === 1 && legacyRecord
+        ? { legacy: sha(legacyRecord) }
+        : same && was.legacy
+          ? { legacy: was.legacy }
+          : {}),
     }
     // The record is written whole in the stage and reaches the disk before
     // anything moves.
-    const staged = join(stage, 'image.json')
+    const staged = join(stage, RECORD)
     const fh = await open(staged, 'w', 0o644)
     try {
       await fh.writeFile(JSON.stringify(record, null, 2) + '\n')
@@ -1548,7 +1627,8 @@ async function fetchAndInstall(
     for (const [i, t] of missing.entries()) {
       const from = join(stage, String(i))
       const to = join(dir, refOf(t.entry).path)
-      await chmod(from, t.name === 'vz' || t.name === 'agent' ? 0o755 : 0o644)
+      // Read-only: a store file is never written again.
+      await chmod(from, t.name === 'vz' || t.name === 'agent' ? 0o555 : 0o444)
       await mkdir(dirname(to), { recursive: true, mode: 0o700 })
       await rename(from, to)
       await syncDir(dirname(to))
@@ -1556,9 +1636,19 @@ async function fetchAndInstall(
     await syncDir(join(dir, STORE))
     // The switch: one rename. Before it every VM start reads the old record
     // and its files; after it, the new one. Neither sees a mix.
-    await rename(staged, join(dir, 'image.json'))
+    await rename(staged, join(dir, RECORD))
     await syncDir(dir)
-    await sweepStore(dir, record)
+    await sweepStore(
+      dir,
+      record,
+      // The image from before the layers goes one version after it was
+      // replaced, and only if its record is still the one replaced: a
+      // protocol-2 mirab that has installed since keeps what it installed.
+      !!was?.legacy &&
+        !same &&
+        !!legacyRecord &&
+        sha(legacyRecord) === was.legacy,
+    )
     log(`VM image mirab-guest ${version} verified and installed`)
     return missing.length === 0 && was?.version === version
       ? 'installed'
@@ -1568,12 +1658,14 @@ async function fetchAndInstall(
   }
 }
 
-/** Remove what no record names any more: store files and the flat files of
- *  an image from before the layers, except this record's and the ones the
- *  record before it named (a VM that read that record may still be opening
- *  them; one already running has them open, and a removed file stays until
- *  it is closed). */
-async function sweepStore(dir: string, record: ImageRecord) {
+/** Remove what no record names any more: store files, except this record's
+ *  and the ones the record before it named (a VM that read that record may
+ *  still be opening them; one already running has them open, and a removed
+ *  file stays until it is closed). `legacy`: also the image from before the
+ *  layers, its flat files and its record together, so a protocol-2 mirab
+ *  that comes back finds nothing installed and fetches its own image, rather
+ *  than a record without files. */
+async function sweepStore(dir: string, record: ImageRecord, legacy: boolean) {
   const keep = new Set([
     ...Object.values(record.files).map((f) => f.path),
     ...record.layers.map((l) => l.path),
@@ -1585,13 +1677,52 @@ async function sweepStore(dir: string, record: ImageRecord) {
     for (const name of await list(`${STORE}/${sha}`))
       stored.push(`${STORE}/${sha}/${name}`)
   await Promise.all(
-    [...stored, ...Object.values(FLAT)]
-      .filter((path) => !keep.has(path))
-      .map((path) => rm(join(dir, path), { force: true })),
+    [
+      ...stored.filter((path) => !keep.has(path)),
+      // The record first: never a record that names files already gone.
+      ...(legacy ? [LEGACY_RECORD, ...Object.values(FLAT)] : []),
+    ].map((path) => rm(join(dir, path), { force: true })),
   )
   // A sha256's directory goes with its last file.
   for (const sha of await list(STORE))
     await rmdir(join(dir, STORE, sha)).catch(() => {})
+}
+
+/** sha256 of a file, read as a stream. */
+async function fileSha256(path: string): Promise<string> {
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer)
+  return hash.digest('hex')
+}
+
+/**
+ * `prepare` reads every installed store file again and checks its sha256: a
+ * VM start trusts a file by its size, and a file kept from an earlier version
+ * is never downloaded again, so this is where a damaged one is found. A file
+ * that is not what its record says is removed (the download that follows
+ * fetches it again) and named in the log. Returns the layers removed.
+ */
+async function verifyStore(
+  configDir: string,
+  log: (line: string) => void,
+): Promise<string[]> {
+  const record = readRecord(configDir)
+  if (record?.source !== 'release' || record.layout !== 2) return []
+  const dir = join(configDir, 'vm')
+  const damaged: string[] = []
+  const check = async (name: string, f: FileRef, layer: boolean) => {
+    if (!present(dir, f)) return
+    if ((await fileSha256(join(dir, f.path))) === f.sha256) return
+    log(
+      `the installed ${name} (${f.path}) is not the file that was installed (its sha256 differs): fetching it again`,
+    )
+    await rm(join(dir, f.path), { force: true })
+    if (layer) damaged.push(name)
+  }
+  for (const [role, f] of Object.entries(record.files))
+    await check(role, f, false)
+  for (const l of record.layers) await check(l.name, l, true)
+  return damaged
 }
 
 /** The renames reach the disk (not every platform can open a directory). */

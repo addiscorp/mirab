@@ -23,6 +23,7 @@ import type { Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  checkLayersMounted,
   growDisk,
   vsockChannel,
   vsockMembers,
@@ -321,6 +322,8 @@ export async function startVz(
         await wait(cfg.macos ? 500 : 5)
       }
     }
+    if (!macos)
+      await checkLayersMounted(open, cfg.layers, join(vmDir, 'serial.log'))
     timings.bootToAgentMs = Date.now() - t1
     log(
       `microVM ready in ${timings.bootToAgentMs} ms (clone ${timings.imageMs} ms)`,

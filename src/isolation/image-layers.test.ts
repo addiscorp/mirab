@@ -5,7 +5,14 @@
 // guest.yml uploads it (scripts/fixtures/guest-bucket.ts).
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { existsSync, readdirSync, statSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import {
   publishGuest,
@@ -25,7 +32,7 @@ import {
   vmPlatform,
   type VmPlatform,
 } from './image'
-import { hostConfigSchema, vmStatus } from './index'
+import { hostConfigSchema, refreshVm, vmStatus } from './index'
 import {
   checkGuestProtocol,
   GUEST_PROTOCOL,
@@ -277,7 +284,7 @@ describe('every layer is checked: the signed manifest, then its sha256', () => {
       expect(b.equals(before.bytes[i]!)).toBe(true)
     // Nothing of the refused download stays: no stage, no store file.
     const vm = vmImagePaths(dir).dir
-    expect(readdirSync(vm).sort()).toEqual(['image.json', 'store'])
+    expect(readdirSync(vm).sort()).toEqual(['guest.json', 'store'])
     expect(stored(vm)).toEqual([...before.files].sort())
   })
 
@@ -601,5 +608,194 @@ describe('an image installed before the layers (one rootfs, guest protocol 2)', 
     await publish(V2, { layers: layersAt({ ...ONE, codex: '2.0.0' }) })
     await ensureVmImage(at(dir, { update: true }))
     for (const f of old) expect(existsSync(f)).toBe(false)
+  })
+})
+
+describe('layers go with the rootfs, however isolation.json names it', () => {
+  test("mirab's flat names mean the installed image: its files today, with its layers", async () => {
+    bucket = new Map()
+    await publish(V1)
+    const dir = await configDir()
+    await ensureVmImage(at(dir, { update: true }))
+    const paths = vmImagePaths(dir)
+    // A `vm` block written when the image was flat files in vm/.
+    const vm = hostConfigSchema(dir).parse({
+      vm: {
+        kernel: join(dir, 'vm', 'vmlinux'),
+        rootfs: join(dir, 'vm', 'rootfs.ext4'),
+      },
+    }).vm!
+    expect(vm.kernel).toBe(paths.kernel)
+    expect(vm.rootfs).toBe(paths.rootfs)
+    expect(vm.layers).toEqual(paths.layers)
+    expect(vm.layers!.map((l) => l.name)).toEqual(['bun', 'claude', 'codex'])
+  })
+
+  test("another config dir that names this image's rootfs by path gets this image's layers", async () => {
+    bucket = new Map()
+    await publish(V1)
+    const dir = await configDir()
+    await ensureVmImage(at(dir, { update: true }))
+    const paths = vmImagePaths(dir)
+    const other = await configDir()
+    const vm = hostConfigSchema(other).parse({
+      vm: { kernel: paths.kernel, rootfs: paths.rootfs },
+    }).vm!
+    expect(vm.layers).toEqual(paths.layers)
+
+    // A hand build (`bun run vm:image`: flat files, its own record listing
+    // its layers), named from another config dir, as the Rust client's live
+    // tests name it.
+    const built = await configDir()
+    await mkdir(join(built, 'vm', 'layers'), { recursive: true })
+    const layers = [
+      { name: 'bun', path: join(built, 'vm', 'layers', 'bun.sqfs') },
+    ]
+    await writeFile(
+      join(built, 'vm', 'image.json'),
+      JSON.stringify({ protocol: 3, commit: 'x', layers }),
+    )
+    expect(
+      hostConfigSchema(other).parse({
+        vm: {
+          kernel: join(built, 'vm', 'vmlinux'),
+          rootfs: join(built, 'vm', 'rootfs.ext4'),
+        },
+      }).vm!.layers,
+    ).toEqual(layers)
+    // A rootfs that is no image of mirab's gets none; `layers` names its own.
+    expect(
+      hostConfigSchema(other).parse({
+        vm: { kernel: '/k', rootfs: '/somewhere/vm/rootfs.ext4' },
+      }).vm!.layers,
+    ).toBeUndefined()
+    expect(
+      hostConfigSchema(other).parse({
+        vm: { kernel: '/k', rootfs: '/r', layers: [{ name: 'x', path: '/x' }] },
+      }).vm!.layers,
+    ).toEqual([{ name: 'x', path: '/x' }])
+  })
+
+  test('a process that outlives updates asks again: refreshVm gives the files installed now', async () => {
+    bucket = new Map()
+    await publish(V1)
+    const dir = await configDir()
+    await ensureVmImage(at(dir, { update: true }))
+    // What `mirab runner serve` holds from its start.
+    const held = hostConfigSchema(dir).parse({ vm: {} }).vm!
+    await publish(V2, {
+      base: 'two',
+      layers: layersAt({
+        ...ONE,
+        bun: '2.0.0',
+        claude: '2.0.0',
+        codex: '2.0.0',
+      }),
+    })
+    await ensureVmImage(at(dir, { update: true }))
+    await publish(V3, {
+      base: 'three',
+      layers: layersAt({ bun: '3.0.0', claude: '3.0.0', codex: '3.0.0' }),
+    })
+    await ensureVmImage(at(dir, { update: true }))
+    // Two installs on, the files it named are gone.
+    expect(existsSync(held.kernel)).toBe(false)
+    expect(held.layers!.some((l) => existsSync(l.path))).toBe(false)
+    const now = refreshVm(dir, { ...held, memoryMiB: 4096 })
+    expect(now.memoryMiB).toBe(4096)
+    expect(now.kernel).toBe(vmImagePaths(dir).kernel)
+    expect(now.layers).toEqual(vmImagePaths(dir).layers)
+    for (const f of [now.kernel, ...now.layers!.map((l) => l.path)])
+      expect(existsSync(f)).toBe(true)
+    // An owner's own kernel and layers are left as they are.
+    const own = { ...held, kernel: '/k', layers: [{ name: 'x', path: '/x' }] }
+    expect(refreshVm(dir, own)).toEqual(own)
+  })
+})
+
+describe('prepare reads every installed file again', () => {
+  const corrupt = async (path: string) => {
+    const bytes = await readFile(path)
+    bytes[bytes.length - 1]! ^= 1
+    await chmod(path, 0o644)
+    await writeFile(path, bytes)
+  }
+
+  test('store files are read-only; one that changed on disk (same size) is found by prepare, said, and fetched again, whatever `programs` says', async () => {
+    bucket = new Map()
+    await publish(V1)
+    const dir = await configDir()
+    await ensureVmImage(at(dir, { update: true }))
+    const paths = vmImagePaths(dir)
+    for (const f of [paths.rootfs, ...paths.layers.map((l) => l.path)])
+      expect(statSync(f).mode & 0o222).toBe(0)
+    const codex = paths.layers.find((l) => l.name === 'codex')!.path
+    await corrupt(codex)
+    await corrupt(paths.rootfs)
+    // A VM start trusts sizes (as it always has): it does not read 700 MB.
+    expect(await ensureVmImage(at(dir, { base: offline }))).toBe('installed')
+    // prepare, already on the latest version, asked for claude only.
+    requests = []
+    const lines: string[] = []
+    expect(
+      await ensureVmImage(
+        at(dir, {
+          update: true,
+          programs: ['claude'],
+          log: (l: string) => lines.push(l),
+        }),
+      ),
+    ).toBe('downloaded')
+    expect(lines.join('\n')).toMatch(
+      /the installed codex \(store\/.*codex\.sqfs\) is not the file that was installed/,
+    )
+    expect(lines.join('\n')).toMatch(/the installed rootfs /)
+    expect(blobs().sort()).toEqual(
+      [layerOf(V1, 'codex').file, manifestOf(V1).rootfs!.file].sort(),
+    )
+    expect((await readFile(codex)).equals(layerBytes('codex', '1.0.0'))).toBe(
+      true,
+    )
+    expect(
+      (await readFile(vmImagePaths(dir).rootfs)).equals(
+        baseBytes('one').rootfs!,
+      ),
+    ).toBe(true)
+    // Whole again: the next prepare downloads nothing.
+    requests = []
+    expect(await ensureVmImage(at(dir, { update: true }))).toBe('installed')
+    expect(blobs()).toEqual([])
+  })
+})
+
+describe('a version never changes', () => {
+  test('adding a layer to an installed version whose published manifest is now another is refused', async () => {
+    bucket = new Map()
+    await publish(V1)
+    const dir = await configDir()
+    await ensureVmImage(at(dir, { update: true, programs: ['claude'] }))
+    // The same version name, another signed manifest (a version republished).
+    await publish(V1, { layers: layersAt({ ...ONE, codex: '9.9.9' }) })
+    await expect(
+      ensureVmImage(at(dir, { programs: ['codex'] })),
+    ).rejects.toThrow(
+      /is installed from another manifest .*a version never changes/,
+    )
+    expect(vmImagePaths(dir).layers.map((l) => l.name)).toEqual(['claude'])
+  })
+
+  test('a manifest file name is a plain name: never `..`, `.` or a hidden one', async () => {
+    for (const name of ['..', '.', '.hidden.sqfs']) {
+      bucket = new Map()
+      await publish(V1, {
+        edit: (m) => {
+          const l = m.platforms[platform]!.layers[0]!
+          l.file = `blobs/${l.sha256}/${name}`
+        },
+      })
+      await expect(ensureVmImage(at(await configDir()))).rejects.toThrow(
+        /is malformed/,
+      )
+    }
   })
 })

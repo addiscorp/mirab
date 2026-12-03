@@ -5,7 +5,7 @@
 // Needs a layered VM guest image described in $TEST_VM_CONFIG_DIR (docs/VM.md).
 import { describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { layerSpecs, loadGuestComponents } from '../../scripts/guest-components'
 import { loadHostConfig, startVm } from './index'
@@ -91,24 +91,38 @@ describe.skipIf(!testConfig)('tool layers in a VM, live', () => {
         expect(write.out).toContain(name)
       }
       // The commands are on PATH through each layer's own links, and each
-      // CLI's "no self-update" setting is in /etc.
+      // CLI's "no self-update" setting is the layer's own, at /etc/<name>
+      // (Claude Code reads /etc/claude-code, which the base names for it).
       const links = await sh(
         iso,
         [
           'readlink /usr/local/bin/bun /usr/local/bin/claude /usr/local/bin/codex',
-          'readlink /etc/claude-code/managed-settings.json /etc/codex/config.toml',
+          'readlink /etc/claude /etc/codex /etc/claude-code',
           'bun --version',
-          'cat /etc/codex/config.toml',
+          'cat /etc/codex/config.toml /etc/claude-code/managed-settings.json',
+          'cat /run/mirab/mounted | sort | tr "\\n" " "',
         ].join('; '),
       )
-      expect(links.out.split('\n').slice(0, 5)).toEqual([
+      expect(links.out.split('\n').slice(0, 6)).toEqual([
         '/opt/tools/bun/.mirab/bin/bun',
         '/opt/tools/claude/.mirab/bin/claude',
         '/opt/tools/codex/.mirab/bin/codex',
-        '/opt/tools/claude/.mirab/etc/claude-code/managed-settings.json',
-        '/opt/tools/codex/.mirab/etc/codex/config.toml',
+        '/opt/tools/claude/.mirab/etc',
+        '/opt/tools/codex/.mirab/etc',
+        'claude',
       ])
       expect(links.out).toContain('check_for_update_on_startup = false')
+      expect(links.out).toContain('"DISABLE_AUTOUPDATER": "1"')
+      expect(links.out).toContain([...names].sort().join(' '))
+      // The guest agent is the base's own file, not a link a layer made.
+      expect(
+        (
+          await sh(
+            iso,
+            'test -f /usr/local/bin/mirab-guest-agent && ! test -L /usr/local/bin/mirab-guest-agent',
+          )
+        ).code,
+      ).toBe(0)
       // The work directory is still the work directory, not a layer.
       expect((await sh(iso, 'grep -c " /workspace " /proc/mounts')).out).toBe(
         '1',
@@ -119,6 +133,46 @@ describe.skipIf(!testConfig)('tool layers in a VM, live', () => {
     }
     // On the host, every layer file is byte for byte what it was.
     expect(await Promise.all(layers.map((l) => sha256(l.path)))).toEqual(before)
+  }, 180_000)
+
+  test('a layer the guest cannot mount fails the VM start, by name: never a VM quietly without its tool, and never a layer taken for the work drive', async () => {
+    const host = await loadHostConfig(testConfig!)
+    await mkdir(resolve('.tmp'), { recursive: true })
+    const base = await mkdtemp(join(resolve('.tmp'), 'layers-vm-'))
+    const work = join(base, 'w')
+    await mkdir(work)
+    await writeFile(join(work, 'here.txt'), 'the work directory\n')
+    // Squashfs's magic and nothing behind it (a damaged download would not
+    // get this far; a damaged store file could), and a file that is no
+    // layer at all.
+    const damaged = join(base, 'damaged.sqfs')
+    await writeFile(
+      damaged,
+      Buffer.concat([Buffer.from('hsqs'), Buffer.alloc(1024 * 1024 - 4, 7)]),
+    )
+    const noise = join(base, 'noise.sqfs')
+    await writeFile(noise, Buffer.alloc(1024 * 1024, 9))
+    try {
+      for (const [name, path] of [
+        ['damaged', damaged],
+        ['noise', noise],
+      ] as const)
+        await expect(
+          startVm(
+            {
+              ...host.vm!,
+              layers: [...(host.vm!.layers ?? []), { name, path }],
+              egress: 'block',
+            },
+            work,
+            join(base, `vm-${name}`),
+          ),
+        ).rejects.toThrow(
+          new RegExp(`the guest did not mount the tool layer ${name}:`),
+        )
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
   }, 180_000)
 
   test('a VM given no layers boots the base alone: no tool, no Bun', async () => {

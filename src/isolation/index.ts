@@ -43,6 +43,8 @@ import {
 import {
   defaultVz,
   ensureVmImage,
+  installedVmPath,
+  layersOfRootfs,
   localImageInstalled,
   managedVmPath,
   releaseImageInstalled,
@@ -95,11 +97,18 @@ export const hostConfigSchema = (configDir: string) => {
          *  by default the newest one `mirab image pull macos` made. */
         macos: z.string().optional(),
       })
-      .transform((vm): typeof vm =>
-        vm.layers || vm.kernel !== image.kernel || vm.rootfs !== image.rootfs
-          ? vm
-          : { ...vm, layers: image.layers },
-      )
+      .transform((vm): typeof vm => {
+        // One of mirab's flat names in this config dir (`vm/rootfs.ext4`)
+        // means the installed image's file, wherever an update put it.
+        const kernel = installedVmPath(configDir, vm.kernel),
+          rootfs = installedVmPath(configDir, vm.rootfs)
+        // The layers go with the rootfs, however it was named: a rootfs
+        // that is an installed (or hand-built) image's gets that image's
+        // layers. Only a rootfs of the owner's own gets none unless
+        // `layers` names them.
+        const layers = vm.layers ?? layersOfRootfs(rootfs)
+        return { ...vm, kernel, rootfs, ...(layers ? { layers } : {}) }
+      })
       .optional(),
     container: z
       .strictObject({
@@ -134,6 +143,28 @@ export function vmAvailable(
   return vmBackend(platform) === 'vz'
     ? vzAvailable({ helper: vm.vz, kernel: vm.kernel, rootfs: vm.rootfs })
     : firecrackerAvailable(vm)
+}
+
+/** `vm` with the installed image's files as they are now: its kernel, vz
+ *  helper and tool layers, when `vm` names mirab's own (in <config dir>/vm),
+ *  not an owner's. For a process that starts VMs for a long time (`mirab
+ *  runner serve`): the files a `VmConfig` named at its start are removed two
+ *  installs later. */
+export function refreshVm(configDir: string, vm: VmConfig): VmConfig {
+  const image = vmImagePaths(configDir)
+  const mine = (path: string) =>
+    resolve(path).startsWith(resolve(configDir, 'vm') + '/')
+  if (!vm.kernel || !mine(vm.kernel)) return vm
+  const layers =
+    !vm.layers || vm.layers.every((l) => mine(l.path))
+      ? image.layers
+      : vm.layers
+  return {
+    ...vm,
+    kernel: image.kernel,
+    ...(vm.vz && mine(vm.vz) ? { vz: image.vz } : {}),
+    layers,
+  }
 }
 
 export type { VmStartOptions } from './firecracker'

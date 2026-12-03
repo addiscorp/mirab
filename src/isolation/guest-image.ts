@@ -122,9 +122,10 @@ export type GuestRole = (typeof GUEST_ROLES)[number]
 
 const entryShape = {
   /** Relative to mirab-guest's root: `blobs/<sha256>/<name>`, the sha256
-   *  being this entry's. A name ending `.gz` is gunzipped on the way in;
-   *  any other is installed as it is. */
-  file: z.string().regex(/^blobs\/[0-9a-f]{64}\/[A-Za-z0-9._-]+$/),
+   *  being this entry's, and the name a plain file name (never `.`, `..` or
+   *  a hidden one). A name ending `.gz` is gunzipped on the way in; any
+   *  other is installed as it is. */
+  file: z.string().regex(/^blobs\/[0-9a-f]{64}\/[A-Za-z0-9_][A-Za-z0-9._-]*$/),
   sha256: hex,
   size,
   unpacked: z.object({ sha256: hex, size }),

@@ -49,7 +49,7 @@ describe.skipIf(!testConfig)('runner VM, live', () => {
       expect(mounts.out).not.toMatch(/ \/workspace /)
       const disks = await sh(
         iso,
-        'ls /dev/vd? | grep -vx /dev/vda | sort | tr "\\n" " "; echo; sort /run/mirab/layer-devices | tr "\\n" " "',
+        'ls /dev/vd? | grep -vx /dev/vda | sed "s|/dev/||" | sort | tr "\\n" " "; echo; ls /run/mirab/layers | sort | tr "\\n" " "',
       )
       const [extra, layers] = disks.out.split('\n')
       expect(extra).toBe(layers ?? '')

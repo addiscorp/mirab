@@ -89,6 +89,12 @@ export type VmConfig = NonNullable<HostConfig['vm']>;
 /** The `vm` level's backend: Virtualization.framework on macOS, Firecracker elsewhere. */
 export declare const vmBackend: (platform?: NodeJS.Platform) => "firecracker" | "vz";
 export declare function vmAvailable(vm: VmConfig, platform?: NodeJS.Platform): boolean;
+/** `vm` with the installed image's files as they are now: its kernel, vz
+ *  helper and tool layers, when `vm` names mirab's own (in <config dir>/vm),
+ *  not an owner's. For a process that starts VMs for a long time (`mirab
+ *  runner serve`): the files a `VmConfig` named at its start are removed two
+ *  installs later. */
+export declare function refreshVm(configDir: string, vm: VmConfig): VmConfig;
 export type { VmStartOptions } from './firecracker';
 /** Boot one microVM with `work` at /workspace (null: no work directory and
  *  nothing of the host's inside), on this platform's backend. */

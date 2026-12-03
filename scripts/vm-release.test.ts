@@ -80,6 +80,14 @@ describe('input keys: what each file of the guest is built from', () => {
     expect(recipe(script, 'rootfs')).toContain('build_image rootfs.Dockerfile')
     expect(recipe(script, 'layers')).toContain('mksquashfs')
     expect(recipe(script, 'common')).toContain('cargo build')
+    // The tools that pack the images are pinned: Alpine by digest, each
+    // tool by version, and no floating tag anywhere in the script.
+    expect(recipe(script, 'pack')).toMatch(
+      /alpine='alpine@sha256:[0-9a-f]{64}'/,
+    )
+    expect(recipe(script, 'pack')).toMatch(/squashfs-tools=\d[\w.]*-r\d+/)
+    expect(recipe(script, 'pack')).toMatch(/e2fsprogs=\d[\w.]*-r\d+/)
+    expect(script).not.toMatch(/alpine:[0-9a-z]/)
     expect(() => recipe(script, 'nothing')).toThrow(/no recipe block/)
     // A block is its commands: one more flag is another recipe.
     expect(recipe(script.replace('-comp zstd', '-comp xz'), 'layers')).not.toBe(
@@ -150,6 +158,12 @@ describe('input keys: what each file of the guest is built from', () => {
         s.replace('-comp zstd', '-comp xz'),
       ),
     ).toEqual(['bun', 'claude', 'codex'])
+    // The pinned packing tools: the base and every layer are packed by them.
+    expect(
+      await one('scripts/build-vm-guest.sh', (s) =>
+        s.replace('squashfs-tools=', 'squashfs-tools=9'),
+      ),
+    ).toEqual(['rootfs', 'bun', 'claude', 'codex'])
     // Each architecture has keys of its own.
     const x = inputKeys('x64', a),
       arm = inputKeys('arm64', a)

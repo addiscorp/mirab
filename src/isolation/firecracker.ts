@@ -2,7 +2,7 @@
 // Rootfs is shared and read-only; the job work directory is packed into a
 // per-VM ext4 image attached as a second drive, so the base image is never
 // written and nothing of the host is visible to the guest.
-import { rmSync } from 'node:fs'
+import { chmodSync, rmSync } from 'node:fs'
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import {
   createConnection,
@@ -55,6 +55,8 @@ export interface FirecrackerConfig {
 }
 
 export const GUEST_WORK = '/workspace'
+/** The ext4 label of a VM's work drive (guest-agent/init-mirab.sh). */
+export const WORK_LABEL = 'mirab-work'
 
 /**
  * The Firecracker to run when isolation.json names none: the one shipped next
@@ -217,6 +219,32 @@ export function vsockMembers(
   }
 }
 
+/** Every tool layer the host attached is mounted in the guest: its init
+ *  (guest-agent/layers.sh) lists the ones it mounted. A layer that isn't
+ *  there (a damaged image, a kernel without squashfs, a rootfs that mounts
+ *  no layers) fails the VM start here, with its name, instead of a task
+ *  finding no `codex` later. */
+export async function checkLayersMounted(
+  open: Opener,
+  layers: { name: string }[] | undefined,
+  serialLog: string,
+) {
+  if (!layers?.length) return
+  const mounted: string[] = []
+  await guestExec(open, ['/bin/cat', '/run/mirab/mounted'], {
+    cwd: '/',
+    env: {},
+    timeoutMs: 10_000,
+    signal: new AbortController().signal,
+    onLine: async (line) => void mounted.push(line.trim()),
+  })
+  const missing = layers.filter((l) => !mounted.includes(l.name))
+  if (missing.length > 0)
+    throw new Error(
+      `the guest did not mount the tool layer${missing.length === 1 ? '' : 's'} ${missing.map((l) => l.name).join(', ')}: a damaged layer image, a kernel without squashfs, or a rootfs from before the layers (the guest's console: ${serialLog})`,
+    )
+}
+
 /** What a VM start may add to the backend's config. */
 export interface VmStartOptions {
   /** Grow this VM's root disk clone to this size before boot (sparse; never
@@ -284,15 +312,23 @@ export async function startFirecracker(
     const sizeBytes = workImageBytes(used)
     await (await openFile(image, 'w', 0o600)).close()
     await truncate(image, sizeBytes)
-    execFileSync('mke2fs', ['-q', '-t', 'ext4', '-d', work, '-F', image], {
-      stdio: 'ignore',
-    })
+    // Labelled: the guest's init mounts the drive with this label at
+    // /workspace, and no other (WORK_LABEL).
+    execFileSync(
+      'mke2fs',
+      ['-q', '-t', 'ext4', '-L', WORK_LABEL, '-d', work, '-F', image],
+      {
+        stdio: 'ignore',
+      },
+    )
   }
   // This VM's own writable copy of the root disk, as on vz: copy-on-write
   // where the filesystem can (reflink), a sparse copy where it can't.
   execFileSync('cp', ['--reflink=auto', '--sparse=always', cfg.rootfs, root], {
     stdio: 'ignore',
   })
+  // The base is read-only in the store; its copy is this VM's disk.
+  chmodSync(root, 0o600)
   if (opts.rootGiB) await growDisk(root, opts.rootGiB)
   const timings: BootTimings = { imageMs: Date.now() - t0, bootToAgentMs: 0 }
 
@@ -394,6 +430,7 @@ export async function startFirecracker(
         await wait(5)
       }
     }
+    await checkLayersMounted(open, cfg.layers, join(vmDir, 'serial.log'))
     timings.bootToAgentMs = Date.now() - t1
     log(
       `microVM ready in ${timings.bootToAgentMs} ms (image ${timings.imageMs} ms)`,

@@ -103,7 +103,30 @@ describe('guest.yml publishes mirab-guest', () => {
     expect(install).toBeGreaterThanOrEqual(0)
     expect(live).toBeGreaterThan(install)
     const latest = wf.jobs.latest!
-    expect(latest.needs).toEqual(['publish', 'boot'])
+    expect(latest.needs).toEqual(['publish', 'boot', 'boot-arm64'])
+    // Apple silicon's image shares no file with x64's: it is booted too,
+    // under vz, before either pointer moves.
+    const arm = wf.jobs['boot-arm64']!
+    expect(arm.needs).toEqual(['publish'])
+    expect((arm as unknown as { 'runs-on': string })['runs-on']).toBe(
+      'host-macos-arm64',
+    )
+    expect(text(arm)).not.toContain('secrets.')
+    const armInstall = arm.steps.findIndex((s) =>
+      s.run?.includes(
+        'vm-release.ts install "${{ needs.publish.outputs.version }}"',
+      ),
+    )
+    const armLive = arm.steps.findIndex(
+      (s) =>
+        s.run?.includes('src/isolation/guest-layers.e2e.test.ts') &&
+        s.run.includes('src/task.e2e.test.ts'),
+    )
+    expect(armInstall).toBeGreaterThanOrEqual(0)
+    expect(armLive).toBeGreaterThan(armInstall)
+    expect(arm.steps[armLive]!.env).toEqual({
+      TEST_VM_CONFIG_DIR: '${{ runner.temp }}/mirab',
+    })
     const moves = latest.steps.find((s) => s.name === 'Point them at it')!.run!
     expect(moves).toContain(
       'protocol-${{ needs.publish.outputs.protocol }}/latest.json',

@@ -163,7 +163,7 @@ describe('the image lock, across real processes', () => {
           expect(requests.filter((r) => r === rootfsPath)).toHaveLength(1)
           // The record and the store, with one file per role: no stage, no
           // lock, nothing a second download left.
-          expect(readdirSync(paths.dir).sort()).toEqual(['image.json', 'store'])
+          expect(readdirSync(paths.dir).sort()).toEqual(['guest.json', 'store'])
           expect(
             readdirSync(join(paths.dir, 'store'))
               .flatMap((sha) => readdirSync(join(paths.dir, 'store', sha)))

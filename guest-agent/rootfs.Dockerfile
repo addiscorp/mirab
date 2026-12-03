@@ -31,10 +31,14 @@ RUN : "${NODE_VERSION:?NODE_VERSION build arg required}" \
  && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --exclude='*/CHANGELOG.md' --exclude='*/README.md' --exclude='*/LICENSE' \
  && rm /tmp/node.tar.xz
 # _apt is apt's own user: downloads run as it, not root.
+# /etc/claude-code: where Claude Code reads its managed settings. A layer's
+# settings are only ever linked as /etc/<its name> (guest-agent/layers.sh), so
+# the base gives the claude layer's /etc/claude that second name.
 RUN printf 'root:x:0:0:root:/root:/bin/sh\nruntime:x:1000:1000:mirab runtime:/workspace:/bin/sh\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n' > /etc/passwd \
  && printf 'root:x:0:\nruntime:x:1000:\nnogroup:x:65534:\n' > /etc/group \
  && mkdir -p /workspace /artifacts /toolchain /opt/tools /usr/local/lib/mirab \
- && printf '[safe]\n\tdirectory = *\n' > /etc/gitconfig
+ && printf '[safe]\n\tdirectory = *\n' > /etc/gitconfig \
+ && ln -s claude /etc/claude-code
 COPY init-mirab.sh /init-mirab.sh
 COPY layers.sh /usr/local/lib/mirab/layers.sh
 COPY mirab-guest-agent /usr/local/bin/mirab-guest-agent

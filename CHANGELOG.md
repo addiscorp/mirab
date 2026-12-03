@@ -34,14 +34,21 @@ opens the next section.
   host attaches to every VM as its own read-only disk and the guest's init
   mounts at `/opt/tools/<name>` (docs/VM.md). Who it affects, and what to do:
   - **`<config dir>/vm` changed shape.** Installed files are in
-    `vm/store/<sha256>/<name>`, and `vm/image.json` names the ones in use.
+    `vm/store/<sha256>/<name>` (read-only), and `vm/guest.json` names the
+    ones in use. `vm/image.json` and the flat files stay a protocol-2
+    mirab's own (and a hand build's): this mirab reads them and never writes
+    them, so both can share a config dir, each updating its own image.
     Code that read `vm/vmlinux` or `vm/rootfs.ext4` directly should call
     `vmImagePaths(configDir)` (from `mirab`), which now reads the record and
     also returns `layers`. An image installed before this (one rootfs,
-    protocol 2) keeps booting offline, and the next `prepare` replaces it.
-  - **An `isolation.json` that names its own `vm.kernel` and `vm.rootfs`**,
-    built from this version's `scripts/build-vm-guest.sh`, must also list
-    the layers, or its VMs have no `bun`, `claude` or `codex`:
+    protocol 2) keeps booting offline; the next `prepare` installs the
+    layered one beside it, and the old one goes with the version after that
+    unless a protocol-2 mirab has installed since.
+  - **An `isolation.json` that names a `vm.rootfs` of its own** (not one
+    mirab installed or built with `bun run vm:image`: those bring their
+    layers however they are named), built from this version's
+    `scripts/build-vm-guest.sh`, must also list the layers, or its VMs have
+    no `bun`, `claude` or `codex`:
     ```diff
     -{ "vm": { "kernel": "<dir>/bzImage", "rootfs": "<dir>/rootfs.ext4" } }
     +{ "vm": { "kernel": "<dir>/bzImage", "rootfs": "<dir>/rootfs.ext4",
@@ -115,10 +122,22 @@ opens the next section.
 - **Installing a mirab-guest version no longer touches a running VM, and a
   task can start while `prepare` runs.** Each file is installed once under
   its own sha256 (`vm/store/`), and the version is switched with one rename
-  of `vm/image.json`; the files the previous version used stay until the
+  of `vm/guest.json`; the files the previous version used stay until the
   install after next. Before, `prepare` replaced `vm/vmlinux` and
   `vm/rootfs.ext4` in place, one after the other, so an app had to hold
   tasks back during an update. It no longer has to.
+- **`prepare` reads every installed file again** and checks its sha256
+  (about 8 s); one that changed on disk is said in a `prepare_log` line
+  and fetched again. A VM start still trusts an installed file by its size.
+- **A layer the guest can't mount fails the VM start**, with the layer's
+  name, instead of a VM without that tool (`checkLayersMounted`). In the
+  guest, a layer only adds: its commands are linked only where no command
+  of that name exists on the base's PATH, and its settings only as
+  `/etc/<layer name>` (`guest-agent/layers.sh`). The Firecracker work drive
+  is found by its label, `mirab-work`.
+- **`mirab runner serve` reads the installed guest image's kernel and tool
+  layers for each VM** (`refreshVm`), not once at its
+  start.
 - **The base rootfs is installed sparse**: its 3 GiB image takes the 430 MB
   it holds on disk, not 3 GiB (same bytes; `ensureVmImage`).
 - **A `task` fetches its program's layer when this machine doesn't have it

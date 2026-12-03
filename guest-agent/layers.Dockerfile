@@ -44,7 +44,10 @@ RUN : "${BUN_VERSION:?BUN_VERSION build arg required}" \
 # Neither CLI updates itself: a version moves only through its lockfile.
 # Claude Code reads managed settings from /etc/claude-code for every session;
 # Codex reads /etc/codex/config.toml even with --ignore-user-config. Each
-# layer carries its own setting (.mirab/etc), linked into /etc when it mounts.
+# layer carries its own setting in .mirab/etc, which is linked as
+# /etc/<layer name> when it mounts, and nowhere else: /etc/codex is the codex
+# layer's, and /etc/claude the claude layer's, which the base names
+# /etc/claude-code as well (a link, in guest-agent/rootfs.Dockerfile).
 #
 # Codex (#107): Ava's subscription tasks run it on the person's own ChatGPT
 # sign-in, which arrives with the task (secret_files) and goes with the VM. Its
@@ -56,10 +59,10 @@ COPY tools/codex/package.json tools/codex/bun.lock /opt/tools/codex/
 RUN cd /opt/tools/codex \
  && BUN_INSTALL_CACHE_DIR=/tmp/bun-cache bun install --frozen-lockfile --production --ignore-scripts --no-progress \
  && rm -rf /tmp/bun-cache \
- && mkdir -p .mirab/bin .mirab/etc/codex \
+ && mkdir -p .mirab/bin .mirab/etc \
  && printf '#!/bin/sh\nexec /usr/local/bin/bun /opt/tools/codex/node_modules/@openai/codex/bin/codex.js "$@"\n' > .mirab/bin/codex \
  && chmod 755 .mirab/bin/codex \
- && printf 'check_for_update_on_startup = false\n' > .mirab/etc/codex/config.toml \
+ && printf 'check_for_update_on_startup = false\n' > .mirab/etc/config.toml \
  && printf 'codex\n' > .mirab/name
 # Claude Code: agents run it on the person's own subscription, its token added
 # by the station on the way out (never in the VM). Bun links its bin straight
@@ -71,9 +74,9 @@ COPY tools/claude/package.json tools/claude/bun.lock /opt/tools/claude/
 RUN cd /opt/tools/claude \
  && BUN_INSTALL_CACHE_DIR=/tmp/bun-cache bun install --frozen-lockfile --production --ignore-scripts --no-progress \
  && rm -rf /tmp/bun-cache \
- && mkdir -p .mirab/bin .mirab/etc/claude-code \
+ && mkdir -p .mirab/bin .mirab/etc \
  && ln -s ../../node_modules/.bin/claude .mirab/bin/claude \
- && printf '{\n  "env": { "DISABLE_AUTOUPDATER": "1" }\n}\n' > .mirab/etc/claude-code/managed-settings.json \
+ && printf '{\n  "env": { "DISABLE_AUTOUPDATER": "1" }\n}\n' > .mirab/etc/managed-settings.json \
  && printf 'claude\n' > .mirab/name
 # Every layer where a VM mounts it, linked by the script init runs.
 FROM bun AS assembled

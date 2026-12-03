@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { Isolation } from '../isolation/session'
 import { defineRunner, type Forge, type RunnerInput } from './define'
@@ -180,6 +180,64 @@ async function serve(
 }
 
 describe('serveRunners with a fake forge', () => {
+  test('each VM boots the guest image as it is installed now, not the files serve was started with', async () => {
+    await mkdir(resolve('.tmp'), { recursive: true, mode: 0o700 })
+    const configDir = await mkdtemp(join(resolve('.tmp'), 'serve-'))
+    const vmDir = join(configDir, 'vm')
+    await mkdir(vmDir, { recursive: true })
+    // The installed image's record (a hand build's shape): its tool layers.
+    const install = (layer: string) =>
+      writeFile(
+        join(vmDir, 'image.json'),
+        JSON.stringify({
+          protocol: 3,
+          layers: [{ name: 'bun', path: join(vmDir, 'layers', layer) }],
+        }),
+      )
+    await install('one.sqfs')
+    const { forge, events } = fakeForge({})
+    const fake = fakeVm(events, ['job', 'job'])
+    const booted: (string | undefined)[] = []
+    const ctl = new AbortController()
+    const watcher = setInterval(() => {
+      if (events.filter((x) => x.startsWith('close')).length >= 2) ctl.abort()
+    }, 2)
+    try {
+      await serveRunners([defineRunner({ name: 'zeg', forge })], {
+        configDir,
+        // What serve holds from its start: the image's files as they were.
+        vm: {
+          rootfs: '/base',
+          kernel: join(vmDir, 'vmlinux'),
+          layers: [{ name: 'bun', path: join(vmDir, 'layers', 'one.sqfs') }],
+        } as never,
+        host: 'simien.local',
+        budgetMiB: 65536,
+        budgetVcpus: 64,
+        signal: ctl.signal,
+        deps: {
+          startVm: async (vm, dir, log) => {
+            booted.push(vm.layers?.map((l) => l.path).join(','))
+            // An update lands while this VM runs.
+            await install('two.sqfs')
+            return fake.start(vm, dir, log)
+          },
+          recipe: async () => recipe,
+          image: async () => image,
+          sleep: async () => void (await new Promise((r) => setTimeout(r, 0))),
+          minuteMs: 5,
+        },
+      })
+    } finally {
+      clearInterval(watcher)
+      await rm(configDir, { recursive: true, force: true })
+    }
+    expect(booted.slice(0, 2)).toEqual([
+      join(vmDir, 'layers', 'one.sqfs'),
+      join(vmDir, 'layers', 'two.sqfs'),
+    ])
+  })
+
   test("every registration carries mirab-<os>-<arch> first, then the definition's labels, once each", async () => {
     const r = await serve(
       { labels: ['gpu', 'mirab-linux-arm64'] },
