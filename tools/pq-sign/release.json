@@ -2,6 +2,17 @@
   "version": "0.1.0",
   "darwin-arm64": {
     "url": "https://mirab-releases.addis.gg/pq-sign/v0.1.0/pq-sign-darwin-arm64",
-    "sha256": ""
+    "sha256": "b145f9a202d520d185ad2580364fc7242f851d38da6822e65f37dab840ba9657",
+    "builds": {
+      "signer": "Sami, tools/pq-sign/build-release.sh at db0ebba on [simien], installed root-owned at /usr/local/libexec/pq-sign before keygen (3 Dec)",
+      "ci": "pq-sign.yml run 47266575670 at dbb4cf7 on simien-host-addiscorp as ci-runner, published v0.1.0 (pq-sign's source is the same at both commits: only tests/cli.rs changed)",
+      "toolchain": [
+        "rustc 1.100.1 (20ddd0171 2026-11-25); cargo 1.100.1 (3acc79c0c 2026-11-05)",
+        "macOS SDK 27.0 (/Library/Developer/CommandLineTools)",
+        "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+        "ld-27037.1",
+        "aarch64-apple-darwin, MACOSX_DEPLOYMENT_TARGET=11.0"
+      ]
+    }
   }
 }

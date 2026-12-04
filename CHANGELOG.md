@@ -141,6 +141,7 @@ opens the next section.
 
 ### Changed
 
+- **mirab-guest signing: pq-sign v0.1.0 is pinned** (`tools/pq-sign/release.json`, sha256 `b145f9a2…9657`). Nothing changes for code using mirab. It is the binary guest.yml's sign job requires installed on the signer: CI's build (pq-sign.yml run 47266575670) and Sami's build on the signer came out byte for byte the same. Until this, the sign job refused to sign.
 - **Guest update checker (`scripts/check-updates.ts`)**: changed `USER_AGENT` from `mirab-updater (+https://mirab.addis.gg/inside)` to `mirab-updater (+https://github.com/addiscorp/mirab)` (APS 29).
 - **`mirab control`: `availability` on a machine that has never run a VM** (no `vm` block in `isolation.json`) now answers `image_missing` ("… prepare fetches and verifies it") when this platform has a published image and the VM backend is ready, and `backend_unavailable` when the backend isn't (no hypervisor; no Firecracker, mke2fs or `/dev/kvm`). It answered `not_configured` for both, so a client never started the first task, whose start would have fetched the image. `not_configured` now means: no published image for this platform and no `vm` block. With the published image installed and no `vm` block, it answers `available: true` (that is the VM `task` boots). It still downloads nothing.
 - **Guest image (`guest-agent/components.json`):** updated by hand from `scripts/check-updates.ts --lane daily` (APS 29), each digest checked against the upstream's own published checksums:
