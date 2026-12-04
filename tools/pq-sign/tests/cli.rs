@@ -86,12 +86,7 @@ impl Signer {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(envelope.as_bytes())
-            .unwrap();
+        feed(child.stdin.take().unwrap(), envelope.as_bytes());
         child.wait_with_output().unwrap()
     }
     fn envelope(manifest: &[u8], published: Option<&[Released]>) -> String {
@@ -169,6 +164,18 @@ impl Signer {
 impl Drop for Signer {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Write `bytes` to a child's stdin and close it. pq-sign may refuse and
+/// exit before reading it all (an argument, or more than the limit): a
+/// broken pipe then is the expected race, not a failure; any other error is.
+/// Each test asserts what pq-sign did from its exit code, stdout and state.
+fn feed(mut stdin: std::process::ChildStdin, bytes: &[u8]) {
+    match stdin.write_all(bytes) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("writing pq-sign's stdin: {e}"),
     }
 }
 
@@ -313,12 +320,10 @@ fn the_leaf_is_recorded_before_any_signature_is_released() {
         .spawn()
         .unwrap();
     drop(child.stdout.take());
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(Signer::envelope(b"{}\n", None).as_bytes())
-        .unwrap();
+    feed(
+        child.stdin.take().unwrap(),
+        Signer::envelope(b"{}\n", None).as_bytes(),
+    );
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success());
     // ...after the state recorded leaf 0 as used: it is never handed out
@@ -512,8 +517,8 @@ fn stdin_over_the_limit_is_refused_not_cut_short() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // It may stop reading before all of it is written.
-    let _ = child.stdin.take().unwrap().write_all(env.as_bytes());
+    // It stops reading at the limit, before all of it is written.
+    feed(child.stdin.take().unwrap(), env.as_bytes());
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success());
     assert!(
