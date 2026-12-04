@@ -86,10 +86,11 @@ n=$(cat "${dir}/puts" 2>/dev/null || echo 0); echo $((n + 1)) > "${dir}/puts"
 if [ "$n" -lt "\${FAIL_PUTS:-0}" ]; then echo "aws shim: upload failed" >&2; exit 1; fi
 dst="$(map "$to")"; mkdir -p "$(dirname "$dst")"; cp "$from" "$dst"`,
   )
-  // plutil -extract <key> raw -o - <file>: a top-level JSON field.
+  // plutil -extract <keypath> raw -o - <file>: a JSON field, by a dotted
+  // keypath as plutil takes it.
   shim(
     'plutil',
-    `exec python3 -c 'import json,sys; print(json.load(open(sys.argv[2]))[sys.argv[1]])' "$2" "$6"`,
+    `exec python3 -c 'import functools,json,sys; print(functools.reduce(lambda d, k: d[k], sys.argv[1].split("."), json.load(open(sys.argv[2]))))' "$2" "$6"`,
   )
   shim('sleep', 'exit 0')
   if (spawnSync('sh', ['-c', 'command -v sha256sum']).status !== 0)
@@ -378,5 +379,49 @@ describe("the manifest job's LMS key", () => {
       expect({ bad, status: r.status }).toEqual({ bad, status: 1 })
       expect(r.out).toBe('')
     }
+  })
+})
+
+describe("the sign job's pin check: the installed pq-sign is tools/pq-sign/release.json's", () => {
+  const pin = step('sign', 'The installed pq-sign is the pinned one')
+  const pinned = JSON.parse(
+    readFileSync(join(ROOT, 'tools/pq-sign/release.json'), 'utf8'),
+  ) as { version: string; 'darwin-arm64': { url: string; sha256: string } }
+
+  test('release.json pins a sha256 for the version Cargo.toml builds, at its immutable URL', () => {
+    const cargo = readFileSync(join(ROOT, 'tools/pq-sign/Cargo.toml'), 'utf8')
+    expect(cargo).toContain(`version = "${pinned.version}"`)
+    expect(pinned['darwin-arm64'].sha256).toMatch(/^[0-9a-f]{64}$/)
+    expect(pinned['darwin-arm64'].url).toBe(
+      `https://mirab-releases.addis.gg/pq-sign/v${pinned.version}/pq-sign-darwin-arm64`,
+    )
+  })
+
+  // The step as GitHub runs it, from a checkout of this repo, with
+  // shasum standing in for the installed binary's bytes.
+  const run = (installed: string) => {
+    const w = world()
+    mkdirSync(join(w.dir, 'tools/pq-sign'), { recursive: true })
+    writeFileSync(
+      join(w.dir, 'tools/pq-sign/release.json'),
+      readFileSync(join(ROOT, 'tools/pq-sign/release.json')),
+    )
+    const shim = join(w.dir, 'bin', 'shasum')
+    writeFileSync(
+      shim,
+      `#!/bin/bash\n[ "$3" = /usr/local/libexec/pq-sign ] || exit 9\necho "${installed}  $3"\n`,
+    )
+    chmodSync(shim, 0o755)
+    return w.run(pin, {})
+  }
+
+  test('the pinned bytes pass', () => {
+    expect(run(pinned['darwin-arm64'].sha256).status).toBe(0)
+  })
+
+  test('any other bytes are refused', () => {
+    const r = run('0'.repeat(64))
+    expect(r.status).toBe(1)
+    expect(r.out).toContain('not the pinned')
   })
 })
