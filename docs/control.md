@@ -57,9 +57,9 @@ and downloads nothing:
 | `not_configured` | No image is published for this platform, and `isolation.json` names none | can't help |
 
 `prepare` reads mirab-guest's `latest`, and when it is newer than the
-installed image (or none is installed) fetches it: it verifies the
-manifest's Ed25519 signature with the key in mirab's source before reading
-it, checks the manifest's guest protocol and minimum mirab, then every file
+installed image (or none is installed) fetches it: it verifies both the
+manifest's post-quantum signatures (LMS and ML-DSA-87, docs/VM.md "Signing
+mirab-guest") with the keys in mirab's source before reading it, checks the manifest's guest protocol and minimum mirab, then every file
 it downloads against the manifest (sha256, as downloaded and unpacked) before
 it installs anything. Then it answers as `availability` does, or with
 `image_unavailable` when nothing usable could be fetched (`detail` says why:

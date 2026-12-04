@@ -24,6 +24,7 @@ import {
   type VmPlatform,
 } from '../isolation'
 import { guestImageInfo, vmPlatform, VmImageError } from '../isolation/image'
+import type { GuestPublicKeys } from '../isolation/guest-image'
 import type { Isolation } from '../isolation/session'
 import type { SyncResult } from '../isolation/sync'
 import { stopSession } from '../spawn-attach'
@@ -65,8 +66,8 @@ export interface ControlOptions {
   vm?: {
     base?: string
     version?: string
-    /** The mirab-guest key the stand-in bucket signs with. */
-    publicKey?: string
+    /** The mirab-guest keys the stand-in bucket signs with. */
+    publicKeys?: GuestPublicKeys
     /** null: a machine with no published image. */
     platform?: VmPlatform | null
     backendReady?: (host: HostConfig) => boolean
@@ -250,7 +251,7 @@ export async function serveControl(o: ControlOptions): Promise<void> {
           programs,
           platform,
           base: o.vm?.base,
-          publicKey: o.vm?.publicKey,
+          publicKeys: o.vm?.publicKeys,
         })
         return {
           version: i.version,
@@ -302,7 +303,7 @@ export async function serveControl(o: ControlOptions): Promise<void> {
                 want: true,
                 base: o.vm?.base,
                 version: version ?? o.vm?.version,
-                publicKey: o.vm?.publicKey,
+                publicKeys: o.vm?.publicKeys,
                 // prepare rolls forward: a newer `latest` replaces the installed image.
                 update: true,
                 programs,

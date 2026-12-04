@@ -218,12 +218,17 @@ https://mirab-releases.addis.gg/mirab-guest/
   protocol-<N>/latest.json           {"name":"mirab-guest","version":"v2026-12-02-1796225574"}:
                                      the newest image for guest protocol N (what a mirab follows)
   latest.json                        the newest image of all (for people and the site)
+  released/<lms key>/<version>/      every manifest the signer signed, with both signatures,
+                                     recorded before any upload (published or not), per LMS key
+  signed-<lms key>.json              {"version","leaf"}: that key's newest record (only ever a
+                                     higher leaf), where the signer reads the last leaf released
   <version>/manifest.json            name, version, protocol, min_mirab, commit, published_at;
                                      per platform: kernel, rootfs, vz, agent and `layers`
                                      (name, version, requires), each with file, sha256, size,
                                      unpacked sha256 and size, and inputs; and the sha256
                                      of components.json
-  <version>/manifest.json.sig        the manifest's Ed25519 signature
+  <version>/manifest.json.sig.lms    the manifest's LMS signature (SP 800-208, SHA-256/192)
+  <version>/manifest.json.sig.mldsa87  its ML-DSA-87 signature (FIPS 204); both required
   <version>/components.json          guest-agent/components.json plus each base's Ubuntu packages
   blobs/<sha256>/<name>              every file, under the sha256 of its bytes: `<name>.gz`
                                      (kernel, rootfs, vz helper, macOS guest agent) or
@@ -231,8 +236,7 @@ https://mirab-releases.addis.gg/mirab-guest/
                                      version that names it; never rewritten
 ```
 
-One signed manifest per version, as before: it covers the base and every
-layer.
+One signed manifest per version: it covers the base and every layer.
 
 A version is `v<YYYY-MM-DD>-<unix epoch seconds>`: the date is the MST
 calendar date (fixed at UTC−7 all year, the daily run's zone) of that epoch,
@@ -250,34 +254,220 @@ the newest image it can run, fresh machine or not. `min_mirab` is fixed per
 protocol (`MIN_MIRAB_BY_PROTOCOL`); an image that needs a newer mirab is a
 new protocol, so a pointer never leads to an image its mirab can't run.
 
-### The manifest is signed
+### Signing mirab-guest
 
-`manifest.json.sig` is one line: the base64 of the raw 64-byte Ed25519
-signature of `manifest.json`'s exact bytes (what `openssl pkeyutl -sign
--rawin` and node's `sign(null, …)` produce). guest.yml signs with the secret
-`MIRAB_GUEST_SIGNING_KEY` (environment `release`; a PKCS#8 PEM, as `openssl
-genpkey -algorithm ed25519` writes it), given to that one step only, and
-then checks the signature with the public key in mirab's source before
-anything is uploaded, and again on the bytes read back from the bucket.
+Every manifest carries two signatures, and mirab requires **both**: post-quantum
+only, with no Ed25519 and no fallback (addiscorp/aps#29, Sami 3 Dec, following
+NSA CNSA 2.0; as Cloudflare puts it, vulnerable algorithms are turned off, not
+kept beside, so nothing can be downgraded):
 
-The public key is a constant in mirab's source,
-`GUEST_PUBLIC_KEY` in `src/isolation/guest-image.ts`, and a packaged mirab
-stamps its fingerprint (sha256 of the key's DER) in `lib/release.json`:
+| file | scheme | sizes |
+|---|---|---|
+| `manifest.json.sig.lms` | LMS, `LMS_SHA256_M24_H20` with `LMOTS_SHA256_N24_W4` (NIST SP 800-208; RFC 8554 with the SHA-256/192 sets of RFC 9858). One tree, not HSS. | public key 48 bytes; signature 1740 bytes; 2^20 = 1,048,576 signatures per key |
+| `manifest.json.sig.mldsa87` | ML-DSA-87 (FIPS 204), pure mode, empty context | public key 2592 bytes; signature 4627 bytes |
+
+Each file is one line: the base64 of the raw signature of `manifest.json`'s
+exact bytes (RFC 8554 §5.4's LMS signature; FIPS 204's ML-DSA signature
+encoding), and a newline.
+
+**Verification (mirab).** The public keys are constants in mirab's source,
+`GUEST_PUBLIC_KEYS` in `src/isolation/guest-keys.ts`, each the base64 of the
+raw key (the RFC 8554 §5.3 LMS public key; the FIPS 204 ML-DSA-87 public key).
+mirab fetches `manifest.json` and both signature files and checks both
+(`verifyGuestSignatures`) **before reading any field**. LMS is checked by
+mirab's own verifier (`src/isolation/lms.ts`, RFC 8554 Algorithms 4b and 6a;
+it holds no secret and is a few hundred hashes), tested against RFC 8554
+Appendix F and RFC 9858 Appendix A.1 and against signatures pq-sign made with
+an H20 key. ML-DSA-87 is `@noble/post-quantum` 0.7.1 (pinned exactly, with
+its integrity in `bun.lock`). A key of another parameter set or length is no
+key, and a signature of another set than its key's is refused.
+
+A packaged mirab stamps the sha256 of each raw public key in
+`lib/release.json`, and `scripts/package.sh` refuses to package a source
+whose keys aren't usable:
 
 ```json
-"guest_key": "2526c0db9d7a53a89585f492ed0d7b8547c0d81a11a5e5512eaa207bd75518ab"
+"guest_keys": { "lms": "<sha256 of the LMS key>", "mldsa87": "<sha256 of the ML-DSA-87 key>" }
 ```
 
-The stamp is a self-check of the archive (the key is in the same
-archive's source); what pins the key is pinning the archive (an app that
-ships mirab, by its sha256). Rotating the key is a mirab release
-with the new key; an image installed under the old key is fetched again.
-A `lib/release.json` that is empty, cut short, unreadable, malformed, or that
-names another key than the source holds is damaged: every VM image is
+The stamp is a self-check of the archive (the keys are in the same
+archive's source); what pins the keys is pinning the archive (an app that
+ships mirab, by its sha256). A `lib/release.json` that is empty, cut short,
+unreadable, malformed, that names other keys than the source holds, or that
+still names the Ed25519 key (`guest_key`) is damaged: every VM image is
 refused, installed or not, with "this mirab's release stamp is damaged (…);
 reinstall mirab" (`readStamp`, `VM_STAMP_DAMAGED`). The release smoke job
 imports the shipped `image.ts` with the archive's own Bun and checks the
 stamp and its `mirab-vz` (`scripts/check-packaged.ts`).
+
+The install record (`vm/guest.json`) names the keys it verified with
+(`key`: one id for the pair, `guestKeysId`). An image installed under other
+keys, including every image installed under the Ed25519 key before this, is
+not used, and is fetched again once. Rotating the keys is a mirab release
+with the new keys.
+
+**Signing (pq-sign, on our signer only).** `tools/pq-sign` is a small Rust
+binary: LMS written from RFC 8554 and SP 800-208 (`src/lms.rs`; checked byte
+for byte against RFC 9858 A.1's SHA-256/192 vector and RFC 8554 F's test case
+2, keys and signatures, and by hbs-lms's verifier as a second
+implementation), ML-DSA-87 from AWS-LC (`aws-lc-rs` 1.19.0, statically
+linked, so the binary needs nothing but macOS). It was not taken from a
+crate because none does SHA-256/192 correctly: hbs-lms 0.1.1 writes the
+SHA-256/256 type codes into SHA-256/192 keys and signatures and, with its
+aux data, computes a wrong public key at n = 24; RustCrypto's
+`lms-signature` has no SHA-256/192.
+
+```
+pq-sign keygen
+pq-sign sign                            stdin: the envelope below; stdout: JSON
+pq-sign verify <manifest.json> [--sig-dir DIR]
+pq-sign status
+pq-sign version
+```
+
+The paths are built in: the keys in `/Volumes/pq-signer/keys`, the LMS
+state at `/Volumes/pq-signer/state/lms.state`. **`sign` takes no argument
+at all** (any argument is refused), so nothing that may run it can name
+another key or state. Only a test build (`--features test-root`, never the
+release binary; `pq-sign.yml` checks `version` says
+`root /Volumes/pq-signer`) reads another root, from `PQ_SIGN_TEST_ROOT`, and
+lets `keygen` make small trees (`--test-lms-height`).
+
+`sign`'s envelope, on stdin, one line each (base64 as one word; at most 16
+MiB in all, more is refused, never cut short):
+
+```
+manifest <base64 of the manifest's exact bytes>                        exactly once
+published <base64 of a released manifest> <base64 of its LMS signature>   once per leaf already released
+none-published                                                         instead, only for a key that has never signed
+```
+
+and on stdout one line of JSON:
+`{"lms":"<base64>","mldsa87":"<base64>","leaf":<q>,"lms_key":"<sha256 of lms.pub>"}`.
+
+- `keygen` writes `lms.key`, `lms.pub`, `mldsa87.key`, `mldsa87.pub` into the
+  key directory (made 0700; every file 0600) and a new `lms.state` (next leaf
+  0); it refuses if any of them exists. It prints only the public keys
+  (base64) and their sha256, for `guest-keys.ts`. `lms.key` is u32 LMS type
+  ‖ u32 LM-OTS type ‖ I (16 bytes) ‖ SEED (24 bytes), the private elements
+  derived as in RFC 8554 Appendix A; `mldsa87.key` is the 32-byte FIPS 204
+  seed ξ. It computes the whole tree once: about a minute on 20 cores.
+- `sign` computes the tree again from `lms.key` for each signature (nothing
+  else is kept; about 45 s), checks that it gives `lms.pub`, and verifies
+  both signatures before it prints them.
+
+**The LMS state is what keeps a one-time key from being used twice.**
+
+- `lms.state` (text: `pq-sign lms state v1`, the sha256 of the `lms.pub` it
+  belongs to, and the next leaf) moves only forward. Before any signature
+  exists, the next leaf is recorded: written to a new file, fsync'd, renamed
+  over the old one, and the directory fsync'd. A crash can burn a leaf; it
+  can never hand one out twice.
+- An exclusive lock (`lms.state.lock`, flock) is held for the whole of a
+  signing; a second signer is refused at once. guest.yml also runs one sign
+  job at a time across workflows (concurrency group `mirab-signer`, never
+  cancelled).
+- **Every released leaf is public, in a ledger per LMS key.** guest.yml's
+  `record` job writes each signed manifest and both its signatures to
+  `mirab-guest/released/<LMS key>/<version>/` (the key's sha256) and points
+  `mirab-guest/signed-<LMS key>.json` (`{"version","leaf"}`) at it, before
+  anything of the version is uploaded and whatever happens after. It runs
+  whenever the sign job produced a signature (`always()` and the job's
+  `leaf` output, not its result: a sign job that failed or was cancelled
+  after signing is recorded too), retries each upload three times, and
+  never moves the pointer to a lower leaf (an older run re-run). Publish
+  waits for it. Keyed by the LMS key, a rotated key starts a ledger of its
+  own and is never blocked by the old one's.
+- What can still leave a leaf unrecorded: a run force-cancelled between the
+  sign and record jobs, the record job failing all three tries (it goes red:
+  "Re-run failed jobs" on that run records it), or GitHub losing a job's
+  outputs. A leaf reused from one of those would also need the signer's
+  state rewound, which the custody below rules out.
+- **Rewind detection.** Before signing, the sign job fetches what this key
+  has already released: `signed-<LMS key>.json`'s record, and the record of
+  the protocol's `latest.json` when this key signed it, each manifest with
+  its `.sig.lms`, into the envelope. The pointer missing while latest has a
+  record under this key is a lost ledger: the job stops. pq-sign verifies each with
+  its own LMS key, reads the leaf it used, and refuses unless its state's
+  next leaf is past every one: a state restored from a backup, copied or
+  edited is caught there. `none-published` is believed only of a key that
+  has never signed (its next leaf is 0): once it has, a record that went
+  missing (a 404) is an error, not "nothing published".
+- A missing state is refused, never started again at 0; a state for
+  another key, or damaged, is refused; a private key file others can read is
+  refused. Nothing is spent on a refusal.
+- When all 2^20 leaves are used, `sign` says the key is exhausted; below
+  10,000 left it warns. At one image an hour that is over a century.
+- `scripts/pq-sign-revert.mjs` turns each of these off in turn and requires
+  its test (`tools/pq-sign/tests/cli.rs`) to fail.
+
+**Key custody.**
+
+- Both private keys are generated on our dedicated signing machine
+  (`[simien]`, macOS, Apple silicon) by `pq-sign keygen`, on its own APFS
+  volume (`/Volumes/pq-signer`, owned by user `pq-signer`, excluded from Time
+  Machine), and never leave it: never uploaded, never a GitHub secret (an
+  upload travels over TLS with an elliptic-curve key exchange), never
+  printed.
+- **No backups of the LMS state, or of the keys.** A restored state is a
+  rewound state, and a rewound LMS state reuses one-time keys, which can let
+  anyone forge signatures. The machine and its volume are the only copy.
+- **Losing the machine (or the volume, or the state) means rotation:**
+  `pq-sign keygen` on a new signer, the new public keys in
+  `src/isolation/guest-keys.ts`, a mirab release, and a new guest protocol if
+  older mirabs would follow the same pointer. Installed images are fetched
+  again once by the new mirab.
+- **The runner's user is not the key owner.** The signer runs guest.yml's
+  `sign` job as a GitHub runner in group `signer` (label `mirab-signer`),
+  under its own user, which can't read `/Volumes/pq-signer` and is not an
+  admin. The group admits repository addiscorp/mirab only, and only the
+  workflow `addiscorp/mirab/.github/workflows/guest.yml@refs/heads/main`: a
+  workflow edited on another ref, or one from a fork, can't reach it. The job
+  also needs environment `guest-release` (main only).
+- **One sudoers rule, one command.** The runner's user may run exactly
+  `/usr/local/libexec/pq-sign sign` with no arguments, as `pq-signer`:
+
+  ```
+  Defaults!/usr/local/libexec/pq-sign env_reset
+  <runner user> ALL = (pq-signer) NOPASSWD: /usr/local/libexec/pq-sign sign
+  ```
+
+  With no wildcard, `sign` matches exactly that one argument and nothing
+  after it (sudoers(5); `""` would mean "no arguments" only as the whole
+  argument list, so `sign ""` would match nothing and every signing would
+  fail). `env_reset` must stay on, and no `SETENV`: it keeps the runner's
+  environment, AWS-LC's CPU-feature overrides (`OPENSSL_armcap`) among it,
+  away from pq-sign.
+
+  The job runs `sudo -n -u pq-signer /usr/local/libexec/pq-sign sign <
+  envelope > sigs.json`. A job that did reach the runner could at most ask
+  for a signature through pq-sign, which keeps the state right; it can never
+  read the keys or point pq-sign at another state. The job holds no secret
+  and no R2 key: the manifest's bytes come from the `manifest` job's
+  outputs (checked against its sha256), the signatures leave as the job's
+  own outputs, and no file is shared between the two users. The publish job
+  then checks both with the keys in mirab's source before anything of the
+  version is uploaded, and again on the bytes read back from the bucket.
+- **pq-sign itself.** Infra installs it root-owned at
+  `/usr/local/libexec/pq-sign`, as the bytes `tools/pq-sign/release.json`
+  pins by sha256; the sign job checks that before it signs. `pq-sign.yml`
+  builds it on main
+  (`https://mirab-releases.addis.gg/pq-sign/v<version>/pq-sign-darwin-arm64`,
+  never rewritten). Before a sha256 is pinned, Sami builds the same commit on
+  the signer with the same command (rustup's cargo; `tools/pq-sign/
+  rust-toolchain.toml` pins the toolchain, and the paths are remapped) and
+  the two sha256s must match; a difference is explained first.
+- SP 800-208 §8.1 expects LMS keys to be generated and used inside a FIPS
+  140 level 3 hardware module; a dedicated machine is not that, and is the
+  gap if we ever need validation.
+
+**Why protocol 4.** A mirab from before this checks one Ed25519 signature and
+can't verify these, so the first image signed this way is guest protocol 4,
+behind its own pointer (`protocol-4/latest.json`, minimum mirab 0.2.3). The
+protocol-2 and protocol-3 pointers stay on their last images, untouched, so
+every mirab already installed keeps finding the newest image it can verify
+and run; it moves to protocol 4 when it updates. A protocol-4 mirab never
+takes a protocol-3 image (it can't verify it).
 
 ### What mirab does with it
 
@@ -292,11 +482,11 @@ On first VM use (`--vm`, `--isolation vm`, a job or host default asking for
    verified latest when it was packaged), or older than the version
    the record names, even with a file of it missing. A named version
    may go below both;
-2. fetches that version's `manifest.json` and `manifest.json.sig`, and
-   verifies the signature with its own key **before reading any field**. A
-   missing, malformed or wrong-key signature, or a manifest changed after
-   signing, is refused (`VmImageError`; no file is downloaded, nothing is
-   installed);
+2. fetches that version's `manifest.json`, `manifest.json.sig.lms` and
+   `manifest.json.sig.mldsa87`, and verifies both signatures with its own keys
+   **before reading any field**. Either signature missing, malformed or made
+   by another key, or a manifest changed after signing, is refused
+   (`VmImageError`; no file is downloaded, nothing is installed);
 3. checks the manifest names that version, a guest protocol this mirab speaks
    and a `min_mirab` it meets;
 4. works out what to have installed: the base files, and the layers asked
@@ -310,8 +500,8 @@ On first VM use (`--vm`, `--isolation vm`, a job or host default asking for
    that unpacks past its size is stopped at the first extra byte. A layer
    gets every check a kernel does;
 6. installs with one rename (below), and `vm/guest.json` records the
-   version, protocol, `min_mirab`, the manifest's sha256, the key's
-   fingerprint, and each file's sha256, size and place in the store.
+   version, protocol, `min_mirab`, the manifest's sha256, the keys' id,
+   and each file's sha256, size and place in the store.
 
 #### Installed files, and switching versions
 
@@ -626,7 +816,7 @@ any difference stops the VM before the session starts:
 ```
 --vm failed: The guest image /home/me/.config/mirab/vm/rootfs.ext4 is outdated:
 its mirab-guest-agent (no version, before 0.2.0) speaks protocol 1, this mirab
-needs 3. Rebuild the guest image from a mirab checkout at this version:
+needs 4. Rebuild the guest image from a mirab checkout at this version:
 `bun run vm:image` (docs/VM.md).
 ```
 
@@ -637,9 +827,14 @@ exec; protocol 2 added list and get (`mirab sync`); protocol 3 is protocol
 attaches (APS 29 §1): a mirab that speaks 2 would boot the base with no
 tools, so it never sees a layered image (it follows
 `protocol-2/latest.json`, which stays on the last one-rootfs image). A
-protocol-2 agent answers this mirab exactly as a protocol-3 one does, so
-this mirab still boots a one-rootfs image installed before it
-(`LEGACY_GUEST_PROTOCOL`), and installs only protocol-3 images.
+protocol-2 agent answers this mirab exactly as a protocol-3 one does.
+Protocol 4 is protocol 3's wire and layout, with the manifest signed with
+LMS and ML-DSA-87 instead of Ed25519 ("Signing mirab-guest"): a mirab that
+speaks 3 can't verify it, so it keeps following `protocol-3/latest.json`.
+This mirab installs only protocol-4 images; a one-rootfs or protocol-3
+image installed before it was verified with the Ed25519 key, so it isn't
+used, and the next `prepare` installs a protocol-4 one (the one-rootfs
+image's files go with the version after, as before).
 
 ## Live VM tests
 

@@ -71,7 +71,8 @@ import { z } from 'zod'
 import pkg from '../../package.json'
 import {
   GUEST_FLOOR,
-  GUEST_PUBLIC_KEY,
+  GUEST_PUBLIC_KEYS,
+  GUEST_SIGNATURES,
   GUEST_STALE_DAYS,
   guestLatestSchema,
   guestManifestHeaderSchema,
@@ -79,12 +80,14 @@ import {
   guestVersionEpoch,
   guestVersionSchema,
   incompatibility,
-  keyFingerprint,
+  guestKeyFingerprints,
+  guestKeysId,
   layerClosure,
   newerGuestVersion,
   protocolLatestPath,
-  verifyGuestSignature,
+  verifyGuestSignatures,
   type GuestFileEntry,
+  type GuestPublicKeys,
   type GuestLayerEntry,
   type GuestManifest,
 } from './guest-image'
@@ -102,9 +105,9 @@ export interface ReleaseStamp {
   packaged: boolean
   /** The release it was packaged as; undefined unpackaged or damaged. */
   release?: string
-  /** `guest_key`: the fingerprint of the mirab-guest key it was packaged
-   *  with (GUEST_PUBLIC_KEY's, or the stamp is damaged). */
-  guestKey?: string
+  /** `guest_keys`: the sha256 of each mirab-guest public key it was
+   *  packaged with (GUEST_PUBLIC_KEYS', or the stamp is damaged). */
+  guestKeys?: { lms: string; mldsa87: string }
   /** `guest_floor`: the mirab-guest `latest` when it was packaged. */
   guestFloor?: string
   /** Why the stamp can't be trusted: it exists but can't be read or parsed,
@@ -116,10 +119,17 @@ export interface ReleaseStamp {
 
 const stampSchema = z.object({
   version: z.string().min(1),
-  guest_key: z
-    .string()
-    .regex(/^[0-9a-f]{64}$/)
+  /** sha256 of each mirab-guest public key (scripts/package.sh). */
+  guest_keys: z
+    .object({
+      lms: z.string().regex(/^[0-9a-f]{64}$/),
+      mldsa87: z.string().regex(/^[0-9a-f]{64}$/),
+    })
+    .strict()
     .optional(),
+  /** The Ed25519 key's fingerprint, from before the post-quantum keys: a
+   *  stamp naming it is not this source's (readStamp). */
+  guest_key: z.unknown().optional(),
   /** The verified `latest` when it was packaged: no older image is taken
    *  from a pointer. */
   guest_floor: guestVersionSchema.optional(),
@@ -128,11 +138,11 @@ const stampSchema = z.object({
 /** Read `<lib>/release.json`, the stamp scripts/package.sh writes. Only a
  *  missing file means "not packaged" (a checkout, the npm library). A stamp
  *  that exists but is empty, cut short, unreadable or malformed, or that
- *  names another guest key than this source's, fails closed: every VM image
+ *  names other guest keys than this source's, fails closed: every VM image
  *  is refused, and it says why. */
 export function readStamp(
   lib: string | undefined,
-  publicKey = GUEST_PUBLIC_KEY,
+  publicKeys: GuestPublicKeys = GUEST_PUBLIC_KEYS,
 ): ReleaseStamp {
   if (!lib) return { packaged: false }
   const path = join(lib, 'release.json')
@@ -153,16 +163,25 @@ export function readStamp(
       `${path} is malformed: ${(e as Error).message.split('\n')[0]}`,
     )
   }
-  const key = keyFingerprint(publicKey)
-  if (parsed.guest_key && parsed.guest_key !== key)
+  if (parsed.guest_key !== undefined)
     return damaged(
       lib,
-      `${path} names guest key ${parsed.guest_key}, but this mirab's source holds ${key}`,
+      `${path} names an Ed25519 guest key (guest_key); this mirab verifies post-quantum keys only`,
+    )
+  const keys = guestKeyFingerprints(publicKeys)
+  if (
+    parsed.guest_keys &&
+    (parsed.guest_keys.lms !== keys.lms ||
+      parsed.guest_keys.mldsa87 !== keys.mldsa87)
+  )
+    return damaged(
+      lib,
+      `${path} names guest keys lms ${parsed.guest_keys.lms} and mldsa87 ${parsed.guest_keys.mldsa87}, but this mirab's source holds lms ${keys.lms} and mldsa87 ${keys.mldsa87}`,
     )
   return {
     packaged: true,
     release: parsed.version,
-    ...(parsed.guest_key ? { guestKey: parsed.guest_key } : {}),
+    ...(parsed.guest_keys ? { guestKeys: parsed.guest_keys } : {}),
     ...(parsed.guest_floor ? { guestFloor: parsed.guest_floor } : {}),
     bundledVz: executable(join(lib, '..', 'libexec', 'mirab-vz')),
   }
@@ -200,9 +219,10 @@ const STAMP: ReleaseStamp = readStamp(
  *  checkout there is none, and the package version stands in. */
 export const MIRAB_RELEASE: string = STAMP.release ?? pkg.version
 
-/** The guest key this copy's stamp names (lib/release.json `guest_key`):
- *  GUEST_PUBLIC_KEY's fingerprint in a packaged mirab, undefined elsewhere. */
-export const GUEST_KEY_STAMPED: string | undefined = STAMP.guestKey
+/** The guest keys this copy's stamp names (lib/release.json `guest_keys`):
+ *  GUEST_PUBLIC_KEYS' fingerprints in a packaged mirab, undefined elsewhere. */
+export const GUEST_KEYS_STAMPED: { lms: string; mldsa87: string } | undefined =
+  STAMP.guestKeys
 
 /** The oldest mirab-guest this copy takes from a `latest` pointer: the
  *  newer of GUEST_FLOOR and its stamp's `guest_floor`. */
@@ -521,8 +541,8 @@ const requiredRoles = (platform: VmPlatform, bundled: string | undefined) =>
 
 /** What an image is checked with; tests name their own. */
 export interface ReleaseTrust {
-  /** The mirab-guest public key (PEM). Default: GUEST_PUBLIC_KEY. */
-  publicKey?: string
+  /** The mirab-guest public keys. Default: GUEST_PUBLIC_KEYS. */
+  publicKeys?: GuestPublicKeys
   /** Default: the mirab-vz shipped with mirab (bundledVz); null: none. */
   bundledVz?: string | null
   /** Default: why this copy's stamp is damaged (VM_STAMP_DAMAGED); null:
@@ -533,7 +553,7 @@ export interface ReleaseTrust {
 }
 const trustOf = (o: ReleaseTrust) => ({
   floor: o.floor ?? GUEST_FLOOR_IN_FORCE,
-  publicKey: o.publicKey ?? GUEST_PUBLIC_KEY,
+  publicKeys: o.publicKeys ?? GUEST_PUBLIC_KEYS,
   bundled: o.bundledVz === undefined ? bundledVz() : (o.bundledVz ?? undefined),
   damaged:
     o.stampDamaged === undefined
@@ -547,7 +567,7 @@ const trustOf = (o: ReleaseTrust) => ({
 function installedImage(
   configDir: string,
   platform: VmPlatform | undefined,
-  trust: Pick<ReturnType<typeof trustOf>, 'publicKey' | 'bundled' | 'damaged'>,
+  trust: Pick<ReturnType<typeof trustOf>, 'publicKeys' | 'bundled' | 'damaged'>,
   version?: string,
   need?: Need,
 ): ImageRecord | undefined {
@@ -556,7 +576,7 @@ function installedImage(
   // A damaged stamp trusts no image, installed or not.
   if (trust.damaged) return undefined
   if (record.platform !== platform) return undefined
-  if (record.key !== keyFingerprint(trust.publicKey)) return undefined
+  if (record.key !== guestKeysId(trust.publicKeys)) return undefined
   if (version && record.version !== version) return undefined
   // A layered image speaks this mirab's protocol; the one-rootfs image from
   // before speaks the one before, and still boots.
@@ -880,7 +900,7 @@ export async function ensureVmImage(o: EnsureOptions): Promise<EnsureResult> {
     resolve(o.configDir),
     o.version ?? 'latest',
     platform,
-    keyFingerprint(trust.publicKey),
+    guestKeysId(trust.publicKeys),
     trust.bundled ?? null,
     need === undefined || need === 'all' ? (need ?? null) : [...need].sort(),
   ])
@@ -1138,7 +1158,7 @@ interface DownloadOptions {
   update: boolean
   need: Need
   platform: VmPlatform
-  publicKey: string
+  publicKeys: GuestPublicKeys
   bundled: string | undefined
   damaged: string | undefined
   floor: string
@@ -1159,7 +1179,7 @@ async function download(
     // Another process may have installed it while this one waited.
     if (localImageInstalled(o.configDir)) return 'local'
     const trust = {
-      publicKey: o.publicKey,
+      publicKeys: o.publicKeys,
       bundled: o.bundled,
       damaged: o.damaged,
     }
@@ -1269,7 +1289,7 @@ interface ResolveOptions {
   version: string | undefined
   need: Need
   platform: VmPlatform
-  publicKey: string
+  publicKeys: GuestPublicKeys
   bundled: string | undefined
   damaged: string | undefined
   floor: string
@@ -1306,13 +1326,13 @@ async function resolveGuest(
   o: ResolveOptions,
   signal: AbortSignal | undefined,
 ): Promise<Resolution> {
-  const { platform, publicKey, bundled, base, log } = o
+  const { platform, publicKeys, bundled, base, log } = o
   if (o.damaged)
     throw new VmImageError(
       `refusing every VM image: this mirab's release stamp is damaged (${o.damaged}); reinstall mirab`,
     )
   const installed = installedImage(o.configDir, platform, {
-    publicKey,
+    publicKeys,
     bundled,
     damaged: o.damaged,
   })
@@ -1375,20 +1395,23 @@ async function resolveGuest(
     version = latest
   }
 
-  // The manifest and its signature; the signature is checked before a single
-  // field of the manifest is read.
+  // The manifest and both its signatures, LMS and ML-DSA-87; both are
+  // checked before a single field of the manifest is read.
   const url = `${base}/${version}/manifest.json`
   const raw = await getBytes(url, signal, offline(url))
   if (!raw)
     throw offline(url)(`HTTP 404, mirab-guest ${version} is not published`)
-  const sigText = await getBytes(`${url}.sig`, signal, offline(`${url}.sig`))
-  if (!sigText)
+  const signatures: Partial<Record<keyof typeof GUEST_SIGNATURES, string>> = {}
+  for (const [kind, name] of Object.entries(GUEST_SIGNATURES)) {
+    const sigUrl = `${base}/${version}/${name}`
+    const text = await getBytes(sigUrl, signal, offline(sigUrl))
+    if (text)
+      signatures[kind as keyof typeof GUEST_SIGNATURES] = text.toString('utf8')
+  }
+  const refused = verifyGuestSignatures(raw, signatures, publicKeys)
+  if (refused)
     throw new VmImageError(
-      `refusing the VM image manifest ${url}: it has no signature (${url}.sig)`,
-    )
-  if (!(await verifyGuestSignature(raw, sigText.toString('utf8'), publicKey)))
-    throw new VmImageError(
-      `refusing the VM image manifest ${url}: its signature does not verify with this mirab's mirab-guest key (${keyFingerprint(publicKey)}); the manifest was changed, or signed by another key`,
+      `refusing the VM image manifest ${url}: ${refused}; the manifest was changed, or not signed with this mirab's mirab-guest keys`,
     )
   const manifestSha = createHash('sha256').update(raw).digest('hex')
   const malformed = (e: unknown) =>
@@ -1476,7 +1499,7 @@ const refOf = (e: VmFileEntry): FileRef => ({
 function planInstall(
   configDir: string,
   platform: VmPlatform,
-  trust: Pick<ReturnType<typeof trustOf>, 'publicKey' | 'bundled' | 'damaged'>,
+  trust: Pick<ReturnType<typeof trustOf>, 'publicKeys' | 'bundled' | 'damaged'>,
   r: Extract<Resolution, { kind: 'manifest' }>,
   need: Need,
 ): { base: Target[]; layers: Target[]; record?: ImageRecord } {
@@ -1490,7 +1513,7 @@ function planInstall(
   const before =
     record?.source === 'release' &&
     record.platform === platform &&
-    record.key === keyFingerprint(trust.publicKey)
+    record.key === guestKeysId(trust.publicKeys)
       ? record
       : undefined
   let names: string[]
@@ -1518,7 +1541,7 @@ async function fetchAndInstall(
   dir: string,
   watchdog: ReturnType<typeof idle>,
 ): Promise<EnsureResult> {
-  const { platform, publicKey, bundled, base, log } = o
+  const { platform, publicKeys, bundled, base, log } = o
   const r = await resolveGuest(o, watchdog.signal)
   if (r.kind === 'keep') {
     log(
@@ -1531,7 +1554,7 @@ async function fetchAndInstall(
   const plan = planInstall(
     o.configDir,
     platform,
-    { publicKey, bundled, damaged: o.damaged },
+    { publicKeys, bundled, damaged: o.damaged },
     r,
     o.need,
   )
@@ -1585,6 +1608,14 @@ async function fetchAndInstall(
       () => undefined,
     )
     const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex')
+    // Whether this replaces the image from before the layers, trusted or
+    // not: one that verified with the Ed25519 key is never booted by this
+    // mirab, but its files still go with the next version, as they did.
+    const prior = readRecord(o.configDir)
+    const replacesLegacy =
+      prior?.source === 'release' &&
+      prior.platform === platform &&
+      prior.layout === 1
     const record: ImageRecord = {
       source: 'release',
       name: 'mirab-guest',
@@ -1595,7 +1626,7 @@ async function fetchAndInstall(
       min_mirab: manifest.min_mirab,
       commit: manifest.commit,
       manifest: manifestSha,
-      key: keyFingerprint(publicKey),
+      key: guestKeysId(publicKeys),
       files: Object.fromEntries(plan.base.map((t) => [t.name, refOf(t.entry)])),
       // Every layer of the version; the ones not asked for have no file yet.
       layers: r.layers.map((l) => ({
@@ -1615,7 +1646,7 @@ async function fetchAndInstall(
                 ...Object.values(was.files).map((f) => f.path),
                 ...was.layers.map((l) => l.path),
               ],
-      ...(was?.layout === 1 && legacyRecord
+      ...(replacesLegacy && legacyRecord
         ? { legacy: sha(legacyRecord) }
         : same && was.legacy
           ? { legacy: was.legacy }

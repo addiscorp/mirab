@@ -5,6 +5,7 @@ import { type HostUserState } from './host-user';
 import { type Level, type Resolved } from './policy';
 import { type VmImageProgress, type VmPlatform } from './image';
 import type { Isolation } from './session';
+import type { GuestPublicKeys } from './guest-image';
 export * from './policy';
 export type { Isolation } from './session';
 export { vmImagePaths } from './image';
@@ -131,8 +132,8 @@ export declare function prepareVm(configDir: string, o: {
     update?: boolean;
     /** The tools whose layers must be installed (ensureVmImage). */
     programs?: readonly string[];
-    /** The mirab-guest key; tests name their own (default GUEST_PUBLIC_KEY). */
-    publicKey?: string;
+    /** The mirab-guest keys; tests name their own (default GUEST_PUBLIC_KEYS). */
+    publicKeys?: GuestPublicKeys;
     /** Default: this machine's; null: one with no published image. */
     platform?: VmPlatform | null;
     /** The backend's own prerequisites (Firecracker, /dev/kvm) are present. */
@@ -157,7 +158,7 @@ export type VmStatus = {
 export declare function vmStatus(configDir: string, o?: {
     /** A mirab-guest version the image must be (default: any it can run). */
     version?: string;
-    publicKey?: string;
+    publicKeys?: GuestPublicKeys;
     /** Default: this machine's; null: one with no published image. */
     platform?: VmPlatform | null;
     backendReady?: (host: HostConfig) => boolean;

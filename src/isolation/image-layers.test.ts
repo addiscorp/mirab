@@ -17,11 +17,11 @@ import { join, resolve } from 'node:path'
 import {
   publishGuest,
   setLatest,
-  throwawayKey,
+  throwawayKeys,
   versionAt,
   type FixtureLayer,
 } from '../../scripts/fixtures/guest-bucket'
-import { keyFingerprint, layerClosure } from './guest-image'
+import { guestKeysId, layerClosure } from './guest-image'
 import {
   ensureVmImage,
   guestImageInfo,
@@ -62,7 +62,7 @@ const layersAt = (tags: Record<string, string>): FixtureLayer[] =>
   }))
 const ONE = { bun: '1.0.0', claude: '1.0.0', codex: '1.0.0' }
 
-const key = throwawayKey()
+const key = throwawayKeys()
 const V1 = versionAt(1_796_200_000),
   V2 = versionAt(1_796_286_400),
   V3 = versionAt(1_796_372_800)
@@ -132,7 +132,7 @@ const at = (configDir: string, more: object = {}) => ({
   configDir,
   base,
   platform,
-  publicKey: key.publicPem,
+  publicKeys: key.publicKeys,
   bundledVz: null,
   stampDamaged: null,
   ...more,
@@ -302,7 +302,7 @@ describe('every layer is checked: the signed manifest, then its sha256', () => {
     const dir = await configDir()
     requests = []
     await expect(ensureVmImage(at(dir))).rejects.toThrow(
-      /its signature does not verify/,
+      /its LMS signature does not verify/,
     )
     expect(blobs()).toEqual([])
     expect(existsSync(vmImagePaths(dir).record)).toBe(false)
@@ -442,7 +442,7 @@ describe('only the layers asked for (`programs`)', () => {
     expect(
       await vmStatus(dir, {
         platform,
-        publicKey: key.publicPem,
+        publicKeys: key.publicKeys,
         backendReady: () => true,
         available: () => true,
       }),
@@ -561,7 +561,7 @@ describe('an image installed before the layers (one rootfs, guest protocol 2)', 
         min_mirab: '0.2.3',
         commit: 'c',
         manifest: 'b'.repeat(64),
-        key: keyFingerprint(key.publicPem),
+        key: guestKeysId(key.publicKeys),
         files,
       }),
     )
