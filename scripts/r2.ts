@@ -276,8 +276,13 @@ export async function clean(s3: S3Client, prefix: string): Promise<number> {
   return all.length
 }
 
-if (import.meta.main) {
-  const [cmd, a, b] = process.argv.slice(2)
+/** The command line: runs one command and exits, 0 once it succeeded, 1 with
+ *  the error explained. The exit is not left to the event loop: a stalled
+ *  attempt that `bounded` gave up on is not aborted and may still hold a
+ *  socket open, which would keep the step running after the command
+ *  succeeded. */
+export async function cli(args: string[]): Promise<never> {
+  const [cmd, a, b] = args
   try {
     if (cmd === 'stage' && a && b) await stage(client(), a, b)
     else if (cmd === 'fetch' && a && b) await fetchStaged(client(), a, b)
@@ -290,4 +295,7 @@ if (import.meta.main) {
     console.error(`r2.ts: ${explain(e)}`)
     process.exit(1)
   }
+  process.exit(0)
 }
+
+if (import.meta.main) await cli(process.argv.slice(2))

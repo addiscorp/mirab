@@ -35,8 +35,9 @@ const BUCKET = 'mirab-staging'
 const objects = new Map<string, Uint8Array>()
 /** Requests for a key still to fail. GET: 'cut' serves half the bytes,
  *  'error' a 500, 'stall' never answers, 'swap' the right length of wrong
- *  bytes. PUT: 'error' a 500. */
-type How = 'cut' | 'error' | 'stall' | 'swap'
+ *  bytes, 'hang' answers and sends half the body, then nothing, never ending
+ *  it. PUT: 'error' a 500. */
+type How = 'cut' | 'error' | 'stall' | 'swap' | 'hang'
 const failing = new Map<string, { times: number; how: How; on?: 'PUT' }>()
 let server: ReturnType<typeof Bun.serve>
 let s3: S3Client
@@ -110,6 +111,15 @@ beforeAll(() => {
             status: 500,
           })
         if (fail.how === 'stall') return await new Promise<Response>(() => {})
+        if (fail.how === 'hang')
+          return new Response(
+            new ReadableStream({
+              start(c) {
+                c.enqueue(body.slice(0, Math.floor(body.length / 2)))
+              },
+            }),
+            { headers },
+          )
         if (fail.how === 'swap')
           return new Response(new Uint8Array(body.length).fill(7), { headers })
         const half = body.slice(0, Math.floor(body.length / 2))
@@ -423,6 +433,43 @@ describe('the CLI, as release.yml runs it', () => {
     expect(cleaned.code).toBe(0)
     expect(objects.size).toBe(0)
   })
+
+  test('the CLI exits once fetch succeeds, though a transfer it gave up on is still open', async () => {
+    const src = buildOutput()
+    await stage(s3, src, 'staging/8/vm-x64/')
+    // The first GET sends half its bytes and then nothing: the attempt is
+    // given up after its limit, the retry succeeds, and the first transfer
+    // is still open, waiting for the rest.
+    failing.set('staging/8/vm-x64/linux-x64/vmlinux.gz', {
+      times: 1,
+      how: 'hang',
+    })
+    // r2.ts's own cli(), with its limits shortened as beforeEach shortens
+    // this process's (a separate process has its own copy of them).
+    const entry = join(mkdtempSync(join(tmpRoot, 'r2-entry-')), 'fast.ts')
+    writeFileSync(
+      entry,
+      `import { ATTEMPT, RETRY_DELAYS_MS, cli } from ${JSON.stringify(join(import.meta.dir, 'r2.ts'))}\n` +
+        'ATTEMPT.minMs = 1_000\nRETRY_DELAYS_MS.splice(0, RETRY_DELAYS_MS.length, 0, 0, 0)\n' +
+        'await cli(process.argv.slice(2))\n',
+    )
+    const dest = mkdtempSync(join(tmpRoot, 'r2-test-'))
+    const p = Bun.spawn(['bun', entry, 'fetch', 'staging/8/vm-x64/', dest], {
+      env,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const code = await Promise.race([
+      p.exited,
+      Bun.sleep(15_000).then(() => 'still running' as const),
+    ])
+    if (code === 'still running') p.kill()
+    expect(code).toBe(0)
+    expect(await new Response(p.stderr).text()).toContain('retrying')
+    expect(readFileSync(join(dest, 'linux-x64/vmlinux.gz'))).toEqual(
+      readFileSync(join(src, 'linux-x64/vmlinux.gz')),
+    )
+  }, 30_000)
 
   test('only the STAGING_ keys count: the release keys alone exit 1, naming what is missing', async () => {
     // What the publish job has at job level: the mirab-releases keys. They
