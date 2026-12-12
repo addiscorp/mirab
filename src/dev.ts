@@ -22,7 +22,16 @@ import {
 } from './channel/local'
 import { withinApproval } from './agent/approved'
 import { parseManifest, type Manifest } from './agent/manifest'
-import { startVm, type Isolation, type VmConfig } from './isolation'
+import {
+  attachWorkerdGateway,
+  guestHasWorkerd,
+  resolveContainedPath,
+  startFrontDoor,
+  type AttachedWorkerdGateway,
+  type FrontDoor,
+} from './gateway'
+import { startVm, vmBackend, type Isolation, type VmConfig } from './isolation'
+import { INGRESS_GUEST_PORT } from './isolation/vz'
 import { agentImage } from './images'
 import { liveSync, type LiveSync } from './dev-sync'
 import {
@@ -64,6 +73,13 @@ export interface Dev {
   gateway: Pick<VmStation, 'events' | 'decide'>
   /** Whose held requests are this session's, in the gateway's inbox. */
   gatewayAgent: string
+  /** Optional local workerd front door (Durable Objects, WebSockets, MCP). */
+  frontDoor?: {
+    url: string
+    host: string
+    port: number
+    storageDir?: string
+  }
   /** Stops the agent and the VM; what came back from it, unless that failed. */
   close(): Promise<SyncResult | undefined>
 }
@@ -176,6 +192,16 @@ export async function startDev(o: {
   opened?: (host: string) => Promise<Upstream>
   /** The caller left: an image download for this VM stops. */
   signal?: AbortSignal
+  /** Start the built-in workerd Agent Gateway DO front door (default true). */
+  gateway?: boolean
+  /** Host bind address for the workerd front door (default 127.0.0.1). */
+  gatewayHost?: string
+  /** Host port for the workerd front door (default 8787, or agent.worker.port). */
+  gatewayPort?: number
+  /** Persistent host SQLite storage directory mounted at /state (default <project>/.mirab/state). */
+  gatewayStorage?: string
+  /** Expose `/mcp` on the default Agent Gateway DO. */
+  mcp?: boolean
 }): Promise<Dev> {
   const project = resolve(o.project)
   const anthropic = anthropicKeyRoute(
@@ -187,12 +213,27 @@ export async function startDev(o: {
     throw new Error(
       'station.json has no models.anthropic.key: the harar secret with the API key',
     )
-  // The agent's loop runs on the image's Bun layer.
-  const vm = await requireVm(o.configDir, o.log, undefined, o.signal, ['bun'])
+  const wantGateway = o.gateway !== false
+  // The agent's loop runs on the image's Bun layer; workerd powers the front door when present.
+  const vm = await requireVm(
+    o.configDir,
+    o.log,
+    undefined,
+    o.signal,
+    wantGateway ? ['bun', 'workerd'] : ['bun'],
+  )
+  const supportsStateShare = vmBackend() === 'vz'
+  const hasWorkerdLayer =
+    !vm.layers || vm.layers.some((l) => l.name === 'workerd')
+  const defaultStateDir = o.gatewayStorage
+    ? resolve(o.gatewayStorage)
+    : join(project, '.mirab', 'state')
   const loop = await guestLoop()
   let vmDir = ''
-  const boot = async (rootfs: string) => {
+  let mountedStateDir: string | undefined
+  const boot = async (rootfs: string, stateDir?: string) => {
     vmDir = await mkdtemp(join(await privateSessionsDirectory(), 'dev-'))
+    const shareState = supportsStateShare && stateDir ? stateDir : undefined
     // No network of its own: the station is the only way out. The VM works on
     // a clone of the project; nothing it writes comes back.
     const vmIso = await startVm(
@@ -200,7 +241,10 @@ export async function startDev(o: {
       project,
       vmDir,
       o.log,
+      process.platform,
+      shareState ? { stateDir: shareState } : {},
     )
+    mountedStateDir = shareState
     try {
       await vmIso.put(GUEST_LOOP, loop, 0o600)
     } catch (e) {
@@ -211,8 +255,13 @@ export async function startDev(o: {
   }
   // What the VM starts from: the baseline live sync and sync-back compare against.
   const baseline = await hostManifest(project)
-  let iso = await boot(vm.rootfs)
+  let iso = await boot(
+    vm.rootfs,
+    wantGateway && hasWorkerdLayer ? defaultStateDir : undefined,
+  )
   let closeStation = async () => {}
+  let attachedGateway: AttachedWorkerdGateway | undefined
+  let frontDoor: FrontDoor | undefined
   try {
     // The agent's own files run in the VM, never here.
     // As the agent's code says it now, within what the person approved.
@@ -226,6 +275,20 @@ export async function startDev(o: {
       throw new Error(
         `mirab dev talks to anthropic models for now; ${manifest.model} isn't one`,
       )
+    const workerCfg = manifest.worker
+    const explicitGateway = Boolean(
+      workerCfg ||
+      o.gatewayPort !== undefined ||
+      o.gatewayStorage !== undefined ||
+      o.mcp,
+    )
+    const effectiveStateDir = o.gatewayStorage
+      ? resolve(o.gatewayStorage)
+      : workerCfg?.storage
+        ? resolveContainedPath(project, workerCfg.storage, 'worker.storage')
+        : defaultStateDir
+    const desiredStateDir =
+      wantGateway && hasWorkerdLayer ? effectiveStateDir : undefined
     // An agent with packages runs on its own image: cached, or built now.
     if (manifest.packages.length) {
       await iso.close()
@@ -235,7 +298,14 @@ export async function startDev(o: {
         packages: manifest.packages,
         log: o.log,
       })
-      iso = await boot(rootfs)
+      iso = await boot(rootfs, desiredStateDir)
+    } else if (
+      supportsStateShare &&
+      desiredStateDir &&
+      desiredStateDir !== mountedStateDir
+    ) {
+      await iso.close()
+      iso = await boot(vm.rootfs, desiredStateDir)
     }
     const zone = devZone(manifest.name)
     const org = manifest.name.replace(/\.agent\.[^.]+$/, '')
@@ -265,6 +335,51 @@ export async function startDev(o: {
     for (const note of station.notes) o.log?.(note)
     await station.attach(iso)
     closeStation = () => station.close()
+    if (wantGateway) {
+      if (!(await guestHasWorkerd(iso))) {
+        if (explicitGateway)
+          throw new Error(
+            'VM image does not include the workerd layer; update mirab-guest or pass --no-gateway',
+          )
+        o.log?.('mirab gateway: skipped (VM image has no workerd layer yet)')
+      } else {
+        const scriptPath = workerCfg?.script
+          ? resolveContainedPath(project, workerCfg.script, 'worker.script')
+          : undefined
+        attachedGateway = await attachWorkerdGateway(iso, {
+          script: scriptPath,
+          classes: workerCfg?.classes,
+          mcp: o.mcp ?? workerCfg?.mcp,
+          log: o.log,
+        })
+        const explicitPort = o.gatewayPort ?? workerCfg?.port
+        try {
+          frontDoor = await startFrontDoor(iso, {
+            host: o.gatewayHost,
+            port: explicitPort ?? INGRESS_GUEST_PORT,
+            guestVsockPort: attachedGateway.ingressVsockPort,
+            log: o.log,
+          })
+        } catch (err) {
+          if (
+            explicitPort === undefined &&
+            (err as NodeJS.ErrnoException).code === 'EADDRINUSE'
+          ) {
+            frontDoor = await startFrontDoor(iso, {
+              host: o.gatewayHost,
+              port: 0,
+              guestVsockPort: attachedGateway.ingressVsockPort,
+              log: o.log,
+            })
+          } else {
+            throw err
+          }
+        }
+        o.log?.(
+          `mirab gateway: ${frontDoor.url}${mountedStateDir ? ` (sqlite: ${mountedStateDir})` : ''}`,
+        )
+      }
+    }
     const pty = await iso.pty!({
       // No auto-install: what the agent runs is in its image (its manifest's packages).
       argv: [
@@ -289,6 +404,10 @@ export async function startDev(o: {
     })
     const live = liveSync({ project, iso, baseline, log: o.log })
     const close = async () => {
+      // Stop the front door and workerd cleanly so SQLite Durable Objects flush
+      // onto /state before the VM shuts down.
+      await frontDoor?.close().catch(() => {})
+      await attachedGateway?.stop().catch(() => {})
       // The agent stops first, so what comes back is what it finished; a
       // push under way ends before sync-back starts.
       try {
@@ -340,8 +459,20 @@ export async function startDev(o: {
       say: (text) => channel.post(person.name, text),
       gateway: station,
       gatewayAgent: projectAgent(project),
+      ...(frontDoor
+        ? {
+            frontDoor: {
+              url: frontDoor.url,
+              host: frontDoor.host,
+              port: frontDoor.port,
+              ...(mountedStateDir ? { storageDir: mountedStateDir } : {}),
+            },
+          }
+        : {}),
     }
   } catch (e) {
+    await frontDoor?.close().catch(() => {})
+    await attachedGateway?.stop().catch(() => {})
     await closeStation()
     await iso.close().catch(() => {})
     throw e

@@ -40,6 +40,13 @@ export declare const manifestSchema: z.ZodObject<{
             approved: z.ZodOptional<z.ZodString>;
         }, z.core.$strict>>>;
     }, z.core.$strict>>;
+    worker: z.ZodOptional<z.ZodObject<{
+        script: z.ZodOptional<z.ZodString>;
+        storage: z.ZodOptional<z.ZodString>;
+        port: z.ZodOptional<z.ZodNumber>;
+        classes: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        mcp: z.ZodOptional<z.ZodBoolean>;
+    }, z.core.$strict>>;
 }, z.core.$strict>;
 export type Manifest = z.infer<typeof manifestSchema>;
 /** Checks manifest data from anywhere (agent.ts, `nix eval --json`). */

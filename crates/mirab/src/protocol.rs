@@ -421,6 +421,8 @@ pub struct Manifest {
     pub domains: Vec<String>,
     pub channels: Vec<String>,
     pub gateway: ManifestGateway,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<ManifestWorker>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -494,6 +496,20 @@ pub struct ManifestToolsValueTypeScript {
     pub description: String,
     pub file: String,
     pub input: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManifestWorker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<bool>,
 }
 
 /// What the agent asks for beyond what the person approved. Only `mirab manifest approve`, in their terminal, approves it.
