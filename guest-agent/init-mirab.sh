@@ -42,6 +42,10 @@ else
   [ -z "$work" ] || echo "mirab: ERROR: the work drive $work did not mount"
   /bin/mount -t virtiofs workspace /workspace 2>/dev/null || echo "mirab: no workspace"
 fi
+# Optional persistent read-write state share (e.g. SQLite Durable Objects):
+# mounted directly at /state when the host attaches virtio-fs tag `state`.
+/bin/mkdir -p /state
+/bin/mount -t virtiofs state /state 2>/dev/null || true
 /bin/ip link set lo up
 if [ -e /sys/class/net/eth0 ]; then
   /bin/ip link set eth0 up

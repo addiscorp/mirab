@@ -67,6 +67,10 @@ export const GUEST_TO_HOST_PORTS = [9100, 9101]
 /** The guest's loopback port for the way out, and the host vsock port it reaches. */
 export const EGRESS_GUEST_PORT = 8790
 export const EGRESS_HOST_PORT = 9101
+/** The guest's loopback port for incoming traffic (e.g. a gateway worker), and
+ *  the guest vsock port the host connects to via `connectGuest`. */
+export const INGRESS_GUEST_PORT = 8787
+export const INGRESS_VSOCK_PORT = 9102
 
 export const VZ_NETWORK_MARKER = '/etc/mirab/vz-network.json'
 export const VZ_SETUP_COMMAND = 'sudo ~/.mirab/bin/mirab vm network setup'
@@ -186,7 +190,8 @@ function cloneTree(helper: string, src: string, dst: string) {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-/** The helper's `run` arguments; `share` null = no virtio-fs device at all. */
+/** The helper's `run` arguments; `share` null = no workspace share.
+ *  `stateDir` (when set) is shared directly read-write (uncloned) as tag `state`. */
 export function vzRunArgs(o: {
   cfg: Pick<VzConfig, 'kernel' | 'vcpus' | 'memoryMiB'> & {
     /** This VM's own copy of the macOS platform files (see startVz). */
@@ -198,6 +203,8 @@ export function vzRunArgs(o: {
   uds: string
   vmDir: string
   share: string | null
+  /** Optional persistent host directory mounted read-write at /state (uncloned). */
+  stateDir?: string
   net: VzNetworkPlan['net']
   listen: number[]
   now?: Date
@@ -225,6 +232,7 @@ export function vzRunArgs(o: {
     '--serial',
     join(o.vmDir, 'serial.log'),
     ...(o.share === null ? [] : ['--share', `workspace=${o.share}`]),
+    ...(o.stateDir ? ['--share', `state=${o.stateDir}`] : []),
     '--net',
     o.net,
     ...o.listen.flatMap((p) => ['--listen', String(p)]),
@@ -280,6 +288,10 @@ export async function startVz(
     } else if (opts.rootGiB) await growDisk(root, opts.rootGiB)
     // No work directory (a CI runner): no share, so nothing of the host's is inside.
     if (work !== null) cloneTree(cfg.helper, work, share)
+    // Persistent state directory: shared directly read-write (never cloned, never
+    // deleted on VM stop) so SQLite Durable Objects persist live across restarts.
+    if (opts.stateDir)
+      await mkdir(opts.stateDir, { recursive: true, mode: 0o700 })
     const timings: BootTimings = { imageMs: Date.now() - t0, bootToAgentMs: 0 }
     const args = vzRunArgs({
       cfg: { ...cfg, macos },
@@ -289,6 +301,7 @@ export async function startVz(
       uds,
       vmDir,
       share: work === null ? null : share,
+      stateDir: opts.stateDir,
       net: plan.net,
       listen: opts.listen ?? GUEST_TO_HOST_PORTS,
     })

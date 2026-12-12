@@ -202,6 +202,15 @@ export function inputKeys(
     layers: Object.fromEntries(
       layerSpecs(inventory).map((l) => {
         const tool = tools.get(l.name)
+        // Each layer hashes only the build args its stage uses: workerd builds
+        // directly from the base (no Bun), while Bun and npm tools use BUN_*.
+        const layerArgs = Object.fromEntries(
+          Object.entries(args.layers).filter(([k]) =>
+            l.name === 'workerd'
+              ? k.startsWith('WORKERD_')
+              : k.startsWith('BUN_'),
+          ),
+        )
         return [
           l.name,
           inputKey([
@@ -211,7 +220,7 @@ export function inputKeys(
             recipe(script, 'pack'),
             recipe(script, 'layers'),
             read('guest-agent/layers.Dockerfile'),
-            JSON.stringify(args.layers),
+            JSON.stringify(layerArgs),
             ...(tool
               ? [
                   read(`${tool.install.dir}/package.json`),

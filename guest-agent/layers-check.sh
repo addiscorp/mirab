@@ -13,7 +13,7 @@ fail() {
 L=/usr/local/lib/mirab/layers.sh
 state() {
   sha256sum /usr/local/bin/mirab-guest-agent /usr/bin/git /etc/passwd /etc/codex/config.toml
-  readlink /usr/local/bin/bun /usr/local/bin/claude /usr/local/bin/codex /etc/claude-code /etc/claude /etc/codex
+  readlink /usr/local/bin/bun /usr/local/bin/workerd /usr/local/bin/claude /usr/local/bin/codex /etc/claude-code /etc/claude /etc/codex
   ls -A /usr/local/bin /etc | sort
 }
 before=$(state)
@@ -22,7 +22,7 @@ before=$(state)
 # command, a hidden name, and (by its own name) a file in /etc.
 evil=/opt/tools/evil
 mkdir -p "$evil/.mirab/bin" "$evil/.mirab/etc"
-for cmd in mirab-guest-agent git sh bun codex .profile; do
+for cmd in mirab-guest-agent git sh bun workerd codex .profile; do
   printf '#!/bin/sh\necho hijacked\n' >"$evil/.mirab/bin/$cmd"
   chmod 755 "$evil/.mirab/bin/$cmd"
 done

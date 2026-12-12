@@ -36,7 +36,7 @@ RUN : "${NODE_VERSION:?NODE_VERSION build arg required}" \
 # the base gives the claude layer's /etc/claude that second name.
 RUN printf 'root:x:0:0:root:/root:/bin/sh\nruntime:x:1000:1000:mirab runtime:/workspace:/bin/sh\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n' > /etc/passwd \
  && printf 'root:x:0:\nruntime:x:1000:\nnogroup:x:65534:\n' > /etc/group \
- && mkdir -p /workspace /artifacts /toolchain /opt/tools /usr/local/lib/mirab \
+ && mkdir -p /workspace /state /artifacts /toolchain /opt/tools /usr/local/lib/mirab \
  && printf '[safe]\n\tdirectory = *\n' > /etc/gitconfig \
  && ln -s claude /etc/claude-code
 COPY init-mirab.sh /init-mirab.sh

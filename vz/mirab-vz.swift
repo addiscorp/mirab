@@ -12,7 +12,7 @@
 //   mirab-vz check                 entitlement + host support; prints "ok" and exits 0
 //   mirab-vz clone <src> <dst>     APFS clonefile (copy-on-write) of a file or a whole directory tree
 //   mirab-vz run --kernel K --rootfs R --cmdline C --vsock SOCK --serial LOG
-//               [--cpus N] [--memory MiB] [--share TAG=DIR] [--net none|nat] [--listen PORT]...
+//               [--cpus N] [--memory MiB] [--share TAG=DIR]... [--net none|nat] [--listen PORT]...
 //               [--disk IMAGE]...   more disks after the root, each read-only
 //               (the guest image's tool layers: the same file for every VM)
 //   mirab-vz run --macos DIR --rootfs R --vsock SOCK --serial LOG [same options]
@@ -162,7 +162,7 @@ func readConnect(_ fd: Int32) -> UInt32? {
 struct Options {
   var kernel = "", rootfs = "", cmdline = "", vsock = "", serial = "", macos = ""
   var cpus = 2, memoryMiB: UInt64 = 1024, net = "none"
-  var share: (tag: String, dir: String)?
+  var shares: [(tag: String, dir: String)] = []
   var listen: [UInt32] = []
   var disks: [String] = []
 }
@@ -193,7 +193,11 @@ func parse(_ args: [String]) -> Options {
     case "--share":
       let v = value()
       guard let eq = v.firstIndex(of: "=") else { die("--share needs TAG=DIR") }
-      o.share = (String(v[..<eq]), String(v[v.index(after: eq)...]))
+      let tag = String(v[..<eq])
+      let dir = String(v[v.index(after: eq)...])
+      if tag.isEmpty || dir.isEmpty { die("--share needs TAG=DIR") }
+      if o.shares.contains(where: { $0.tag == tag }) { die("duplicate --share tag \(tag)") }
+      o.shares.append((tag, dir))
     default: die("unknown option \(args[i])")
     }
     i += 1
@@ -251,10 +255,12 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerD
     c.serialPorts = [console]
     c.socketDevices = [VZVirtioSocketDeviceConfiguration()]
     c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
-    if let s = o.share {
-      let fs = VZVirtioFileSystemDeviceConfiguration(tag: s.tag)
-      fs.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: URL(fileURLWithPath: s.dir), readOnly: false))
-      c.directorySharingDevices = [fs]
+    if !o.shares.isEmpty {
+      c.directorySharingDevices = o.shares.map { s in
+        let fs = VZVirtioFileSystemDeviceConfiguration(tag: s.tag)
+        fs.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: URL(fileURLWithPath: s.dir), readOnly: false))
+        return fs
+      }
     }
     if o.net == "nat" {
       let n = VZVirtioNetworkDeviceConfiguration()

@@ -131,6 +131,32 @@
       }
     },
     {
+      "id": "workerd",
+      "name": "workerd",
+      "kind": "runtime",
+      "version": "1.20261210.1",
+      "sha256": {
+        "x64": "8b8b12e0c0d65815b62b357c08be4accbea0da92247329dc8246e16e0fff0c3d",
+        "arm64": "d3b6254c0f6e69df8cf2ff79845d8cd12e0ec8dbba689a4e95cda45172e3ed20"
+      },
+      "license": "Apache-2.0",
+      "releaseUrl": "https://github.com/cloudflare/workerd/releases",
+      "repositoryUrl": "https://github.com/cloudflare/workerd",
+      "lane": "daily",
+      "upstream": {
+        "type": "github-release",
+        "repo": "cloudflare/workerd",
+        "tagPrefix": "v",
+        "assets": {
+          "x64": "workerd-linux-64.gz",
+          "arm64": "workerd-linux-arm64.gz"
+        }
+      },
+      "layer": {
+        "requires": []
+      }
+    },
+    {
       "id": "claude",
       "name": "Claude Code",
       "kind": "program",

@@ -143,10 +143,10 @@ if [ -n "$need_docker" ]; then
   for l in $layers assembled; do
     build_image layers.Dockerfile "$tag-$l" layers --build-arg "ROOTFS_IMAGE=$tag-rootfs" --target "$l"
   done
-  # The base holds no tool and no Bun: they come only as layers.
+  # The base holds no tool, no workerd and no Bun: they come only as layers.
   docker run --rm --network none "$tag-rootfs" sh -c '
     [ -z "$(ls -A /opt/tools)" ] || exit 1
-    for c in bun codex claude; do ! command -v "$c" >/dev/null || exit 1; done' || {
+    for c in bun workerd codex claude; do ! command -v "$c" >/dev/null || exit 1; done' || {
     echo "build-vm-guest: the base image holds a tool or Bun; they are layers" >&2
     exit 1
   }
@@ -180,6 +180,8 @@ if [ -n "$need_docker" ]; then
   # also run inside a VM by src/task.e2e.test.ts).
   docker run --rm -i --network none --user 1000:1000 "$tag-assembled" \
     sh -s "$codex_version" "$claude_version" <"$here/guest-agent/tools-check.sh"
+  # workerd: runs offline as the runtime user (opt-in gateway layer).
+  docker run --rm --network none --user 1000:1000 "$tag-assembled" workerd --version
   # A layer adds to the base and replaces none of it: hostile layers (one
   # after the guest agent, git, another layer's command; one after
   # /etc/passwd) are refused by the script init links layers with, and the

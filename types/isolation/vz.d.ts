@@ -31,6 +31,10 @@ export declare const GUEST_TO_HOST_PORTS: number[];
 /** The guest's loopback port for the way out, and the host vsock port it reaches. */
 export declare const EGRESS_GUEST_PORT = 8790;
 export declare const EGRESS_HOST_PORT = 9101;
+/** The guest's loopback port for incoming traffic (e.g. a gateway worker), and
+ *  the guest vsock port the host connects to via `connectGuest`. */
+export declare const INGRESS_GUEST_PORT = 8787;
+export declare const INGRESS_VSOCK_PORT = 9102;
 export declare const VZ_NETWORK_MARKER = "/etc/mirab/vz-network.json";
 export declare const VZ_SETUP_COMMAND = "sudo ~/.mirab/bin/mirab vm network setup";
 /** What the marker says once the pf anchor denies guests the LAN. */
@@ -57,7 +61,8 @@ export interface VzNetworkPlan {
 export declare function planVzNetwork(egress: VzConfig['egress'], state: VzNetworkState): VzNetworkPlan;
 export declare function vzNetworkStatusLine(egress: VzConfig['egress'], state: VzNetworkState): string;
 export declare function kernelCommandLine(net: VzNetworkPlan['net'], now: Date): string;
-/** The helper's `run` arguments; `share` null = no virtio-fs device at all. */
+/** The helper's `run` arguments; `share` null = no workspace share.
+ *  `stateDir` (when set) is shared directly read-write (uncloned) as tag `state`. */
 export declare function vzRunArgs(o: {
     cfg: Pick<VzConfig, 'kernel' | 'vcpus' | 'memoryMiB'> & {
         /** This VM's own copy of the macOS platform files (see startVz). */
@@ -69,6 +74,8 @@ export declare function vzRunArgs(o: {
     uds: string;
     vmDir: string;
     share: string | null;
+    /** Optional persistent host directory mounted read-write at /state (uncloned). */
+    stateDir?: string;
     net: VzNetworkPlan['net'];
     listen: number[];
     now?: Date;

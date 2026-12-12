@@ -557,9 +557,61 @@ fn forward(tcp_port: u16, vsock_port: u32) -> ! {
     std::process::exit(1)
 }
 
+fn parse_forward_spec(spec: &str) -> Option<(u16, u32)> {
+    let (t, v) = spec.split_once(':')?;
+    Some((t.parse::<u16>().ok()?, v.parse::<u32>().ok()?))
+}
+
+fn parse_ingress_spec(spec: &str) -> Option<(u32, u16)> {
+    let (v, t) = spec.split_once(':')?;
+    Some((v.parse::<u32>().ok()?, t.parse::<u16>().ok()?))
+}
+
 fn shutdown_write(file: &std::fs::File) {
     use std::os::fd::AsRawFd;
     unsafe { libc::shutdown(file.as_raw_fd(), libc::SHUT_WR); }
+}
+
+fn shutdown_both(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    unsafe { libc::shutdown(file.as_raw_fd(), libc::SHUT_RDWR); }
+}
+
+/// Bridge one incoming host stream (vsock fd) to a local TCP stream on loopback,
+/// copying bytes in both directions and closing both halves cleanly on EOF.
+fn bridge_fd_to_tcp(host: std::fs::File, tcp: std::net::TcpStream) {
+    let (Ok(mut host_read), Ok(mut tcp_write)) = (host.try_clone(), tcp.try_clone()) else { return };
+    let (mut host_write, mut tcp_read) = (host, tcp);
+    let to_tcp = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut host_read, &mut tcp_write);
+        let _ = tcp_write.flush();
+        // The host side is done sending: tell the local service, keep reading.
+        let _ = tcp_write.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut tcp_read, &mut host_write);
+    let _ = host_write.flush();
+    shutdown_both(&host_write);
+    let _ = to_tcp.join();
+}
+
+/// The way into the VM: listen on a guest vsock port and carry each incoming
+/// host connection to a loopback TCP port inside the guest (e.g. workerd).
+fn ingress(vsock_port: u32, tcp_port: u16) -> ! {
+    let fd = match vsock_listen(vsock_port) {
+        Ok(fd) => fd,
+        Err(e) => { eprintln!("mirab-guest-agent: ingress vsock listen {vsock_port}: {e}"); std::process::exit(1) }
+    };
+    eprintln!("mirab-guest-agent: ingress vsock {vsock_port} to 127.0.0.1:{tcp_port}");
+    loop {
+        let c = unsafe { libc::accept(fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if c < 0 { continue }
+        use std::os::fd::FromRawFd;
+        let host = unsafe { std::fs::File::from_raw_fd(c) };
+        std::thread::spawn(move || {
+            let Ok(tcp) = std::net::TcpStream::connect(("127.0.0.1", tcp_port)) else { return };
+            bridge_fd_to_tcp(host, tcp);
+        });
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -596,7 +648,7 @@ fn vsock_listen(port: u32) -> std::io::Result<i32> {
         if fd < 0 { return Err(std::io::Error::last_os_error()) }
         let addr = vm::addr(port, vm::CID_ANY);
         if libc::bind(fd, &addr as *const _ as *const libc::sockaddr, std::mem::size_of::<vm::SockaddrVm>() as u32) < 0
-            || libc::listen(fd, 16) < 0
+            || libc::listen(fd, 64) < 0
         {
             return Err(std::io::Error::last_os_error());
         }
@@ -660,11 +712,16 @@ fn main() {
         Some("--forward") => {
             // `--forward 8790:9101`: loopback TCP port, host vsock port.
             let spec = args.get(2).map(String::as_str).unwrap_or("8790:9101");
-            let parsed = spec.split_once(':').and_then(|(t, v)| Some((t.parse::<u16>().ok()?, v.parse::<u32>().ok()?)));
-            let Some((tcp, vsock)) = parsed else { eprintln!("usage: mirab-guest-agent --forward <tcp port>:<vsock port>"); std::process::exit(2) };
+            let Some((tcp, vsock)) = parse_forward_spec(spec) else { eprintln!("usage: mirab-guest-agent --forward <tcp port>:<vsock port>"); std::process::exit(2) };
             forward(tcp, vsock)
         }
-        _ => { eprintln!("usage: mirab-guest-agent --vsock <port> | --stdio [--shared] | --forward <tcp port>:<vsock port>"); std::process::exit(2) }
+        Some("--ingress") => {
+            // `--ingress 9102:8787`: guest vsock port, loopback TCP port.
+            let spec = args.get(2).map(String::as_str).unwrap_or("9102:8787");
+            let Some((vsock, tcp)) = parse_ingress_spec(spec) else { eprintln!("usage: mirab-guest-agent --ingress <vsock port>:<tcp port>"); std::process::exit(2) };
+            ingress(vsock, tcp)
+        }
+        _ => { eprintln!("usage: mirab-guest-agent --vsock <port> | --stdio [--shared] | --forward <tcp port>:<vsock port> | --ingress <vsock port>:<tcp port>"); std::process::exit(2) }
     }
 }
 
@@ -726,5 +783,69 @@ mod tests {
         let env: HashMap<String, String> = [("PATH".to_string(), "/bin:/usr/bin".to_string())].into();
         assert!(find_program("sh", &env).is_some());
         assert!(find_program("definitely-not-a-program", &env).is_none());
+    }
+
+    #[test]
+    fn parses_ingress_and_forward_port_specs() {
+        assert_eq!(parse_ingress_spec("9102:8787"), Some((9102, 8787)));
+        assert_eq!(parse_ingress_spec("4294967295:65535"), Some((u32::MAX, u16::MAX)));
+        assert_eq!(parse_ingress_spec("9102:70000"), None);
+        assert_eq!(parse_ingress_spec("9102"), None);
+        assert_eq!(parse_ingress_spec("9102:"), None);
+        assert_eq!(parse_ingress_spec(":8787"), None);
+        assert_eq!(parse_forward_spec("8790:9101"), Some((8790, 9101)));
+        assert_eq!(parse_forward_spec("70000:9101"), None);
+    }
+
+    #[test]
+    fn ingress_bridge_forwards_bytes_both_ways_and_closes_cleanly() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        // Half-close from host reaches TCP server; full response returns before close.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            s.read_to_end(&mut req).unwrap();
+            s.write_all(b"echo:").unwrap();
+            s.write_all(&req).unwrap();
+            s.flush().unwrap();
+        });
+        let (mut client, guest_end) = UnixStream::pair().unwrap();
+        let host_file = std::fs::File::from(OwnedFd::from(guest_end));
+        let tcp = TcpStream::connect(addr).unwrap();
+        let bridge = std::thread::spawn(move || bridge_fd_to_tcp(host_file, tcp));
+
+        client.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).unwrap();
+        assert_eq!(resp, b"echo:GET /health HTTP/1.1\r\n\r\n");
+        bridge.join().unwrap();
+        server.join().unwrap();
+
+        // Server closing first (without host half-close) also terminates the bridge cleanly.
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut s, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).unwrap();
+            s.write_all(b"pong").unwrap();
+        });
+        let (mut client2, guest_end2) = UnixStream::pair().unwrap();
+        let host_file2 = std::fs::File::from(OwnedFd::from(guest_end2));
+        let tcp2 = TcpStream::connect(addr2).unwrap();
+        let bridge2 = std::thread::spawn(move || bridge_fd_to_tcp(host_file2, tcp2));
+
+        client2.write_all(b"ping").unwrap();
+        let mut resp2 = Vec::new();
+        client2.read_to_end(&mut resp2).unwrap();
+        assert_eq!(resp2, b"pong");
+        bridge2.join().unwrap();
+        server2.join().unwrap();
     }
 }

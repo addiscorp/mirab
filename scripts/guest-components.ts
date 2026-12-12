@@ -275,9 +275,9 @@ function checkLayers(inventory: GuestComponents): void {
   const layers = layerSpecs(inventory)
   const names = new Set(layers.map((l) => l.name))
   for (const c of inventory.components) {
-    if ((c.id === 'bun' || c.install) && !c.layer) {
+    if ((c.id === 'bun' || c.id === 'workerd' || c.install) && !c.layer) {
       throw new Error(
-        `component ${c.id} must be a layer ("layer": {"requires": [...]}): the base holds no Bun and no agent CLI`,
+        `component ${c.id} must be a layer ("layer": {"requires": [...]}): the base holds no Bun, workerd or agent CLI`,
       )
     }
     if (!c.layer) continue
@@ -489,6 +489,7 @@ export function checkToolDockerfile(
   dockerfile: string,
   tools: ToolSpec[],
   binPaths: Record<string, string>,
+  layers?: LayerSpec[],
 ) {
   const lines = dockerfile.split('\n')
   for (const t of tools) {
@@ -541,7 +542,39 @@ export function checkToolDockerfile(
       )
     }
   }
-  const link = `RUN /bin/sh /usr/local/lib/mirab/layers.sh link ${tools.map((t) => t.id).join(' ')}`
+  const toolIds = new Set(tools.map((t) => t.id))
+  for (const l of (layers ?? []).filter(
+    (x) => x.name !== 'bun' && !toolIds.has(x.name),
+  )) {
+    const prefix = `/opt/tools/${l.name}`
+    if (
+      !lines.some(
+        (line) => line.trim() === `FROM \${ROOTFS_IMAGE} AS ${l.name}`,
+      )
+    ) {
+      throw new Error(
+        `guest-agent/layers.Dockerfile must define stage 'FROM \${ROOTFS_IMAGE} AS ${l.name}'`,
+      )
+    }
+    if (!dockerfile.includes(`printf '${l.name}\\n' > ${prefix}/.mirab/name`)) {
+      throw new Error(
+        `guest-agent/layers.Dockerfile: layer ${l.name} must write ${prefix}/.mirab/name`,
+      )
+    }
+    if (
+      !lines.some(
+        (line) => line.trim() === `COPY --from=${l.name} ${prefix} ${prefix}`,
+      )
+    ) {
+      throw new Error(
+        `guest-agent/layers.Dockerfile: the assembled stage must COPY --from=${l.name} ${prefix} ${prefix}`,
+      )
+    }
+  }
+  const linked = layers
+    ? layers.filter((l) => l.name !== 'bun').map((l) => l.name)
+    : tools.map((t) => t.id)
+  const link = `RUN /bin/sh /usr/local/lib/mirab/layers.sh link ${linked.join(' ')}`
   if (!lines.some((l) => l.trim() === link)) {
     throw new Error(
       `guest-agent/layers.Dockerfile: the assembled stage must '${link}'`,
@@ -890,6 +923,7 @@ export function dockerBuildArgs(inventory: GuestComponents): {
     : `${base.image}@sha256:${baseIndex}`
   const bun = getComponent(inventory, 'bun')
   const node = getComponent(inventory, 'node')
+  const workerd = getComponent(inventory, 'workerd')
   // The agent CLIs install from their lockfiles (toolSpecs), not build args;
   // the image must still carry both.
   for (const id of ['claude', 'codex']) {
@@ -909,6 +943,9 @@ export function dockerBuildArgs(inventory: GuestComponents): {
       BUN_VERSION: bun.version,
       BUN_SHA256_X64: requireSha(bun, 'x64'),
       BUN_SHA256_ARM64: requireSha(bun, 'arm64'),
+      WORKERD_VERSION: workerd.version,
+      WORKERD_SHA256_X64: requireSha(workerd, 'x64'),
+      WORKERD_SHA256_ARM64: requireSha(workerd, 'arm64'),
     },
   }
 }
@@ -980,9 +1017,11 @@ export function checkConsistency(
   checkArgs('layers.Dockerfile', new Set(Object.keys(args.layers)), [
     'ROOTFS_IMAGE',
   ])
-  // The base holds no layer's files: Bun and the tools are layers.Dockerfile's.
+  // The base holds no layer's files: Bun, workerd and the tools are layers.Dockerfile's.
   if (
-    /tools\/|\bbun\b/i.test(read('rootfs.Dockerfile').replace(/^#.*$/gm, ''))
+    /tools\/|\bbun\b|\bworkerd\b/i.test(
+      read('rootfs.Dockerfile').replace(/^#.*$/gm, ''),
+    )
   ) {
     throw new Error(
       'guest-agent/rootfs.Dockerfile is the base: Bun and the agent CLIs are layers (guest-agent/layers.Dockerfile)',
@@ -1007,6 +1046,7 @@ export function checkConsistency(
         ),
       ]),
     ),
+    layerSpecs(inventory),
   )
   const toolsDir = join(root, 'guest-agent/tools')
   if (existsSync(toolsDir)) {
