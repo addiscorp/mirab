@@ -169,24 +169,136 @@ manifestCmd
     console.log(JSON.stringify({ approved }, null, 2))
   })
 
+const collectOption = (value: string, previous: string[]) => [
+  ...previous,
+  value,
+]
+
+function parsePortOption(raw: string, label: string): number {
+  if (!/^[0-9]+$/.test(raw))
+    throw new Error(
+      `${label} must be a port number (0-65535), got ${JSON.stringify(raw)}`,
+    )
+  const port = Number(raw)
+  if (!Number.isInteger(port) || port < 0 || port > 65535)
+    throw new Error(
+      `${label} must be a port number (0-65535), got ${JSON.stringify(raw)}`,
+    )
+  return port
+}
+
 program
   .command('dev [project]')
   .description(
     "chat with the project's agent, running in its own VM on this machine",
   )
-  .action(async (project: string | undefined) => {
-    const configDir =
-      program.opts().configDir ?? join(homedir(), '.config', 'mirab')
-    const { devInTerminal } = await import('./dev')
-    const { loadStationConfig } = await import('./station/config')
-    process.exitCode = await devInTerminal({
-      project: project ?? '.',
-      configDir,
-      station: await loadStationConfig(configDir),
-      auditLog: join(configDir, 'egress.log'),
-      log: (line) => console.error(line),
-    })
-  })
+  .option(
+    '--no-gateway',
+    'do not start the built-in workerd gateway front door',
+  )
+  .option('--port <port>', 'host front-door port (default 8787)')
+  .option(
+    '--storage <dir>',
+    'persistent host directory mounted at /state for SQLite Durable Objects',
+  )
+  .option('--mcp', 'enable the /mcp endpoint on the default Agent Gateway DO')
+  .action(
+    async (
+      project: string | undefined,
+      opts: {
+        gateway?: boolean
+        port?: string
+        storage?: string
+        mcp?: boolean
+      },
+    ) => {
+      const configDir =
+        program.opts().configDir ?? join(homedir(), '.config', 'mirab')
+      const { devInTerminal } = await import('./dev')
+      const { loadStationConfig } = await import('./station/config')
+      process.exitCode = await devInTerminal({
+        project: project ?? '.',
+        configDir,
+        station: await loadStationConfig(configDir),
+        auditLog: join(configDir, 'egress.log'),
+        gateway: opts.gateway,
+        gatewayPort:
+          opts.port !== undefined
+            ? parsePortOption(opts.port, 'mirab dev --port')
+            : undefined,
+        gatewayStorage: opts.storage,
+        mcp: opts.mcp,
+        log: (line) => console.error(line),
+      })
+    },
+  )
+
+program
+  .command('gateway [script]')
+  .description(
+    'run a Cloudflare workerd Worker + SQLite Durable Objects in a microVM behind a local front door',
+  )
+  .option(
+    '--storage <dir>',
+    'host directory mounted live at /state for SQLite Durable Objects (default: <project>/.mirab/state)',
+  )
+  .option('--port <port>', 'host front-door port', '8787')
+  .option('--host <addr>', 'host front-door bind address', '127.0.0.1')
+  .option(
+    '--class <spec>',
+    'Durable Object binding (ClassName or BINDING=ClassName; repeatable, auto-discovered if omitted)',
+    collectOption,
+    [] as string[],
+  )
+  .option(
+    '--allow <host>',
+    'allowed outbound HTTPS domain through the station (repeatable)',
+    collectOption,
+    [] as string[],
+  )
+  .option(
+    '--mcp',
+    'enable the built-in /mcp endpoint on the default Agent Gateway DO',
+  )
+  .option('--project <dir>', 'project folder synced into /workspace', '.')
+  .action(
+    async (
+      script: string | undefined,
+      opts: {
+        storage?: string
+        port: string
+        host: string
+        class: string[]
+        allow: string[]
+        mcp?: boolean
+        project: string
+      },
+    ) => {
+      const configDir =
+        program.opts().configDir ?? join(homedir(), '.config', 'mirab')
+      const port = parsePortOption(opts.port, 'mirab gateway --port')
+      const { startGateway } = await import('./gateway')
+      const gw = await startGateway({
+        script,
+        project: opts.project,
+        storage: opts.storage,
+        host: opts.host,
+        port,
+        classes: opts.class,
+        allow: opts.allow.map((h) => hostArg(h)),
+        mcp: opts.mcp,
+        configDir,
+        log: (line) => console.error(line),
+      })
+      console.log(`mirab gateway: ${gw.url} (sqlite: ${gw.storageDir})`)
+      await new Promise<void>((done) => {
+        const stop = () => done()
+        for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const)
+          process.once(signal, stop)
+      })
+      await gw.close()
+    },
+  )
 
 const imageCmd = program
   .command('image')

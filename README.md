@@ -222,6 +222,44 @@ placeholder sent to any other host is refused. Bodies and URLs are never
 rewritten, and every other host stays a sealed tunnel. The model never sees a
 key, because the agent never has one.
 
+## Gateway (Durable Objects & MCP)
+
+`mirab gateway` runs Cloudflare's `workerd` inside a microVM behind a single
+local TCP reverse-proxy front door (`127.0.0.1:8787` by default), bridging
+HTTP/1.1, SSE and WebSockets over vsock with SQLite-backed Durable Objects
+persisted live on a host directory (`/state`) and all outbound `fetch()` calls
+forced through the station egress proxy (`globalOutbound = "egress"`):
+
+```sh
+mirab gateway --storage ./.mirab/state --mcp
+mirab gateway ./worker.js --storage ./state --allow api.github.com
+mirab gateway ./wrangler.jsonc --storage ./state --port 8788
+```
+
+With no script argument, `mirab gateway` runs the built-in `AgentGatewayDO`
+Worker (`GET /health`, WebSocket `/channel`, `GET /channel/history`, and
+`POST /mcp` when `--mcp` is enabled). Custom `.js`/`.ts` scripts or
+`wrangler.json`/`wrangler.jsonc` configs replace the default Worker while
+keeping the same `/state` SQLite storage and station egress proxy. Durable
+Object classes are auto-discovered from `export class ... extends DurableObject`
+or bound explicitly with `--class ClassName` / `--class BINDING=ClassName`.
+
+`mirab dev` starts this front door by default when the VM image includes the
+`workerd` layer (disable with `--no-gateway`, or pass `--port`, `--storage`,
+`--mcp`), and agents can configure it in `agent/agent.ts`:
+
+```ts
+export default defineAgent({
+  name: 'gg.addis.agent.ops',
+  model: 'anthropic/claude-sonnet-5-5',
+  worker: {
+    storage: '.mirab/state',
+    port: 8787,
+    mcp: true,
+  },
+})
+```
+
 ## From another program
 
 `mirab control` runs agents for a program, as JSON lines on a pipe

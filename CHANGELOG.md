@@ -239,6 +239,29 @@ opens the next section.
 
 ### Added
 
+- **`mirab gateway [script]`, workerd Agent Gateway DO, and `mirab dev` front
+  door** (`#135`):
+  - New `mirab gateway [script]` CLI command (`--storage`, `--port`, `--host`,
+    `--class`, `--allow`, `--mcp`, `--project`) boots a microVM running
+    `workerd` with persistent SQLite Durable Objects mounted live at `/state`,
+    `globalOutbound = "egress"` pinned to the station proxy, and a single host
+    TCP reverse-proxy front door over vsock (HTTP/1.1, SSE, WebSockets).
+  - Built-in `DEFAULT_GATEWAY_WORKER` (`AgentGatewayDO`) provides `GET /health`,
+    WebSocket `/channel` with SQLite `messages` persistence,
+    `GET /channel/history`, and optional JSON-RPC 2.0 `POST /mcp` (`--mcp`),
+    forwarding turns/MCP calls to `env.AGENT_LOOP` when bound or serving
+    standalone. Custom `.js`/`.ts` scripts and `wrangler.json`/`.jsonc` files
+    replace the default Worker while inheriting `/state` and station egress.
+  - `agentSchema` and `manifestSchema` (`src/agent/define.ts`,
+    `src/agent/manifest.ts`) add an optional `worker` section (`script`,
+    `storage`, `port`, `classes`, `mcp`). `mirab dev` starts the gateway front
+    door by default when the VM image includes the `workerd` layer and accepts
+    `--no-gateway`, `--port`, `--storage`, and `--mcp`.
+  - `mirab` library (`src/index.ts`, `src/gateway.ts`) exports `startGateway`,
+    `attachWorkerdGateway`, `startFrontDoor`, `renderWorkerdConfig`,
+    `DEFAULT_GATEWAY_WORKER`, `discoverDurableObjectClasses`, `parseClassSpec`,
+    `parseWranglerConfig`, and their TypeScript types (`WorkerConfig`,
+    `WorkerdConfigOptions`, `FrontDoor`, `RunningGateway`, etc.).
 - **Guest `workerd` layer, vsock `--ingress`, host `connectGuest`, and
   persistent `/state` share** (`#135`, `#136`):
   - `guest-agent/components.json` and `guest-agent/layers.Dockerfile` add an

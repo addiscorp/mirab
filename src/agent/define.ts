@@ -183,6 +183,22 @@ const gatewayRule = z.strictObject({
   effect: z.enum(['apply', 'request', 'forbidden']),
 })
 
+/** Optional workerd gateway front door for the agent (SQLite Durable Objects,
+ *  WebSocket channels, optional MCP endpoint). */
+export const workerSchema = z.strictObject({
+  /** Worker entry script (or wrangler.json/jsonc), relative to the project. */
+  script: z.string().min(1).optional(),
+  /** Persistent host storage directory for SQLite Durable Objects, relative to the project. */
+  storage: z.string().min(1).optional(),
+  /** Host front-door port (0 for an ephemeral port). */
+  port: z.number().int().min(0).max(65535).optional(),
+  /** Durable Object bindings (`ClassName` or `BINDING=ClassName`). */
+  classes: z.array(z.string().min(1)).optional(),
+  /** Expose the built-in JSON-RPC 2.0 `/mcp` endpoint on the default gateway Worker. */
+  mcp: z.boolean().optional(),
+})
+export type WorkerConfig = z.infer<typeof workerSchema>
+
 /** What agent/agent.ts declares. TypeScript tools are files in agent/tools/;
  *  `tools` here holds command tools. */
 export const agentSchema = z.strictObject({
@@ -214,6 +230,8 @@ export const agentSchema = z.strictObject({
         .optional(),
     })
     .optional(),
+  /** Optional workerd gateway front door (Durable Objects, WebSockets, MCP). */
+  worker: workerSchema.optional(),
 })
 export type Agent = z.infer<typeof agentSchema>
 

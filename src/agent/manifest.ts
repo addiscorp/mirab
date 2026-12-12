@@ -35,6 +35,7 @@ export const manifestSchema = z.strictObject({
   domains: z.array(agentSchema.shape.domains.unwrap().element),
   channels: z.array(agentSchema.shape.channels.unwrap().element),
   gateway: agentSchema.shape.gateway.unwrap().default({}),
+  worker: agentSchema.shape.worker,
 })
 export type Manifest = z.infer<typeof manifestSchema>
 
@@ -134,6 +135,7 @@ export async function loadManifest(project: string): Promise<LoadedManifest> {
       domains: agent.domains ?? [],
       channels: agent.channels ?? [],
       gateway: agent.gateway ?? {},
+      ...(agent.worker !== undefined ? { worker: agent.worker } : {}),
     },
     definition,
   )

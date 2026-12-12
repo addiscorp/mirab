@@ -34,6 +34,16 @@ export declare function domainProblem(domain: string): string | null;
  *  controls, C1 controls, line separators and bidirectional overrides. A
  *  person approves rules by reading them, so none may appear in one. */
 export declare const UNSHOWABLE: RegExp;
+/** Optional workerd gateway front door for the agent (SQLite Durable Objects,
+ *  WebSocket channels, optional MCP endpoint). */
+export declare const workerSchema: z.ZodObject<{
+    script: z.ZodOptional<z.ZodString>;
+    storage: z.ZodOptional<z.ZodString>;
+    port: z.ZodOptional<z.ZodNumber>;
+    classes: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    mcp: z.ZodOptional<z.ZodBoolean>;
+}, z.core.$strict>;
+export type WorkerConfig = z.infer<typeof workerSchema>;
 /** What agent/agent.ts declares. TypeScript tools are files in agent/tools/;
  *  `tools` here holds command tools. */
 export declare const agentSchema: z.ZodObject<{
@@ -64,6 +74,13 @@ export declare const agentSchema: z.ZodObject<{
             agent: z.ZodString;
             approved: z.ZodOptional<z.ZodString>;
         }, z.core.$strict>>>;
+    }, z.core.$strict>>;
+    worker: z.ZodOptional<z.ZodObject<{
+        script: z.ZodOptional<z.ZodString>;
+        storage: z.ZodOptional<z.ZodString>;
+        port: z.ZodOptional<z.ZodNumber>;
+        classes: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        mcp: z.ZodOptional<z.ZodBoolean>;
     }, z.core.$strict>>;
 }, z.core.$strict>;
 export type Agent = z.infer<typeof agentSchema>;
