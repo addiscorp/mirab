@@ -239,6 +239,22 @@ opens the next section.
 
 ### Added
 
+- **Guest `workerd` layer, vsock `--ingress`, host `connectGuest`, and
+  persistent `/state` share** (`#135`, `#136`):
+  - `guest-agent/components.json` and `guest-agent/layers.Dockerfile` add an
+    opt-in `workerd` (`v1.20261210.1`) layer under `/opt/tools/workerd` (no
+    other layer required).
+  - `mirab-guest-agent --ingress <vsock-port>:<tcp-port>` (default `9102:8787`)
+    forwards incoming host vsock connections to a guest loopback TCP service
+    (symmetric mirror of `--forward`).
+  - `Isolation.connectGuest(port)` (`src/isolation/session.ts`,
+    `vsockMembers` in `src/isolation/firecracker.ts`) dials guest vsock ports
+    over the existing `vz` and Firecracker UDS; `INGRESS_GUEST_PORT` (`8787`)
+    and `INGRESS_VSOCK_PORT` (`9102`) are exported from `src/isolation/vz.ts`.
+  - `vz/mirab-vz.swift` accepts repeatable `--share TAG=DIR` flags,
+    `guest-agent/init-mirab.sh` mounts optional virtio-fs tag `state` at
+    `/state`, and `VmStartOptions.stateDir` passes an uncloned read-write host
+    directory to `startVz` for persistent SQLite Durable Object storage.
 - **`mirab control`: `prepare` and `image_info` take `programs`** (tool
   names, e.g. `["codex"]`): only those tools' layers, each with the layers
   it requires (`codex` brings `bun`), and the base. For "this provider was
