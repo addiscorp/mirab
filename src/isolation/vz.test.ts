@@ -2,10 +2,13 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  INGRESS_GUEST_PORT,
+  INGRESS_VSOCK_PORT,
   kernelCommandLine,
   planVzNetwork,
   vzAvailable,
   vzNetworkState,
+  vzRunArgs,
 } from './vz'
 
 const filtered = { filtered: true },
@@ -64,4 +67,53 @@ test('vz is never available off macOS', () => {
   expect(
     vzAvailable({ helper: 'true', kernel: '/', rootfs: '/' }, 'linux'),
   ).toBe(false)
+})
+
+describe('vzRunArgs: persistent stateDir share', () => {
+  const base = {
+    cfg: { kernel: '/k', vcpus: 2, memoryMiB: 1024 },
+    root: '/r',
+    uds: '/u',
+    vmDir: '/d',
+    net: 'none' as const,
+    listen: [],
+  }
+
+  test('omits state share when stateDir is not set', () => {
+    const bare = vzRunArgs({ ...base, share: null })
+    expect(bare).not.toContain('--share')
+    const workOnly = vzRunArgs({ ...base, share: '/d/work' })
+    expect(workOnly.filter((a) => a === '--share')).toHaveLength(1)
+    expect(workOnly).toContain('workspace=/d/work')
+    expect(workOnly.some((a) => a.startsWith('state='))).toBe(false)
+  })
+
+  test('passes --share state=<stateDir> directly (uncloned), with or without workspace', () => {
+    const stateOnly = vzRunArgs({
+      ...base,
+      share: null,
+      stateDir: '/var/lib/mirab/gw-state',
+    })
+    expect(stateOnly.filter((a) => a === '--share')).toHaveLength(1)
+    expect(stateOnly).toContain('state=/var/lib/mirab/gw-state')
+    expect(stateOnly.some((a) => a.startsWith('workspace='))).toBe(false)
+
+    const both = vzRunArgs({
+      ...base,
+      share: '/d/work',
+      stateDir: '/var/lib/mirab/gw-state',
+    })
+    const shares = both.flatMap((a, i) =>
+      a === '--share' ? [both[i + 1]] : [],
+    )
+    expect(shares).toEqual([
+      'workspace=/d/work',
+      'state=/var/lib/mirab/gw-state',
+    ])
+  })
+
+  test('exports ingress guest and vsock ports', () => {
+    expect(INGRESS_GUEST_PORT).toBe(8787)
+    expect(INGRESS_VSOCK_PORT).toBe(9102)
+  })
 })

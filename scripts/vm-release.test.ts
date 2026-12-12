@@ -106,6 +106,7 @@ describe('input keys: what each file of the guest is built from', () => {
     expect(changed(a, b)).toEqual([])
     expect(Object.keys(inputKeys('x64', a).layers)).toEqual([
       'bun',
+      'workerd',
       'claude',
       'codex',
     ])
@@ -135,7 +136,7 @@ describe('input keys: what each file of the guest is built from', () => {
     expect(await one('guest-agent/kernel-x86_64.config')).toEqual(['kernel'])
     // The other architecture's kernel config is not this one's input.
     expect(await one('guest-agent/kernel-arm64-vz.config')).toEqual([])
-    // A new Bun: every layer installs with it, the base holds none of it.
+    // A new Bun: every layer that installs with it changes; workerd and the base do not.
     expect(
       await one('guest-agent/components.json', (s) => {
         const inv = JSON.parse(s)
@@ -144,6 +145,17 @@ describe('input keys: what each file of the guest is built from', () => {
         return JSON.stringify(inv, null, 2) + '\n'
       }),
     ).toEqual(['bun', 'claude', 'codex'])
+    // A new workerd: only the workerd layer changes.
+    expect(
+      await one('guest-agent/components.json', (s) => {
+        const inv = JSON.parse(s)
+        const workerd = inv.components.find(
+          (c: { id: string }) => c.id === 'workerd',
+        )
+        workerd.sha256.x64 = '0'.repeat(64)
+        return JSON.stringify(inv, null, 2) + '\n'
+      }),
+    ).toEqual(['workerd'])
     // A new Ubuntu package list, or Node: the base alone.
     expect(
       await one('guest-agent/components.json', (s) => {
@@ -157,13 +169,13 @@ describe('input keys: what each file of the guest is built from', () => {
       await one('scripts/build-vm-guest.sh', (s) =>
         s.replace('-comp zstd', '-comp xz'),
       ),
-    ).toEqual(['bun', 'claude', 'codex'])
+    ).toEqual(['bun', 'workerd', 'claude', 'codex'])
     // The pinned packing tools: the base and every layer are packed by them.
     expect(
       await one('scripts/build-vm-guest.sh', (s) =>
         s.replace('squashfs-tools=', 'squashfs-tools=9'),
       ),
-    ).toEqual(['rootfs', 'bun', 'claude', 'codex'])
+    ).toEqual(['rootfs', 'bun', 'workerd', 'claude', 'codex'])
     // Each architecture has keys of its own.
     const x = inputKeys('x64', a),
       arm = inputKeys('arm64', a)

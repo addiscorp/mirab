@@ -185,6 +185,7 @@ export function vsockMembers(
   | 'files'
   | 'onGuestMessage'
   | 'onGuestConnect'
+  | 'connectGuest'
 > {
   const toGuest = (p: string) =>
     work === null
@@ -216,6 +217,7 @@ export function vsockMembers(
       rmSync(`${uds}_${port}`, { force: true })
       listeners.push(await serve(`${uds}_${port}`))
     },
+    connectGuest: (port) => vsockChannel(uds, port),
   }
 }
 
@@ -259,6 +261,10 @@ export interface VmStartOptions {
    *  directory (its disk is `<macos>/disk.img`). Only for this VM: a host's
    *  `vm.macos` never turns its other VMs into macOS. */
   macos?: string
+  /** Persistent uncloned read-write host directory mounted at /state inside
+   *  the guest (e.g. SQLite Durable Object storage that survives VM restarts).
+   *  Supported on macOS (vz) via virtio-fs tag `state`. */
+  stateDir?: string
 }
 
 /** Sparse-grows a disk image file to `gib` GiB; refuses to shrink one. */
@@ -295,6 +301,10 @@ export async function startFirecracker(
   log: (line: string) => void = () => {},
   opts: VmStartOptions = {},
 ): Promise<Isolation & { timings: BootTimings; pid: number }> {
+  if (opts.stateDir)
+    throw new Error(
+      'stateDir (persistent /state share) is not yet supported on Firecracker',
+    )
   await mkdir(vmDir, { recursive: true, mode: 0o700 })
   // Unix socket paths are limited to ~108 bytes, so they live in a short dir.
   const sockDir = await mkdtemp(join(tmpdir(), 'gf-'))

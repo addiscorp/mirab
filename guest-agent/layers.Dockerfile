@@ -30,6 +30,21 @@ RUN : "${BUN_VERSION:?BUN_VERSION build arg required}" \
  && ln -s ../../bin/bun /opt/tools/bun/.mirab/bin/bun \
  && printf 'bun\n' > /opt/tools/bun/.mirab/name \
  && /bin/sh /usr/local/lib/mirab/layers.sh link bun
+# workerd: Cloudflare Workers runtime (opt-in layer, requires no other layer).
+FROM ${ROOTFS_IMAGE} AS workerd
+ARG WORKERD_VERSION
+ARG WORKERD_SHA256_X64
+ARG WORKERD_SHA256_ARM64
+RUN : "${WORKERD_VERSION:?WORKERD_VERSION build arg required}" \
+ && arch=$(uname -m | sed 's/x86_64/64/;s/aarch64/arm64/') \
+ && case "$arch" in 64) sum=$WORKERD_SHA256_X64 ;; arm64) sum=$WORKERD_SHA256_ARM64 ;; *) echo "no pinned workerd for $arch" >&2; exit 1 ;; esac \
+ && : "${sum:?WORKERD_SHA256 build arg required for $arch}" \
+ && curl -fsSL -o /tmp/workerd.gz "https://github.com/cloudflare/workerd/releases/download/v${WORKERD_VERSION}/workerd-linux-${arch}.gz" \
+ && echo "$sum  /tmp/workerd.gz" | sha256sum -c - \
+ && mkdir -p /opt/tools/workerd/bin /opt/tools/workerd/.mirab/bin \
+ && gzip -dc /tmp/workerd.gz > /opt/tools/workerd/bin/workerd && chmod 755 /opt/tools/workerd/bin/workerd && rm /tmp/workerd.gz \
+ && ln -s ../../bin/workerd /opt/tools/workerd/.mirab/bin/workerd \
+ && printf 'workerd\n' > /opt/tools/workerd/.mirab/name
 # The agent CLIs, each installed the way its makers ship it: their own npm
 # package, with its launcher, its per-platform package (optionalDependencies:
 # only this machine's os/cpu/libc build is installed) and nothing copied out
@@ -80,6 +95,7 @@ RUN cd /opt/tools/claude \
  && printf 'claude\n' > .mirab/name
 # Every layer where a VM mounts it, linked by the script init runs.
 FROM bun AS assembled
+COPY --from=workerd /opt/tools/workerd /opt/tools/workerd
 COPY --from=codex /opt/tools/codex /opt/tools/codex
 COPY --from=claude /opt/tools/claude /opt/tools/claude
-RUN /bin/sh /usr/local/lib/mirab/layers.sh link claude codex
+RUN /bin/sh /usr/local/lib/mirab/layers.sh link workerd claude codex

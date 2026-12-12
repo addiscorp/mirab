@@ -37,7 +37,7 @@ export declare function vsockChannel(uds: string, port: number): Promise<Channel
  * arrive on the unix socket `<uds>_N` (Firecracker's convention, which the vz
  * helper follows too).
  */
-export declare function vsockMembers(open: Opener, uds: string, work: string | null, listeners: Server[]): Pick<Isolation, 'guestPath' | 'put' | 'exec' | 'pty' | 'files' | 'onGuestMessage' | 'onGuestConnect'>;
+export declare function vsockMembers(open: Opener, uds: string, work: string | null, listeners: Server[]): Pick<Isolation, 'guestPath' | 'put' | 'exec' | 'pty' | 'files' | 'onGuestMessage' | 'onGuestConnect' | 'connectGuest'>;
 /** Every tool layer the host attached is mounted in the guest: its init
  *  (guest-agent/layers.sh) lists the ones it mounted. A layer that isn't
  *  there (a damaged image, a kernel without squashfs, a rootfs that mounts
@@ -60,6 +60,10 @@ export interface VmStartOptions {
      *  directory (its disk is `<macos>/disk.img`). Only for this VM: a host's
      *  `vm.macos` never turns its other VMs into macOS. */
     macos?: string;
+    /** Persistent uncloned read-write host directory mounted at /state inside
+     *  the guest (e.g. SQLite Durable Object storage that survives VM restarts).
+     *  Supported on macOS (vz) via virtio-fs tag `state`. */
+    stateDir?: string;
 }
 /** Sparse-grows a disk image file to `gib` GiB; refuses to shrink one. */
 export declare function growDisk(path: string, gib: number): Promise<void>;

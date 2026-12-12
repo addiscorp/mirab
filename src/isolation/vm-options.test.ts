@@ -3,9 +3,11 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { growDisk, vsockMembers } from './firecracker'
-import { GUEST_TO_HOST_PORTS, vzRunArgs } from './vz'
+import { growDisk, startFirecracker, vsockMembers } from './firecracker'
+import { GUEST_TO_HOST_PORTS, INGRESS_VSOCK_PORT, vzRunArgs } from './vz'
 
 const cfg = { kernel: '/k', vcpus: 2, memoryMiB: 1024 }
 const args = (share: string | null, listen: number[]) =>
@@ -106,4 +108,72 @@ test('vz: each tool layer is one more disk after the root, read-only in the help
   expect(swift).toMatch(
     /for path in o\.disks \{[\s\S]{0,200}VZDiskImageStorageDeviceAttachment\(url: URL\(fileURLWithPath: path\), readOnly: true\)/,
   )
+  // Multiple --share flags attach one VZVirtioFileSystemDeviceConfiguration per share.
+  expect(swift).toContain('var shares: [(tag: String, dir: String)] = []')
+  expect(swift).toContain('o.shares.map')
+})
+
+test('connectGuest dials the vsock UDS with CONNECT <port>\\n and streams raw bytes', async () => {
+  const sockDir = await mkdtemp(join(tmpdir(), 'mirab-cg-'))
+  const uds = join(sockDir, 'v')
+  const dialed: string[] = []
+  const server = createServer((conn) => {
+    let head = ''
+    conn.on('data', (chunk) => {
+      if (head !== '\n') {
+        head += chunk.toString()
+        const nl = head.indexOf('\n')
+        if (nl < 0) return
+        const line = head.slice(0, nl)
+        dialed.push(line)
+        const port = line.slice('CONNECT '.length)
+        const rest = head.slice(nl + 1)
+        head = '\n'
+        if (port === '9999') {
+          conn.end('ERR refused\n')
+          return
+        }
+        conn.write(`OK ${port}\n`)
+        if (rest) conn.write(`echo:${rest}`)
+      } else {
+        conn.write(`echo:${chunk.toString()}`)
+      }
+    })
+  })
+  await new Promise<void>((r) => server.listen(uds, r))
+  try {
+    const members = vsockMembers(async () => ({}) as never, uds, null, [])
+    const ch = await members.connectGuest!(INGRESS_VSOCK_PORT)
+    const reply = await new Promise<string>((resolveReply) => {
+      ch.onData((c) => resolveReply(c.toString()))
+      ch.write(Buffer.from('GET / HTTP/1.1\r\n\r\n'))
+    })
+    ch.close()
+    expect(dialed).toEqual([`CONNECT ${INGRESS_VSOCK_PORT}`])
+    expect(reply).toBe('echo:GET / HTTP/1.1\r\n\r\n')
+    await expect(members.connectGuest!(9999)).rejects.toThrow(/vsock refused/)
+  } finally {
+    server.close()
+    await rm(sockDir, { recursive: true, force: true })
+  }
+})
+
+test('startFirecracker rejects stateDir clearly until supported', async () => {
+  await expect(
+    startFirecracker(
+      {
+        firecracker: 'firecracker',
+        kernel: '/k',
+        rootfs: '/r',
+        memoryMiB: 256,
+        vcpus: 1,
+        port: 9002,
+        egress: 'block',
+      },
+      null,
+      '/nonexistent/vm-dir',
+      () => {},
+      { stateDir: '/var/lib/mirab/state' },
+    ),
+  ).rejects.toThrow(/stateDir.*not yet supported on Firecracker/)
 })

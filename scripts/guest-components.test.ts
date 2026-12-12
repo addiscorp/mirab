@@ -78,10 +78,14 @@ describe('guest-agent/components.json inventory', () => {
       'BUN_VERSION',
       'BUN_SHA256_X64',
       'BUN_SHA256_ARM64',
+      'WORKERD_VERSION',
+      'WORKERD_SHA256_X64',
+      'WORKERD_SHA256_ARM64',
     ])
     const ubuntu = getComponent(inv, 'ubuntu')
     const bun = getComponent(inv, 'bun')
     const node = getComponent(inv, 'node')
+    const workerd = getComponent(inv, 'workerd')
 
     expect(args.BASE_IMAGE).toMatch(/^ubuntu:24\.04@sha256:[0-9a-f]{64}$/)
     expect(args.BASE_IMAGE).toBe(
@@ -92,6 +96,10 @@ describe('guest-agent/components.json inventory', () => {
     expect(args.BUN_VERSION).toMatch(PLAIN_SEMVER_RE)
     expect(args.BUN_SHA256_X64).toMatch(HEX64)
     expect(args.BUN_SHA256_ARM64).toMatch(HEX64)
+    expect(args.WORKERD_VERSION).toBe(workerd.version)
+    expect(args.WORKERD_VERSION).toMatch(PLAIN_SEMVER_RE)
+    expect(args.WORKERD_SHA256_X64).toMatch(HEX64)
+    expect(args.WORKERD_SHA256_ARM64).toMatch(HEX64)
     expect(args.NODE_VERSION).toBe(node.version)
     expect(args.NODE_VERSION).toMatch(PLAIN_SEMVER_RE)
     // The agent CLIs come from their lockfiles, never from build args.
@@ -558,6 +566,11 @@ describe('guest-agent/components.json inventory', () => {
     expect(layerSpecs(inv)).toEqual([
       { name: 'bun', version: getComponent(inv, 'bun').version, requires: [] },
       {
+        name: 'workerd',
+        version: getComponent(inv, 'workerd').version,
+        requires: [],
+      },
+      {
         name: 'claude',
         version: getComponent(inv, 'claude').version,
         requires: [],
@@ -581,6 +594,9 @@ describe('guest-agent/components.json inventory', () => {
       expect(broken((i) => void delete getComponent(i, 'bun').layer)).toThrow(
         /component bun must be a layer/,
       )
+      expect(
+        broken((i) => void delete getComponent(i, 'workerd').layer),
+      ).toThrow(/component workerd must be a layer/)
       expect(
         broken((i) => void delete getComponent(i, 'claude').layer),
       ).toThrow(/component claude must be a layer/)

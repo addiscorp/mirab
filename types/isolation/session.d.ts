@@ -47,6 +47,9 @@ export interface Isolation {
     /** Serve the VM's guest-to-host `port` (e.g. the station's egress): `serve`
      *  listens on the socket path given, which belongs to this VM alone. */
     onGuestConnect?(port: number, serve: (socketPath: string) => Promise<import('node:net').Server>): Promise<void>;
+    /** Open a raw host-to-guest byte stream to guest vsock `port` (e.g. an
+     *  ingress forwarder started with `mirab-guest-agent --ingress`). */
+    connectGuest?(port: number): Promise<Channel>;
     /** Stop the backend; preserve its workspace for recovery after incomplete sync. */
     close(options?: {
         preserveWorkspace?: boolean;

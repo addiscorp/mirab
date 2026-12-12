@@ -96,15 +96,17 @@ describe.skipIf(!testConfig)('tool layers in a VM, live', () => {
       const links = await sh(
         iso,
         [
-          'readlink /usr/local/bin/bun /usr/local/bin/claude /usr/local/bin/codex',
+          'readlink /usr/local/bin/bun /usr/local/bin/workerd /usr/local/bin/claude /usr/local/bin/codex',
           'readlink /etc/claude /etc/codex /etc/claude-code',
           'bun --version',
+          'workerd --version',
           'cat /etc/codex/config.toml /etc/claude-code/managed-settings.json',
           'cat /run/mirab/mounted | sort | tr "\\n" " "',
         ].join('; '),
       )
-      expect(links.out.split('\n').slice(0, 6)).toEqual([
+      expect(links.out.split('\n').slice(0, 7)).toEqual([
         '/opt/tools/bun/.mirab/bin/bun',
+        '/opt/tools/workerd/.mirab/bin/workerd',
         '/opt/tools/claude/.mirab/bin/claude',
         '/opt/tools/codex/.mirab/bin/codex',
         '/opt/tools/claude/.mirab/etc',
@@ -189,7 +191,7 @@ describe.skipIf(!testConfig)('tool layers in a VM, live', () => {
     try {
       const r = await sh(
         iso,
-        'ls -A /opt/tools | wc -l; for c in bun claude codex; do command -v $c >/dev/null && echo "has $c"; done; grep -c " /workspace " /proc/mounts',
+        'ls -A /opt/tools | wc -l; for c in bun workerd claude codex; do command -v $c >/dev/null && echo "has $c"; done; grep -c " /workspace " /proc/mounts',
       )
       expect(r.out).toBe('0\n1')
     } finally {
