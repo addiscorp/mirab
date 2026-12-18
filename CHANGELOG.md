@@ -236,6 +236,7 @@ opens the next section.
   its platform packages is refused. The per-asset digest checks for these tools
   (Claude Code's release manifest, Codex's GitHub assets) are gone; both stay
   in the hourly lane.
+- **Guest image (`guest-agent/components.json`)**: updated Ubuntu (`24.04 (sha256:261d8cb462e9)` -> `24.04 (sha256:b70dd3c4c010)`), Linux kernel (`6.12.120` -> `6.12.122`), Node.js (`24.23.0` -> `24.24.0`), workerd (`1.20261210.1` -> `1.20261217.1`), Codex (`0.173.0` -> `0.179.0`).
 
 ### Added
 
