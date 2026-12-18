@@ -79,12 +79,15 @@
       "id": "bun",
       "name": "Bun",
       "kind": "runtime",
-      "version": "1.4.5",
+      "version": "1.5.0",
       "sha256": {
-        "x64": "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb",
-        "arm64": "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84",
-        "darwin-x64": "a4972e778cce4b6a194d7d289f326aa61576d71d80b7a53e9da2f3739566e5fd",
-        "darwin-arm64": "b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10"
+        "x64": "a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e",
+        "arm64": "24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159",
+        "darwin-x64": "02fc11bf84ae4fc0ff8b63e744f4e25599a277109e144f65b0e2f491bc9e29d5",
+        "darwin-arm64": "f194c2c97c18cf3b1e55b5be86bcc6f31d8fb614e196da266986df44027e6e67"
+      },
+      "layer": {
+        "requires": []
       },
       "license": "MIT",
       "releaseUrl": "https://github.com/oven-sh/bun/releases",
@@ -101,9 +104,6 @@
           "darwin-arm64": "bun-darwin-aarch64.zip"
         },
         "checksumAsset": "SHASUMS256.txt"
-      },
-      "layer": {
-        "requires": []
       }
     },
     {
@@ -139,6 +139,9 @@
         "x64": "8b8b12e0c0d65815b62b357c08be4accbea0da92247329dc8246e16e0fff0c3d",
         "arm64": "d3b6254c0f6e69df8cf2ff79845d8cd12e0ec8dbba689a4e95cda45172e3ed20"
       },
+      "layer": {
+        "requires": []
+      },
       "license": "Apache-2.0",
       "releaseUrl": "https://github.com/cloudflare/workerd/releases",
       "repositoryUrl": "https://github.com/cloudflare/workerd",
@@ -151,25 +154,13 @@
           "x64": "workerd-linux-64.gz",
           "arm64": "workerd-linux-arm64.gz"
         }
-      },
-      "layer": {
-        "requires": []
       }
     },
     {
       "id": "claude",
       "name": "Claude Code",
       "kind": "program",
-      "version": "2.1.331",
-      "license": "LicenseRef-Anthropic-Commercial",
-      "releaseUrl": "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md",
-      "repositoryUrl": null,
-      "lane": "hourly",
-      "upstream": {
-        "type": "npm",
-        "package": "@anthropic-ai/claude-code",
-        "distTag": "stable"
-      },
+      "version": "2.1.352",
       "install": {
         "manager": "bun",
         "dir": "guest-agent/tools/claude",
@@ -181,31 +172,31 @@
           {
             "name": "@anthropic-ai/claude-code",
             "package": "@anthropic-ai/claude-code",
-            "version": "2.1.331",
-            "integrity": "sha512-E6IE7pon8YAtlzIBB0yhhQgopGvsYuSjnCaoP9ATw64T/f3I4ZfwVcj5jWV9yD7XkrSQZCwO7PgS+qMcP817gA==",
+            "version": "2.1.352",
+            "integrity": "sha512-SJ3an3uMjSlPEeon8Gwn1y0fv8/tyV8KJue8NJyrY8OvsSZEodkoBW4C7I2M6d/PJhxRI20U8Kv5O1Bf0XA9xQ==",
             "hasInstallScript": true
           },
           {
             "name": "@anthropic-ai/claude-code-darwin-arm64",
             "package": "@anthropic-ai/claude-code-darwin-arm64",
-            "version": "2.1.331",
-            "integrity": "sha512-SVQmG05M7G/Lrbr3qUXDQXaV6+jEHudR9rSdsGjM0/zBjbZJh/mC812DwT3rHCA8rGlPC+HLfTwbvqmNQWNJZw==",
+            "version": "2.1.352",
+            "integrity": "sha512-nFQT/8DKTi9isnACGbYzaaeokR9BlgUmVHGpw+f7XINBPtgTz4SBthcPH2wiHWDoTVOSIoC+NsBmTarVZvi2bA==",
             "os": "darwin",
             "cpu": "arm64"
           },
           {
             "name": "@anthropic-ai/claude-code-darwin-x64",
             "package": "@anthropic-ai/claude-code-darwin-x64",
-            "version": "2.1.331",
-            "integrity": "sha512-9UUbpdtrFXfQWXACwblqvPfKz5ZdtOtbiiwbRY3h1pzrqGcimLbUJUZty/SsHOXaTqSJQzFTuO6iSqZITyFKXQ==",
+            "version": "2.1.352",
+            "integrity": "sha512-ZN5ys1kvL3ysgHumEdwsZTvChLmmwQb2ENRE9o0I0hFPp/lom4IJ/AAfG/yVjIR3MHjTW2p4ScWSVKZ/vT/Ukw==",
             "os": "darwin",
             "cpu": "x64"
           },
           {
             "name": "@anthropic-ai/claude-code-linux-arm64",
             "package": "@anthropic-ai/claude-code-linux-arm64",
-            "version": "2.1.331",
-            "integrity": "sha512-zy+OOB7i1J7rCjNoPB2ZBD7EAtT0Eus1wH+toklZGL2XpwHyw+POGUGOpEBBE6xe5EkAYWXzFSTQ3uD8UtWlRg==",
+            "version": "2.1.352",
+            "integrity": "sha512-O81z5EDWzCrJ6dHF53qDSODrD3Y2wnX2LkNanvryS9e3kkXXYQHiX4kdUQEgDz5ajDT/+sL1XZSpiw7nBIt7EQ==",
             "os": "linux",
             "cpu": "arm64",
             "libc": "glibc"
@@ -213,8 +204,8 @@
           {
             "name": "@anthropic-ai/claude-code-linux-arm64-musl",
             "package": "@anthropic-ai/claude-code-linux-arm64-musl",
-            "version": "2.1.331",
-            "integrity": "sha512-Af2TZDXhIqwDT1KpPmXXJvyH7BHk1WaBrKp8H7lbzfMMtUWflEuQCKTrsHrqHK4AVipcMiySNkqfSaIsDGsQMQ==",
+            "version": "2.1.352",
+            "integrity": "sha512-/JaUxi0WRPOk8XikqPzm+pQmWOCDxFvFlilh96K5SUuRvQVg799iWGr0ecqtgqE5zVsCBDEDYuyIhjdEYYYGeg==",
             "os": "linux",
             "cpu": "arm64",
             "libc": "musl"
@@ -222,8 +213,8 @@
           {
             "name": "@anthropic-ai/claude-code-linux-x64",
             "package": "@anthropic-ai/claude-code-linux-x64",
-            "version": "2.1.331",
-            "integrity": "sha512-IpvZ9c/NopO/sr8ThWLVAUDXVAFT3auLWrhbR6wq1dgkuJfZYdTtoXf6GajE5KL9R58iTt/86OPXrJAsM4+l8g==",
+            "version": "2.1.352",
+            "integrity": "sha512-vQxyky4iTGbBPk9U8I4LGM7TR7M2pqfxhuMtGp5naZCjBB6nPeCOs61EgMmPrcGwq89/Q9EjNnOV9U1rCVWzBQ==",
             "os": "linux",
             "cpu": "x64",
             "libc": "glibc"
@@ -231,8 +222,8 @@
           {
             "name": "@anthropic-ai/claude-code-linux-x64-musl",
             "package": "@anthropic-ai/claude-code-linux-x64-musl",
-            "version": "2.1.331",
-            "integrity": "sha512-LZLU4vTmzNeExLi6+om9FminQf/PeAOe6l3YLp2cUoTA+I5/tAUMeoV9xSkDzlerocGry4LifMpT7QPrc+UOHA==",
+            "version": "2.1.352",
+            "integrity": "sha512-pfs5bK2C8NZd6+/ellOv2kgVi2opx/E+TzRounlrNrpIU8FETJk2ILpU/NAKN5m2hwI7Hd6hHIr7iOh7KWHvUw==",
             "os": "linux",
             "cpu": "x64",
             "libc": "musl"
@@ -240,16 +231,16 @@
           {
             "name": "@anthropic-ai/claude-code-win32-arm64",
             "package": "@anthropic-ai/claude-code-win32-arm64",
-            "version": "2.1.331",
-            "integrity": "sha512-rhk1ZSjovZftD9dQr02X/FiMNh/xHzMSYZMQ1d4xfwCC0Isa4OlUaLjaU83AAFvmaALpg7usjEYYho3PFy0zLg==",
+            "version": "2.1.352",
+            "integrity": "sha512-KNrDYtmA+o/19q5R85ALv3QqvlCoL57p+ZFUIk2rQdP7gLVimNzL1gfKqzu9eCNcNcYV/0Dutmci3Ij2TAdWTg==",
             "os": "win32",
             "cpu": "arm64"
           },
           {
             "name": "@anthropic-ai/claude-code-win32-x64",
             "package": "@anthropic-ai/claude-code-win32-x64",
-            "version": "2.1.331",
-            "integrity": "sha512-bCT94qVLXKzQTofnw8UuAYU95C7rt6oS38Nr1cZfNc/eX+iZhG1oEvAwgmc9nsPf2QhP2Z93uT6bu3cY5Cw7Bw==",
+            "version": "2.1.352",
+            "integrity": "sha512-24We+st8vJQCn+EaOp6Op7gbS50yFU+ulHUaBdTDup0T2aTEdyz9UzGLyIalFUhG+x0Pmk1F72jW1x20vaoZYA==",
             "os": "win32",
             "cpu": "x64"
           }
@@ -257,6 +248,15 @@
       },
       "layer": {
         "requires": []
+      },
+      "license": "LicenseRef-Anthropic-Commercial",
+      "releaseUrl": "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md",
+      "repositoryUrl": null,
+      "lane": "hourly",
+      "upstream": {
+        "type": "npm",
+        "package": "@anthropic-ai/claude-code",
+        "distTag": "stable"
       }
     },
     {
@@ -264,14 +264,6 @@
       "name": "Codex",
       "kind": "program",
       "version": "0.173.0",
-      "license": "Apache-2.0",
-      "releaseUrl": "https://github.com/openai/codex/releases",
-      "repositoryUrl": "https://github.com/openai/codex",
-      "lane": "hourly",
-      "upstream": {
-        "type": "npm",
-        "package": "@openai/codex"
-      },
       "install": {
         "manager": "bun",
         "dir": "guest-agent/tools/codex",
@@ -340,6 +332,14 @@
         "requires": [
           "bun"
         ]
+      },
+      "license": "Apache-2.0",
+      "releaseUrl": "https://github.com/openai/codex/releases",
+      "repositoryUrl": "https://github.com/openai/codex",
+      "lane": "hourly",
+      "upstream": {
+        "type": "npm",
+        "package": "@openai/codex"
       }
     }
   ]
