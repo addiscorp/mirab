@@ -236,6 +236,7 @@ opens the next section.
   its platform packages is refused. The per-asset digest checks for these tools
   (Claude Code's release manifest, Codex's GitHub assets) are gone; both stay
   in the hourly lane.
+- **Guest image (`guest-agent/components.json`)**: updated Bun (`1.4.5` -> `1.5.0`), Claude Code (`2.1.331` -> `2.1.352`).
 
 ### Added
 
