@@ -191,11 +191,11 @@ jobs:
               --endpoint-url="${R2_ENDPOINT}" --content-type "application/json; charset=utf-8" \
               --cache-control "public, max-age=31536000, immutable"
           fi
-      - name: Read it back from mirab-releases.addis.gg
+      - name: Read it back from mirab-releases.addisresearch.com
         run: |
           set -euo pipefail
           V="${{ steps.validate.outputs.v }}"
-          base="https://mirab-releases.addis.gg/${V}"
+          base="https://mirab-releases.addisresearch.com/${V}"
           curl -fsSL "$base/release.json" -o served.json
           cmp served.json "stable/${V}/release.json"
           if [ -f "stable/${V}/components.json" ]; then
@@ -255,7 +255,7 @@ jobs:
           V="${{ steps.validate.outputs.v }}"
           {
             echo "### mirab ${V} is stable"
-            echo "- https://mirab-releases.addis.gg/${V}/release.json (from ${{ steps.validate.outputs.canary }})"
+            echo "- https://mirab-releases.addisresearch.com/${V}/release.json (from ${{ steps.validate.outputs.canary }})"
             echo "- latest.json points here"
             echo "- npm: mirab@${V} on dist-tag latest (publish.yml, dispatched)"
           } >> "$GITHUB_STEP_SUMMARY"

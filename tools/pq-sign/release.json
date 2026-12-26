@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "darwin-arm64": {
-    "url": "https://mirab-releases.addis.gg/pq-sign/v0.1.0/pq-sign-darwin-arm64",
+    "url": "https://mirab-releases.addisresearch.com/pq-sign/v0.1.0/pq-sign-darwin-arm64",
     "sha256": "b145f9a202d520d185ad2580364fc7242f851d38da6822e65f37dab840ba9657",
     "builds": {
       "signer": "Sami, tools/pq-sign/build-release.sh at db0ebba on [simien], installed root-owned at /usr/local/libexec/pq-sign before keygen (3 Dec)",

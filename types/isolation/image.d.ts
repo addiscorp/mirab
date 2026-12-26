@@ -1,8 +1,8 @@
 import { type GuestFileEntry, type GuestPublicKeys, type GuestManifest } from './guest-image';
 /** Where mirab's releases live. */
-export declare const RELEASES = "https://mirab-releases.addis.gg";
+export declare const RELEASES = "https://mirab-releases.addisresearch.com";
 /** Where mirab-guest lives: the same bucket, its own prefix (APS 12). */
-export declare const GUEST_RELEASES = "https://mirab-releases.addis.gg/mirab-guest";
+export declare const GUEST_RELEASES = "https://mirab-releases.addisresearch.com/mirab-guest";
 export declare const MIRAB_VERSION: string;
 /** What a mirab's `lib/` says about how it was released. */
 export interface ReleaseStamp {

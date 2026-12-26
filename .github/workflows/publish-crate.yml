@@ -45,7 +45,7 @@ jobs:
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
             || { echo "::error::$VERSION is not X.Y.Z" >&2; exit 1; }
-          curl -fsS "https://mirab-releases.addis.gg/${VERSION}/release.json" -o release.json \
+          curl -fsS "https://mirab-releases.addisresearch.com/${VERSION}/release.json" -o release.json \
             || { echo "::error::mirab-releases has no release ${VERSION}" >&2; exit 1; }
           python3 - "$VERSION" <<'PY' >> "$GITHUB_OUTPUT"
           import json, sys

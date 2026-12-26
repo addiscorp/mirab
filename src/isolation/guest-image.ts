@@ -3,7 +3,7 @@
 // version and moves one `latest` pointer; there is no canary or stable for
 // the image. mirab itself keeps semver, canary then stable (APS 9).
 //
-// On mirab-releases.addis.gg (R2 mirab-releases), under mirab-guest/:
+// On mirab-releases.addisresearch.com (R2 mirab-releases), under mirab-guest/:
 //   latest.json                       {"name":"mirab-guest","version":"v…"}: unsigned,
 //                                     only a pointer; everything it names is checked
 //   <version>/manifest.json           GuestManifest: protocol, min_mirab, and for each

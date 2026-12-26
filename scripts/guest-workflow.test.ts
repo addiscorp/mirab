@@ -238,7 +238,8 @@ describe('guest.yml publishes mirab-guest', () => {
     // A layer (or kernel, base, helper) is built and uploaded again only
     // when what it is built from changed: vm-release.ts decides against the
     // published latest, whose signature it checks.
-    const previous = '--previous https://mirab-releases.addis.gg/mirab-guest'
+    const previous =
+      '--previous https://mirab-releases.addisresearch.com/mirab-guest'
     for (const job of ['images', 'vz']) {
       const build = wf.jobs[job]!.steps.filter((s) =>
         /vm-release\.ts (build|helper) /.test(s.run ?? ''),

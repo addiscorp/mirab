@@ -61,7 +61,7 @@ function world() {
 while [ $# -gt 0 ]; do case "$1" in
   -o) out="$2"; shift 2 ;; -w) fmt="$2"; shift 2 ;;
   -f*) fail=1; shift ;; -*) shift ;; *) url="$1"; shift ;; esac; done
-path="\${url#https://mirab-releases.addis.gg/}"; path="\${path%%\\?*}"
+path="\${url#https://mirab-releases.addisresearch.com/}"; path="\${path%%\\?*}"
 f="${bucket}/$path"
 if [ -f "$f" ]; then
   if [ -n "$out" ]; then cp "$f" "$out"; else cat "$f"; fi
@@ -393,7 +393,7 @@ describe("the sign job's pin check: the installed pq-sign is tools/pq-sign/relea
     expect(cargo).toContain(`version = "${pinned.version}"`)
     expect(pinned['darwin-arm64'].sha256).toMatch(/^[0-9a-f]{64}$/)
     expect(pinned['darwin-arm64'].url).toBe(
-      `https://mirab-releases.addis.gg/pq-sign/v${pinned.version}/pq-sign-darwin-arm64`,
+      `https://mirab-releases.addisresearch.com/pq-sign/v${pinned.version}/pq-sign-darwin-arm64`,
     )
   })
 

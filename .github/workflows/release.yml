@@ -8,7 +8,7 @@
 # src/isolation/guest-keys.ts; stamped as lib/release.json `guest_keys`) and
 # fetches the latest image itself, verifying both signatures.
 #
-# R2 layout (mirab-releases, served at https://mirab-releases.addis.gg); directories
+# R2 layout (mirab-releases, served at https://mirab-releases.addisresearch.com); directories
 # are the release's full version with no "v":
 #   <version>/mirab-<platform>.tar.gz   mirab for one platform (scripts/package.sh); the
 #                                       macOS ones carry libexec/mirab-vz
@@ -358,11 +358,11 @@ jobs:
         run: |
           aws s3 cp install.sh "s3://${R2_BUCKET_RELEASES}/install.sh" --endpoint-url="${R2_ENDPOINT}" \
             --content-type "text/x-shellscript; charset=utf-8" --cache-control "no-cache"
-      - name: Read it back from mirab-releases.addis.gg
+      - name: Read it back from mirab-releases.addisresearch.com
         run: |
           set -euo pipefail
           VERSION="${{ needs.resolve.outputs.version }}"
-          base="https://mirab-releases.addis.gg/${VERSION}"
+          base="https://mirab-releases.addisresearch.com/${VERSION}"
           curl -fsSL "$base/release.json" -o served.json
           cmp served.json "release/${VERSION}/release.json"
           for platform in linux-x64 darwin-x64 darwin-arm64; do
@@ -414,7 +414,7 @@ jobs:
           VERSION="${{ needs.resolve.outputs.version }}"
           {
             echo "### mirab ${VERSION} (canary)"
-            echo "- https://mirab-releases.addis.gg/${VERSION}/release.json"
+            echo "- https://mirab-releases.addisresearch.com/${VERSION}/release.json"
             echo "- canary.json now points here; latest.json was not touched (promote.yml)"
             echo "- npm: mirab@${VERSION} on dist-tag canary (publish.yml, dispatched)"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -18,7 +18,7 @@
 # the daily update check succeeds on main (09:00 UTC, 02:00 MST: fresh Ubuntu
 # packages even when no pin moved), and by hand. Only main publishes.
 #
-# R2 (mirab-releases, served at https://mirab-releases.addis.gg), under
+# R2 (mirab-releases, served at https://mirab-releases.addisresearch.com), under
 # mirab-guest/ (src/isolation/guest-image.ts):
 #   <version>/manifest.json           protocol, min_mirab, published_at, and per platform
 #                                     the kernel, base rootfs, vz helper (+ macOS guest
@@ -190,7 +190,7 @@ jobs:
       - name: Build what changed
         run: |
           "$BUN" scripts/vm-release.ts build ${{ matrix.arch }} out \
-            --previous https://mirab-releases.addis.gg/mirab-guest
+            --previous https://mirab-releases.addisresearch.com/mirab-guest
           cat out/build.json
       - name: Stage on R2
         env:
@@ -249,7 +249,7 @@ jobs:
           set -euo pipefail
           if [ -f build/mirab-guest-agent ]; then set -- --agent build/mirab-guest-agent; else set --; fi
           "$BUN" scripts/vm-release.ts helper "${{ matrix.platform }}" out --vz build/mirab-vz "$@" \
-            --previous https://mirab-releases.addis.gg/mirab-guest
+            --previous https://mirab-releases.addisresearch.com/mirab-guest
           cat out/build.json
       - name: Stage on R2
         env:
@@ -424,7 +424,7 @@ jobs:
             [[ "$v" =~ ^v[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{10}$ ]] || { echo "::error::$2 names '$v', not a mirab-guest version" >&2; exit 1; }
             echo "$v"
           }
-          base=https://mirab-releases.addis.gg/mirab-guest
+          base=https://mirab-releases.addisresearch.com/mirab-guest
           ledger="$base/released/$LMS_KEY"
           env="$RUNNER_TEMP/sign/envelope"
           printf 'manifest %s\n' "$(base64 < "$RUNNER_TEMP/sign/manifest.json" | tr -d '\n')" > "$env"
@@ -539,7 +539,7 @@ jobs:
             [ "$i" = 3 ] && exit 1
             sleep $((i * 15))
           done
-          base="https://mirab-releases.addis.gg/mirab-guest"
+          base="https://mirab-releases.addisresearch.com/mirab-guest"
           if [ "$was" -gt "$LEAF" ]; then
             echo "::warning::signed-${LMS_KEY}.json is at leaf $was, above this leaf $LEAF: left where it is (released/ has this one)"
           else
@@ -658,11 +658,11 @@ jobs:
               --endpoint-url="${R2_ENDPOINT}" --content-type "application/json; charset=utf-8" \
               --cache-control "public, max-age=31536000, immutable"
           done
-      - name: Read it back from mirab-releases.addis.gg
+      - name: Read it back from mirab-releases.addisresearch.com
         run: |
           set -euo pipefail
           V="${{ needs.manifest.outputs.version }}"
-          base="https://mirab-releases.addis.gg/mirab-guest/${V}"
+          base="https://mirab-releases.addisresearch.com/mirab-guest/${V}"
           mkdir -p served
           for f in manifest.json manifest.json.sig.lms manifest.json.sig.mldsa87 components.json; do
             curl -fsSL "$base/$f" -o "served/$f"
@@ -676,7 +676,7 @@ jobs:
           "$BUN" scripts/vm-release.ts files served/manifest.json > served/files.txt
           test -s served/files.txt
           while read -r file want; do
-            got="$(curl -fsSL "https://mirab-releases.addis.gg/mirab-guest/$file" | sha256sum | cut -d' ' -f1)"
+            got="$(curl -fsSL "https://mirab-releases.addisresearch.com/mirab-guest/$file" | sha256sum | cut -d' ' -f1)"
             [ "$want" = "$got" ] || { echo "::error::$file served from R2 does not match manifest.json"; exit 1; }
           done < served/files.txt
           echo "every mirab-guest ${V} file ($(wc -l < served/files.txt)) matches its signed manifest"
@@ -807,7 +807,7 @@ jobs:
         run: |
           set -euo pipefail
           V="${{ needs.publish.outputs.version }}"
-          base="https://mirab-releases.addis.gg/mirab-guest"
+          base="https://mirab-releases.addisresearch.com/mirab-guest"
           for pointer in "protocol-${{ needs.publish.outputs.protocol }}/latest.json" latest.json; do
             rm -rf current.json current
             mkdir current
@@ -844,12 +844,12 @@ jobs:
           for pointer in "protocol-${{ needs.publish.outputs.protocol }}/latest.json" latest.json; do
             aws s3 cp latest.json "s3://${R2_BUCKET_RELEASES}/mirab-guest/${pointer}" --endpoint-url="${R2_ENDPOINT}" \
               --content-type "application/json; charset=utf-8" --cache-control "no-cache"
-            curl -fsSL "https://mirab-releases.addis.gg/mirab-guest/${pointer}?v=${V}" -o served-latest.json
+            curl -fsSL "https://mirab-releases.addisresearch.com/mirab-guest/${pointer}?v=${V}" -o served-latest.json
             cmp served-latest.json latest.json
           done
           {
             echo "### mirab-guest ${V}"
-            echo "- https://mirab-releases.addis.gg/mirab-guest/${V}/manifest.json (signed: manifest.json.sig.lms, manifest.json.sig.mldsa87)"
+            echo "- https://mirab-releases.addisresearch.com/mirab-guest/${V}/manifest.json (signed: manifest.json.sig.lms, manifest.json.sig.mldsa87)"
             echo "- booted by the live VM tests; protocol-${{ needs.publish.outputs.protocol }}/latest.json and latest.json point here"
             echo "- trigger: ${{ github.event_name }} at ${GITHUB_SHA}"
           } >> "$GITHUB_STEP_SUMMARY"

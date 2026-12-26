@@ -19,7 +19,7 @@ import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 const ROOT = resolve(import.meta.dir, '..')
-export const INSTALL = 'https://mirab-releases.addis.gg/install.sh'
+export const INSTALL = 'https://mirab-releases.addisresearch.com/install.sh'
 
 /** What mirab ships: a change under any of these needs a CHANGELOG entry. */
 export const SHIPPED = [

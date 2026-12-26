@@ -214,7 +214,7 @@ It lives in the same bucket as mirab's releases, under its own prefix
 nothing collides):
 
 ```
-https://mirab-releases.addis.gg/mirab-guest/
+https://mirab-releases.addisresearch.com/mirab-guest/
   protocol-<N>/latest.json           {"name":"mirab-guest","version":"v2026-12-02-1796225574"}:
                                      the newest image for guest protocol N (what a mirab follows)
   latest.json                        the newest image of all (for people and the site)
@@ -452,7 +452,7 @@ and on stdout one line of JSON:
   `/usr/local/libexec/pq-sign`, as the bytes `tools/pq-sign/release.json`
   pins by sha256; the sign job checks that before it signs. `pq-sign.yml`
   builds it on main
-  (`https://mirab-releases.addis.gg/pq-sign/v<version>/pq-sign-darwin-arm64`,
+  (`https://mirab-releases.addisresearch.com/pq-sign/v<version>/pq-sign-darwin-arm64`,
   never rewritten). Before a sha256 is pinned, Sami builds the same commit on
   the signer with the same command (rustup's cargo; `tools/pq-sign/
   rust-toolchain.toml` pins the toolchain, and the paths are remapped) and
