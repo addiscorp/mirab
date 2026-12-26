@@ -8,7 +8,7 @@ This crate talks to the `mirab` you have installed, through `mirab control`.
 It doesn't bundle or download mirab:
 
 ```sh
-curl -fsSL https://mirab-releases.addis.gg/install.sh | sh
+curl -fsSL https://mirab-releases.addisresearch.com/install.sh | sh
 ```
 
 ```rust,no_run

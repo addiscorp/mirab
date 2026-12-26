@@ -94,7 +94,7 @@ import {
 import { GUEST_PROTOCOL, LEGACY_GUEST_PROTOCOL } from './session'
 
 /** Where mirab's releases live. */
-export const RELEASES = 'https://mirab-releases.addis.gg'
+export const RELEASES = 'https://mirab-releases.addisresearch.com'
 /** Where mirab-guest lives: the same bucket, its own prefix (APS 12). */
 export const GUEST_RELEASES = `${RELEASES}/mirab-guest`
 export const MIRAB_VERSION: string = pkg.version

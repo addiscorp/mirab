@@ -7,7 +7,7 @@ use crate::protocol::ControlErrorCode;
 #[non_exhaustive]
 pub enum Error {
     /// No `mirab` on `PATH` or in `~/.mirab/bin`.
-    #[error("mirab isn't installed: https://mirab-releases.addis.gg/install.sh")]
+    #[error("mirab isn't installed: https://mirab-releases.addisresearch.com/install.sh")]
     NotInstalled,
 
     /// The program couldn't be run.

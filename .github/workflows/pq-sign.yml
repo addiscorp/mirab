@@ -1,6 +1,6 @@
 # pq-sign, the mirab-guest signer (tools/pq-sign), built for the signing
 # machine ([simien], darwin-arm64) and published as one immutable file:
-#   https://mirab-releases.addis.gg/pq-sign/v<version>/pq-sign-darwin-arm64
+#   https://mirab-releases.addisresearch.com/pq-sign/v<version>/pq-sign-darwin-arm64
 # guest.yml's sign job runs only the bytes tools/pq-sign/release.json pins
 # by sha256 (infra installs them root-owned at /usr/local/libexec/pq-sign),
 # so a new pq-sign reaches the signer in steps: this workflow publishes it
@@ -138,7 +138,7 @@ jobs:
         run: |
           set -euo pipefail
           key="pq-sign/v${VERSION}/pq-sign-darwin-arm64"
-          url="https://mirab-releases.addis.gg/${key}"
+          url="https://mirab-releases.addisresearch.com/${key}"
           if aws s3api head-object --bucket "${R2_BUCKET_RELEASES}" --key "$key" \
             --endpoint-url="${R2_ENDPOINT}" > head.json 2> head.err; then
             got="$(curl -fsSL "$url" | sha256sum | cut -d' ' -f1)"

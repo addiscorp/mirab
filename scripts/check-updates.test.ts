@@ -1611,7 +1611,7 @@ process.exit(1)
       const humanClone = join(dir, 'human')
       git(['clone', originBare, humanClone], dir)
       git(['config', 'user.name', 'Sami Fouad'], humanClone)
-      git(['config', 'user.email', 'sami@addis.gg'], humanClone)
+      git(['config', 'user.email', 'sami@addisresearch.com'], humanClone)
       const humanChangelog = [
         '# Changelog',
         '',
@@ -1811,7 +1811,7 @@ process.exit(1)
         '49699333+dependabot[bot]@users.noreply.github.com',
       ),
     ).toBe(false)
-    expect(isBotIdentity('Sami Fouad', 'sami@addis.gg')).toBe(false)
+    expect(isBotIdentity('Sami Fouad', 'sami@addisresearch.com')).toBe(false)
     expect(isBotIdentity('mirab-updater[bot]', 'spoofed@example.com')).toBe(
       false,
     )
@@ -2017,7 +2017,7 @@ process.exit(1)
       const merger = join(dir, 'merger')
       git(['clone', originBare, merger], dir)
       git(['config', 'user.name', 'Sami Fouad'], merger)
-      git(['config', 'user.email', 'sami@addis.gg'], merger)
+      git(['config', 'user.email', 'sami@addisresearch.com'], merger)
       git(['fetch', 'origin', hourlyBranch], merger)
       git(
         ['merge', '--no-ff', '-m', 'Merge PR #100', `origin/${hourlyBranch}`],
@@ -2133,7 +2133,7 @@ process.exit(1)
       const adv = join(dir, 'adv')
       git(['clone', originBare, adv], dir)
       git(['config', 'user.name', 'Sami Fouad'], adv)
-      git(['config', 'user.email', 'sami@addis.gg'], adv)
+      git(['config', 'user.email', 'sami@addisresearch.com'], adv)
       const inv = JSON.parse(
         readFileSync(join(adv, 'guest-agent/components.json'), 'utf8'),
       ) as GuestComponents
@@ -2359,7 +2359,7 @@ process.exit(1)
       const brokenClone = join(dir, 'broken')
       git(['clone', originBare, brokenClone], dir)
       git(['config', 'user.name', 'Sami Fouad'], brokenClone)
-      git(['config', 'user.email', 'sami@addis.gg'], brokenClone)
+      git(['config', 'user.email', 'sami@addisresearch.com'], brokenClone)
       const brokenBranch = 'mirab-updater/guest-daily-20261202-090000'
       git(['checkout', '-b', brokenBranch], brokenClone)
       writeFileSync(

@@ -77,7 +77,7 @@ describe('release notes', () => {
     const notes = releaseNotes(LOG, '0.2.1')
     expect(notes).toStartWith('### Breaking')
     expect(notes).toEndWith(
-      'Install: `curl -fsSL https://mirab-releases.addis.gg/install.sh | sh`\n',
+      'Install: `curl -fsSL https://mirab-releases.addisresearch.com/install.sh | sh`\n',
     )
     expect(() => releaseNotes(LOG, '0.2.2')).toThrow(/no "## 0.2.2"/)
     expect(() => releaseNotes(LOG, '0.3.0')).toThrow(/is empty/)
